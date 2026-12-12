@@ -1181,6 +1181,11 @@ int main(int argc, char** argv) {
     legacy_cpu_install_handler();        // BMI1/MOVBE left unrewritten, and the int3s of rewritten ones, first in line
     SetConsoleCtrlHandler(on_console_ctrl, TRUE);
     host_log("bbhost %s (%s, Windows x86-64)", BBHOST_VERSION, BBHOST_GIT_REV);
+    // The NVIDIA manifest's per-process opt-out, before the first Vulkan instance.
+    const char* native = std::getenv("BBHOST_NATIVE_PRESENT");
+    if ((!native || *native != '0') && !std::getenv("DISABLE_LAYER_NV_PRESENT_1") &&
+        SetEnvironmentVariableW(L"DISABLE_LAYER_NV_PRESENT_1", L"1"))
+        host_log("present: requested native Vulkan without VK_LAYER_NV_present (BBHOST_NATIVE_PRESENT=0 for driver defaults)");
     log_cpu();
     if (!legacy_cpu_check_floor()) return 4;  // below AVX, SSE4.2 and POPCNT: said, and nothing runs
     legacy_cpu_log();
