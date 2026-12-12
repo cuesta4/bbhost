@@ -53,7 +53,7 @@ std::atomic<std::uint32_t> g_seq{1};
 // Bumped after every stamp: a watch whose last check saw the same count has
 // nothing to scan.
 std::atomic<std::uint64_t> g_changes{0};
-std::atomic<std::uint64_t> g_arms{0}, g_faults{0}, g_releases{0}, g_forgets{0}, g_refused{0}, g_ahead_pages{0};
+std::atomic<std::uint64_t> g_arms{0}, g_faults{0}, g_releases{0}, g_forgets{0}, g_refused{0}, g_disarms{0}, g_ahead_pages{0};
 std::atomic<std::uint64_t> g_faults_by_owner[4] = {}, g_released_by_owner[4] = {}, g_arms_by_owner[4] = {};
 // The fault handler's own time in TSC ticks (no clock call there: it runs on
 // guest threads), converted at the report against the session's elapsed
@@ -571,6 +571,19 @@ __attribute__((no_stack_protector)) bool write_watch_release(void* p, std::size_
     return true;
 }
 
+void write_watch_disarm(std::uint64_t va, std::size_t len, WriteWatch& w) {
+    const std::uint8_t owner = w.owner;
+    if (len) {
+        // The release path (writable first, then the stamp): pages another
+        // watch shares go dirty once, and the unprotect always has the
+        // entries the loops walk, armed or not.
+        write_watch_release(reinterpret_cast<void*>(static_cast<std::uintptr_t>(va)), len);
+        g_disarms.fetch_add(1, std::memory_order_relaxed);
+    }
+    w = WriteWatch{};
+    w.owner = owner;
+}
+
 std::size_t write_watch_fread(void* p, std::size_t size, std::size_t n, std::FILE* f) {
     write_watch_release(p, size * n);
     return std::fread(p, size, n, f);
@@ -613,6 +626,7 @@ WriteWatchStats write_watch_stats() {
     s.releases = g_releases.load();
     s.forgets = g_forgets.load();
     s.refused = g_refused.load();
+    s.disarms = g_disarms.load();
     s.ahead_pages = g_ahead_pages.load();
     for (int k = 0; k < 4; ++k) {
         s.faults_by_owner[k] = g_faults_by_owner[k].load();
