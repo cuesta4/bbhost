@@ -164,7 +164,7 @@ std::atomic<int> g_want_mode{0};
 std::atomic<int> g_mode_w{0}, g_mode_h{0};
 // Stay borderless: Borderless never made exclusive (exclusive_policy).
 std::atomic<bool> g_want_stay_borderless{false};
-std::atomic<bool> g_want_vsync{true};
+std::atomic<VSyncMode> g_want_vsync{VSyncMode::On};
 // CPU present returns for diagnostics. Only present_wait drives phase.
 std::atomic<std::uint64_t> g_present_last_ns{0}, g_present_serial{0};
 std::atomic<bool> g_swap_dirty{false};
@@ -600,7 +600,7 @@ std::vector<VkPresentModeKHR> surface_present_modes(const ExclusivePolicy& polic
 // (FIFO when the surface lacks it); =old is the choice before this one (FIFO
 // with V-Sync; MAILBOX, else IMMEDIATE, without). `modes` are the surface's
 // (surface_present_modes).
-VkPresentModeKHR choose_present_mode(bool vsync, const std::vector<VkPresentModeKHR>& modes, std::string& why) {
+VkPresentModeKHR choose_present_mode(VSyncMode vsync, const std::vector<VkPresentModeKHR>& modes, std::string& why) {
     const auto offered = [&](VkPresentModeKHR m) {
 #if defined(VK_KHR_present_mode_fifo_latest_ready)
         if (m == VK_PRESENT_MODE_FIFO_LATEST_READY_KHR && !g_vk.latest_ready) return false;  // the device's extension is off
@@ -613,7 +613,7 @@ VkPresentModeKHR choose_present_mode(bool vsync, const std::vector<VkPresentMode
     const char* forced = std::getenv("BBHOST_PRESENT_MODE");
     const std::string f = forced ? forced : present_legacy() ? "old" : "";
     if (f == "old") {
-        if (!vsync) want = {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
+        if (vsync == VSyncMode::Off) want = {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR};
         why += "; the old choice";
     } else if (!f.empty()) {
         if (f == "mailbox") want = {VK_PRESENT_MODE_MAILBOX_KHR};
@@ -623,7 +623,11 @@ VkPresentModeKHR choose_present_mode(bool vsync, const std::vector<VkPresentMode
         if (f == "latest") want = {VK_PRESENT_MODE_FIFO_LATEST_READY_KHR};
 #endif
         why += "; BBHOST_PRESENT_MODE=" + f;
-    } else if (vsync) {
+    } else if (vsync == VSyncMode::Mailbox) {
+        want = {VK_PRESENT_MODE_MAILBOX_KHR};
+    } else if (vsync == VSyncMode::Relaxed) {
+        want = {VK_PRESENT_MODE_FIFO_RELAXED_KHR};
+    } else if (vsync != VSyncMode::Off) {
         // FIFO (returned below): every frame is shown for whole refreshes, in
         // order, and the presenter waits for the display - an even cadence at
         // a frame rate the display divides, and what VRR (G-Sync, FreeSync)
@@ -640,6 +644,7 @@ VkPresentModeKHR choose_present_mode(bool vsync, const std::vector<VkPresentMode
     for (VkPresentModeKHR m : want) {
         if (offered(m)) return m;
     }
+    if (!want.empty()) why += "; requested mode unavailable, using FIFO";
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
@@ -769,7 +774,7 @@ bool vk_create_swapchain() {
     sci.preTransform = caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     std::string why;
-    const bool vsync = g_want_vsync.load();
+    const auto vsync = g_want_vsync.load();
     // Stay borderless's say on exclusive fullscreen, and the modes the
     // surface offers with it.
     const ExclusivePolicy policy = exclusive_policy();
@@ -893,7 +898,8 @@ bool vk_create_swapchain() {
     host_overlay_init(g_vk.device, g_vk.phys, g_vk.format, g_vk.queue, g_vk.family);
     ingame_menu_init(g_vk.instance, g_vk.phys, g_vk.device, g_vk.family, g_vk.queue, g_vk.format, n);
     const bool pass = g_present_pass && present_pass_init(g_vk.device, g_vk.phys, g_vk.format);
-    host_log("present: %s, V-Sync %s (%s); %u images (%u asked, the surface's least %u); %s", present_mode_name(g_vk.mode), vsync ? "on" : "off",
+    host_log("present: %s, V-Sync %s (%s); %u images (%u asked, the surface's least %u); %s", present_mode_name(g_vk.mode),
+             kHostVsyncLabels[static_cast<int>(vsync)],
              why.c_str(), n, images, caps.minImageCount,
              pass ? "the picture, the overlay and the menu in one pass" : "the picture blitted, the overlay in a pass of its own");
     return true;
@@ -2675,15 +2681,13 @@ void host_window_recreate_swapchain() {
 #endif
 }
 
-void host_window_set_vsync(bool on) {
+void host_window_set_vsync(VSyncMode mode) {
 #if defined(BBHOST_HAVE_SDL3)
-    if (g_want_vsync.exchange(on) == on) {
-        return;
-    }
-    g_swap_dirty.store(true);
-    host_log("present: v-sync %s", on ? "on" : "off");
+    // On and Variable use the same FIFO swapchain. Pacing reads VRR live.
+    const auto swap_mode = [](VSyncMode m) { return m == VSyncMode::Variable ? VSyncMode::On : m; };
+    if (swap_mode(g_want_vsync.exchange(mode)) != swap_mode(mode)) g_swap_dirty.store(true);
 #else
-    (void)on;
+    (void)mode;
 #endif
 }
 

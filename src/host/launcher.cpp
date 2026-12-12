@@ -1482,14 +1482,12 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                                    "unless you need it - it may make the game draw hidden objects too, which lowers "
                                    "the frame rate.");
 #endif
-                // V-Sync: F10's row under Window mode - the same setting,
-                // changed and saved at once (Off, On, Variable).
                 ui::row_label("V-Sync", row_lw);
                 {
-                    static const char* const kVsync[] = {"Off", "On", "Variable"};
                     int vsync = host_opt_index("vsync");
-                    if (vsync < 0 || vsync > 2) vsync = 1;
-                    if (ui::segmented("##vsync", &vsync, kVsync, 3, ImGui::GetContentRegionAvail().x)) host_opt_set_index("vsync", vsync);
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    if (ui::combo("##vsync", &vsync, kHostVsyncLabels, static_cast<int>(std::size(kHostVsyncLabels))))
+                        host_opt_set_index("vsync", vsync);
                     if (const char* note = host_opt_note("vsync")) ui::tooltip_for_item("V-Sync", note);
                 }
                 ui::row_label("Frame rate", row_lw);

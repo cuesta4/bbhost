@@ -24,7 +24,7 @@
 #include <string>
 
 // System > PC Settings' slots (engine/option_menu.cpp's g_toggles and its
-// Texture Quality and Frame Rate lists): the movie's PCSetting section has
+// Vertical Sync, Texture Quality and Frame Rate lists): the movie's PCSetting section has
 // this many rows, the Defaults label below them (build_option_movie). On
 // Windows one more than the donor's six, as PC Graphics has, for Stay
 // Borderless, which has no row elsewhere.

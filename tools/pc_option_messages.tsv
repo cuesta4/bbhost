@@ -43,7 +43,12 @@
 110013	PC Enhancements	Additions to the game, each for the next start: the mirror, rebirth, five players and more.
 110014	PC Upscaling	TAA, FSR, DLSS, frame generation (Windows): quality, sharpness, character motion, reflections.
 110015	Plugins	The menus of the plugins that are turned on.
-116000	Vertical Sync	Wait for the display. Off can tear.
+116000	Vertical Sync	Use Variable for VRR. Mailbox shows the newest frame. Off and FIFO Relaxed can tear.
+116046	Off
+116047	On
+116048	Variable
+116049	Mailbox
+116050	FIFO Relaxed
 116001	Fullscreen	Fill the screen: Borderless, or Fullscreen where Window mode (F10) says so.
 116009	Stay Borderless	Borderless never turns into exclusive fullscreen. AMD cards: may lower the frame rate.
 116002	Mouse in Menus	Move and click to select.

@@ -262,7 +262,8 @@ void host_window_recreate_swapchain();
 // PadInput): a button down, or a trigger pulled past a quarter; -1 otherwise.
 int host_pad_input_of_event(const union SDL_Event& e);
 #endif
-void host_window_set_vsync(bool on);
+enum class VSyncMode { Off, On, Variable, Mailbox, Relaxed };  // kHostVsyncLabels order
+void host_window_set_vsync(VSyncMode mode);
 // The presented image's size in pixels (the swapchain: the window, or the
 // display in fullscreen); false before there is one (headless). Any thread.
 bool host_window_pixels(int* w, int* h);

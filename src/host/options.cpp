@@ -231,12 +231,13 @@ Setting g_set[kSettingCount] = {
     // (engine/frame_rate.cpp) and the presenter's (host/window.cpp). A file
     // from before Variable was a choice here keeps vsync = "On" with vrr = "On"
     // beside it, and reads as Variable (host_options_load).
-    {"vsync", "V-Sync", {"Off", "On", "Variable"}, 1,
+    {"vsync", "V-Sync", {std::begin(kHostVsyncLabels), std::end(kHostVsyncLabels)}, 1,
      "Off presents as soon as a frame is ready, and can tear. On waits for the display's refresh; with frame generation "
      "the shown rate is one that divides the refresh rate (60 a second at 180 Hz shows 90). Variable: for a FreeSync, "
      "G-Sync or VRR display - frames go up as they are ready and the display follows them, so frame generation shows "
      "twice your frame rate (60 becomes 120). On also acts as Variable once the display is seen following the frames. "
-     "Keep the frame rate below the display's refresh rate.", false},
+     "Keep the frame rate below the display's refresh rate. Mailbox shows the newest queued frame at refresh. "
+     "FIFO Relaxed can tear when a frame is late. Both fall back to FIFO when unavailable.", false},
     // The game's own pace (engine/frame_rate.h), the same eleven the game's
     // Frame Rate pick list offers (engine/option_menu.cpp). The key is the old
     // Frame cap's, so a file keeps its 30 or 60; a file older than version 3
@@ -1247,7 +1248,7 @@ void apply(int id) {
             break;
         }
         case kStayBorderless: host_window_set_stay_borderless(reads_on(s, s.index)); break;
-        case kVsync: host_window_set_vsync(reads_on(s, s.index)); break;
+        case kVsync: host_window_set_vsync(static_cast<VSyncMode>(s.index)); break;
         case kFrameGeneration: {
             // AMD's swapchain made or dropped at the presenter's next frame
             // (host/framegen.h reads the setting as it makes the swapchain);
@@ -1515,8 +1516,8 @@ void rebuild_settings() {
     HostSettings h;
     h.fullscreen = index_of(kWindowMode) != 0;  // Borderless or Fullscreen
     h.stay_borderless = on_of(kStayBorderless);
-    h.vsync = on_of(kVsync);  // On or Variable
-    h.vrr = index_of(kVsync) == 2;
+    h.vsync = on_of(kVsync);
+    h.vrr = static_cast<VSyncMode>(index_of(kVsync)) == VSyncMode::Variable;
     h.frame_cap = frame_rate_now();
     h.frame_clock = on_of(kFrameClock);
     h.effect_timing = kEffectTimingValues[std::clamp(index_of(kEffectTiming), 0, kEffectTimingCount - 1)];

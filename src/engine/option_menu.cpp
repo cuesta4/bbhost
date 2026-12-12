@@ -519,12 +519,8 @@ struct Toggle {
     // is what host_opt_get reads as on.
     bool invert = false;
 };
-// PC Settings. The two pointer rows it had moved to PC Controls, beside the
-// rest of the mouse. On Windows five toggles and the Texture Quality and frame
-// rate pick lists fill the section's seven slots, elsewhere four and the lists
-// its six (engine/menu_assets.h kPcSettingSlots).
+// PC Settings: toggles first, then the three pick lists.
 Toggle g_toggles[] = {
-    {"vsync", 116000, 1, 0xff},
     {"window_mode", 116001, 0, 0xff},
 #if defined(_WIN32)
     // Stay Borderless: Borderless never made exclusive by the driver
@@ -537,6 +533,9 @@ Toggle g_toggles[] = {
     {"fps_counter", 116007, 0, 0xff},
 };
 constexpr int kToggleCount = static_cast<int>(sizeof(g_toggles) / sizeof(g_toggles[0]));
+constexpr Choice kVsyncModes[] = {{0, 116046}, {1, 116047}, {2, 116048}, {3, 116049}, {4, 116050}};
+static_assert(std::size(kVsyncModes) == std::size(kHostVsyncLabels));
+std::int32_t g_vsync = 1, g_vsync_last = 1;
 // Texture Quality: the setting's entry (host/options.cpp texture_quality), its
 // list between the toggles and the frame rate's.
 const Choice kTextureQualities[] = {{0, 116045}, {1, 116042}, {2, 116043}, {3, 116044}};
@@ -855,6 +854,16 @@ void seed_upscale() {
     g_up_preset = g_up_preset_last = std::max(0, host_opt_index("dlss_preset"));
 }
 
+void pick(const char* key, std::int32_t& value, std::int32_t& last) {
+    if (value != last) {
+        last = value;
+        host_opt_set_index(key, value);
+        host_log("pc-options: %s entry %d from the System menu", key, value);
+    } else if (const int current = std::max(0, host_opt_index(key)); current != last) {
+        value = last = current;
+    }
+}
+
 // PC Upscaling's rows that are not toggles or sliders: a change here goes to
 // the setting; a change made in F10 is taken up so the row shows it next time.
 void push_upscale() {
@@ -863,15 +872,6 @@ void push_upscale() {
 #endif
     push(g_up_sharpness);
     push(g_up_taa_strength);
-    const auto pick = [](const char* key, std::int32_t& value, std::int32_t& last) {
-        if (value != last) {
-            last = value;
-            host_opt_set_index(key, value);
-            host_log("pc-options: %s entry %d from the System menu", key, value);
-        } else if (std::max(0, host_opt_index(key)) != last) {
-            value = last = std::max(0, host_opt_index(key));
-        }
-    };
     std::int32_t reflection = g_up_reflection, reflection_last = g_up_reflection_last;
     pick("ssr_quality", reflection, reflection_last);
     g_up_reflection = static_cast<std::uint8_t>(reflection);
@@ -915,9 +915,7 @@ constexpr int kGraphicsSlots = 7;
 // Texture Quality's list took the sixth): engine/menu_assets.h's
 // kPcSettingSlots, which the generator makes. PC Upscaling uses kPcUpscaleSlots.
 
-// The port's rows: its toggles plus the Texture Quality and frame-cap pick
-// lists, and in the graphics section its toggles plus the resolution list.
-constexpr int kRowCount = kToggleCount + 2;
+constexpr int kRowCount = kToggleCount + 3;
 static_assert(kRowCount <= kPcSettingSlots && kGraphicsRows <= kGraphicsSlots && kControlsRows <= kSectionSlots &&
                   kCameraRows <= kSectionSlots && kDeckRows <= kSectionSlots && kEnhanceRows <= kSectionSlots &&
                   kEffectsRows <= kSectionSlots && kUpscaleRows <= kPcUpscaleSlots && 1 + kBindPerPage <= kKeysSlots,
@@ -973,6 +971,7 @@ GUEST_ABI void pc_section_handler(void* dialog, void* params) {
     g_frame_cap = host_opt_frame_cap();
     g_last_frame_cap = g_frame_cap;
     g_texture_quality = g_texture_quality_last = std::max(0, host_opt_index("texture_quality"));
+    g_vsync = g_vsync_last = host_opt_index("vsync");
     // The toggles first and the pick list **last**. The engine's pick list is
     // translucent and opens directly under the row that owns it, so with the
     // list on row 0 its four entries sat over the five rows below and their
@@ -982,8 +981,7 @@ GUEST_ABI void pc_section_handler(void* dialog, void* params) {
     for (auto& t : g_toggles) {
         add_toggle_row(dialog, &t.value, t.id, default_of(t));
     }
-    // Texture Quality's three entries open over the frame rate's row alone,
-    // as Language's do over its one row.
+    add_list_row(dialog, &g_vsync, 116000, kVsyncModes, static_cast<int>(std::size(kVsyncModes)), host_opt_default_index("vsync"));
     add_list_row(dialog, &g_texture_quality, kRowTextureQuality, kTextureQualities,
                  static_cast<int>(sizeof(kTextureQualities) / sizeof(kTextureQualities[0])),
                  std::max(0, host_opt_default_index("texture_quality")));
@@ -1733,9 +1731,11 @@ void confirm_update() {
 // game's is redirected to get here.
 GUEST_ABI std::int64_t pc_open_section(void* root, void* params) {
     static void* handler = hle_wrap_fn(reinterpret_cast<void*>(&pc_section_handler));
-    const std::int64_t dialog = open_named(root, params, kOurSectionName, handler, kToggleCount + 1);  // the frame cap
-    // Texture Quality's list opens over the Defaults caption too.
-    if (g_defaults_view.dialog && g_defaults_view.pick) g_defaults_view.pick2 = dialog_widget(g_defaults_view.dialog, kToggleCount);
+    const std::int64_t dialog = open_named(root, params, kOurSectionName, handler, kRowCount - 1);  // the frame cap
+    if (g_defaults_view.dialog && g_defaults_view.pick) {
+        g_defaults_view.pick2 = dialog_widget(g_defaults_view.dialog, kRowCount - 2);
+        g_defaults_view.pick3 = dialog_widget(g_defaults_view.dialog, kRowCount - 3);
+    }
     return dialog;
 }
 GUEST_ABI std::int64_t pc_open_graphics(void* root, void* params) {
@@ -2080,6 +2080,7 @@ void option_menu_poll() {
         g_frame_cap = host_opt_frame_cap();
         g_last_frame_cap = g_frame_cap;
         g_texture_quality = g_texture_quality_last = std::max(0, host_opt_index("texture_quality"));
+        g_vsync = g_vsync_last = host_opt_index("vsync");
         return;
     }
     // A row's byte is written by the game's list update as the player moves
@@ -2109,14 +2110,8 @@ void option_menu_poll() {
         g_resolution = g_last_resolution = host_opt_resolution_index();
         g_resolution_redraw.store(true);
     }
-    if (g_texture_quality != g_texture_quality_last) {
-        g_texture_quality_last = g_texture_quality;
-        host_opt_set_index("texture_quality", g_texture_quality);
-        host_log("pc-options: texture quality entry %d from the System menu", g_texture_quality);
-    } else if (host_opt_index("texture_quality") != g_texture_quality_last) {
-        // Changed in F10: PC Settings shows it when it opens again (its handler seeds it).
-        g_texture_quality = g_texture_quality_last = std::max(0, host_opt_index("texture_quality"));
-    }
+    pick("vsync", g_vsync, g_vsync_last);
+    pick("texture_quality", g_texture_quality, g_texture_quality_last);
     for (auto& t : g_graphics) push(t);
     for (auto& t : g_effects) push(t);
     push_upscale();
