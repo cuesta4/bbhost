@@ -4727,6 +4727,22 @@ bool init_locked() {
         const bool demote = q13.shaderDemoteToHelperInvocation == VK_TRUE && !(e && e[0] == '0');
         if (demote) f13.shaderDemoteToHelperInvocation = VK_TRUE;
         gcn::set_clip_demote(demote);
+        // User SGPRs as push constants (BBHOST_USER_PUSH, on unless 0; the
+        // A/B switch for the draws and dispatches that push them): eligible
+        // stages read them from push constants instead of the params block
+        // (gcn::user_push_eligible). Needs the 128 bytes every Vulkan device
+        // promises; checked here, before the first translation and before
+        // the translation cache snapshots its switches.
+        {
+            VkPhysicalDeviceProperties up{};
+            vkGetPhysicalDeviceProperties(g.phys, &up);
+            const char* ue = std::getenv("BBHOST_USER_PUSH");
+            const bool on = !(ue && ue[0] == '0') && up.limits.maxPushConstantsSize >= gcn::kUserPushTotal;
+            g.user_push = on;
+            gcn::set_user_push(on);
+            host_log("gpu: user SGPR push constants %s (BBHOST_USER_PUSH=%s, device push constants %u bytes)",
+                     on ? "on" : "off", ue ? ue : "unset", up.limits.maxPushConstantsSize);
+        }
         // BBHOST_ROBUST_IMAGES=1: robust image access (also required by 1.3).
         // GCN gives 0 for an image load outside the image and drops a store
         // there; the translation and the lift load and store at the
@@ -5204,20 +5220,58 @@ bool init_locked() {
                                             p12.maxDescriptorSetUpdateAfterBindSamplers);
         if (!g.bindless) g.gfx_set_layout = g.set_layout;
     }
+    // BBHOST_USER_PUSH: the user SGPRs' slots (translate.h) - graphics'
+    // vertex slot at 0 and fragment slot at 64, compute's at 0. Declared on
+    // every graphics layout whether a stage reads them or not; a stage that
+    // falls back simply never has them pushed for it.
+    const VkPushConstantRange gfx_ranges[2] = {{VK_SHADER_STAGE_VERTEX_BIT, gcn::kUserPushOffsetVertex, gcn::kUserPushBytes},
+                                               {VK_SHADER_STAGE_FRAGMENT_BIT, gcn::kUserPushOffsetPixel, gcn::kUserPushBytes}};
+    const VkPushConstantRange cs_range{VK_SHADER_STAGE_COMPUTE_BIT, gcn::kUserPushOffsetCompute, gcn::kUserPushBytes};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = 1;
     plci.pSetLayouts = &g.set_layout;
     vkCreatePipelineLayout(g.device, &plci, nullptr, &g.pipe_layout);
+    if (g.user_push) {
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &cs_range;
+        if (vkCreatePipelineLayout(g.device, &plci, nullptr, &g.pipe_layout_push) != VK_SUCCESS) g.pipe_layout_push = VK_NULL_HANDLE;
+        plci.pushConstantRangeCount = 0;
+        plci.pPushConstantRanges = nullptr;
+    }
     if (cb_push_on()) {  // ComputeLean: set 0 as above, its buffers pushed in set 1
         const VkDescriptorSetLayout cs_sets[2] = {g.set_layout, g.cb_push_layout};
         plci.setLayoutCount = 2;
         plci.pSetLayouts = cs_sets;
         if (vkCreatePipelineLayout(g.device, &plci, nullptr, &g.cs_buffers_layout) != VK_SUCCESS) g.cs_buffers_layout = VK_NULL_HANDLE;
+        if (g.user_push) {
+            plci.pushConstantRangeCount = 1;
+            plci.pPushConstantRanges = &cs_range;
+            if (vkCreatePipelineLayout(g.device, &plci, nullptr, &g.cs_buffers_layout_push) != VK_SUCCESS)
+                g.cs_buffers_layout_push = VK_NULL_HANDLE;
+            plci.pushConstantRangeCount = 0;
+            plci.pPushConstantRanges = nullptr;
+        }
     }
     VkDescriptorSetLayout four[4] = {g.gfx_set_layout, g.gfx_set_layout, g.cb_push_layout, g.bindless_layout};
     plci.setLayoutCount = g.bindless ? 4 : cb_push_on() ? 3 : 2;
     plci.pSetLayouts = four;
-    vkCreatePipelineLayout(g.device, &plci, nullptr, &g.gfx_pipe_layout);
+    if (g.user_push) {
+        plci.pushConstantRangeCount = 2;
+        plci.pPushConstantRanges = gfx_ranges;
+    }
+    VkResult gfx_layout_r = vkCreatePipelineLayout(g.device, &plci, nullptr, &g.gfx_pipe_layout);
+    if (g.user_push && gfx_layout_r != VK_SUCCESS) {  // without the ranges, and the feature off below
+        plci.pushConstantRangeCount = 0;
+        plci.pPushConstantRanges = nullptr;
+        gfx_layout_r = vkCreatePipelineLayout(g.device, &plci, nullptr, &g.gfx_pipe_layout);
+    }
+    if (g.user_push && (gfx_layout_r != VK_SUCCESS || !g.pipe_layout_push || (cb_push_on() && !g.cs_buffers_layout_push))) {
+        // Still before any translation: no stage has taken its user data from
+        // push constants yet, so turning it off here is whole.
+        host_log("gpu: a user SGPR push layout was not created; user SGPR push constants off");
+        g.user_push = false;
+        gcn::set_user_push(false);
+    }
     // Allocating a set consumes every binding the layout declares, bound or not.
     // kSpareSets: room for the sets alloc_set_locked allocates ahead.
     constexpr std::uint32_t kSpareSets = 1024;
@@ -5805,6 +5859,7 @@ std::uint64_t compute_key(std::uint64_t code_hash, std::uint32_t rsrc1, std::uin
         key = fnv1a(&dm.second, 1, key);
     }
     for (bool mode : modes) key = fnv1a(&mode, sizeof(mode), key);
+    if (gcn::user_push_on()) key ^= 0x7573686373ull;  // its stage reads its user SGPRs from push constants
     return key;
 }
 
@@ -5871,6 +5926,17 @@ gcn::TranslateOptions compute_options(std::uint32_t rsrc1, std::uint32_t rsrc2, 
         o.cb_bias_zero = cb_exact_bindings();  // each at its V# base, as a draw's (resolve_stage_buffers)
     }
     return o;
+}
+
+// The compute pipeline layout for a stage that does (`push`) or does not
+// take its user SGPRs from push constants (BBHOST_USER_PUSH), with its
+// constant buffers pushed into set 1 (`buffers`, ComputeLean) or not. The
+// push layout is null whenever the feature is off, and then `push` (which
+// the caller asks the translator the same way, gcn::user_push_eligible) is
+// false too.
+VkPipelineLayout compute_layout_for(bool push, bool buffers) {
+    if (buffers) return push && g.cs_buffers_layout_push ? g.cs_buffers_layout_push : g.cs_buffers_layout;
+    return push && g.pipe_layout_push ? g.pipe_layout_push : g.pipe_layout;
 }
 
 // The ComputeLean beside a pipeline of `key`, translated from the same
@@ -5956,7 +6022,7 @@ std::shared_ptr<ComputeLean> build_compute_lean(const gcn::Program& prog, std::u
                 why = "shader module";
             } else {
                 lean->pipeline = first_compute_pipeline(lean->module, key ^ kCsBuffersTag, name, lean->meta.spirv, lean->standin,
-                                                        name + " (buffers pushed)", g.cs_buffers_layout);
+                                                        name + " (buffers pushed)", compute_layout_for(gcn::user_push_on(), true));
                 if (!lean->pipeline) why = "pipeline";
             }
             std::vector<std::uint32_t> lift;
@@ -6378,7 +6444,7 @@ VkPipeline first_compute_pipeline(VkShaderModule module, std::uint64_t opt_key, 
     if (g.pipeline_stats && compute_pipeline_stats_wanted(name)) {
         static std::mutex mu;
         static std::set<std::string> done;
-        const std::string file = name + (layout ? "-cs-buffers" : "-cs");  // the variant with its buffers pushed (ComputeLean)
+        const std::string file = name + ((layout && (layout == g.cs_buffers_layout || layout == g.cs_buffers_layout_push)) ? "-cs-buffers" : "-cs");  // the variant with its buffers pushed (ComputeLean)
         bool first;
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -6629,6 +6695,7 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
     }
     ComputePipeline& pl = g.pipelines[key];
     pl.name = name;
+    pl.user_push = gcn::user_push_on();  // compute_options: a plain compute stage pushes (translate.h)
     const gcn::Program prog = gcn::decode(words.data(), words.size());
     if (!prog.errors.empty()) {
         host_log("gpu: shader %s: decode error at %06x: %s", name.c_str(), prog.errors[0].offset, prog.errors[0].what.c_str());
@@ -6699,7 +6766,8 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
         } else if (hlsl_test_refused_compute(pl.meta.spirv)) {
             failed = "pipeline creation";
         } else {
-            pl.pipeline = first_compute_pipeline(pl.module, key, name, pl.meta.spirv, pl.standin, name + " (at its dispatch)");
+            pl.pipeline = first_compute_pipeline(pl.module, key, name, pl.meta.spirv, pl.standin, name + " (at its dispatch)",
+                                                 compute_layout_for(gcn::user_push_on(), false));
             if (!pl.pipeline) failed = "pipeline creation";
         }
         if (from_lift) {
@@ -6869,7 +6937,8 @@ bool precompile_compute_key(const std::string& name, const std::vector<std::uint
             } else if (hlsl_test_refused_compute(e.meta.spirv)) {
                 why = "pipeline";
             } else {
-                e.pipeline = first_compute_pipeline(e.module, key, name, e.meta.spirv, e.standin, name);
+                e.pipeline = first_compute_pipeline(e.module, key, name, e.meta.spirv, e.standin, name,
+                                                    compute_layout_for(gcn::user_push_on(), false));
                 if (!e.pipeline) why = "pipeline";
             }
             if (from_lift) {
@@ -10906,7 +10975,7 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
     stamp.to(kDpSet);
     rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, lean ? lean->pipeline : pl.pipeline);
     const std::uint32_t params_offset = static_cast<std::uint32_t>(ubi.offset);
-    const VkPipelineLayout layout = lean ? g.cs_buffers_layout : g.pipe_layout;
+    const VkPipelineLayout layout = compute_layout_for(lean ? gcn::user_push_on() : pl.user_push, lean != nullptr);
     rec().bind_sets(VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, set_cache_on() ? 1 : 0, &params_offset);
     if (lean) {
         std::uint32_t bindings[gcn::kMaxBuffers];
@@ -10914,6 +10983,10 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         for (std::uint32_t k = 0; k < n; ++k) bindings[k] = lean->meta.buffers[k].binding;
         rec().push_buffers(VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1, n, bindings, lean_infos.data());
     }
+    // BBHOST_USER_PUSH: the stage's user SGPRs (the params block carries them
+    // too, for the walking translation's sake - this dispatch runs one).
+    if (lean ? gcn::user_push_on() : pl.user_push)
+        rec().push_constants(layout, VK_SHADER_STAGE_COMPUTE_BIT, gcn::kUserPushOffsetCompute, gcn::kUserPushBytes, params.user_sgpr);
     CapturePtr capture_session;
     if (capture) {
         CaptureDispatch cd;
@@ -10942,6 +11015,7 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         cd.translate.set("rsrc2", json::hex(d.rsrc2));
         cd.translate.set("gds_counters", host_gpu_gds_counters());
         cd.translate.set("gds_subgroup", host_gpu_gds_subgroup());
+        cd.translate.set("user_push", pl.user_push);  // its user SGPRs come from push constants, not the params block
         cd.translate.set("exec_known", g.exec_known);
         cd.translate.set("max_lds_bytes", g.max_lds_bytes);
         cd.translate.set("lifted", pl.lifted);  // the captured module is the program's lift (gcn::lift_compute_shader)

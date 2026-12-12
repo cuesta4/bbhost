@@ -60,6 +60,11 @@ void set_index_bounds(bool on) { g_index_bounds.store(on, std::memory_order_rela
 bool index_bounds() { return g_index_bounds.load(std::memory_order_relaxed); }
 void set_image_store_bounds(bool on) { g_image_store_bounds.store(on, std::memory_order_relaxed); }
 bool image_store_bounds() { return g_image_store_bounds.load(std::memory_order_relaxed); }
+namespace {
+std::atomic<bool> g_user_push{false};  // set_user_push: the host's device check (gpu.cpp)
+}  // namespace
+void set_user_push(bool on) { g_user_push.store(on, std::memory_order_relaxed); }
+bool user_push_on() { return g_user_push.load(std::memory_order_relaxed); }
 void set_oob_count(bool on) { g_oob_count.store(on, std::memory_order_relaxed); }
 bool oob_count() { return g_oob_count.load(std::memory_order_relaxed); }
 void set_oob_control(bool on) { g_oob_control.store(on, std::memory_order_relaxed); }
@@ -72,7 +77,7 @@ std::string translation_switches() {
         const char* e = std::getenv(name);
         return std::string(name) + "=" + (e ? e : "") + ";";
     };
-    std::string s = std::string("offsets=") + (runtime_sample_offsets() ? "1" : "0") + ";half_rtz=" + (native_half_rtz() ? "1" : "0") +
+    std::string s = std::string("offsets=") + (runtime_sample_offsets() ? "1" : "0") + ";user_push=" + (user_push_on() ? "1" : "0") + ";half_rtz=" + (native_half_rtz() ? "1" : "0") +
                     ";export_rtz=" + (export_rtz_on() ? "1" : "0") + ";legacy_mul=" + (legacy_mul_plain() ? "plain" : legacy_mul_min_form() ? "min" : "select") + ";";
     for (const char* name : {"BBHOST_DST_SEL_BRANCH", "BBHOST_LOOP_BLOCKS", "BBHOST_LOOP_REACH", "BBHOST_SPILL_CELLS", "BBHOST_COPY_DEFS", "BBHOST_CB_RANGED", "BBHOST_BOUND_STORES",
                              "BBHOST_TBUFFER_DST_SEL", "BBHOST_LIFT_BRANCH", "BBHOST_GS_DEBUG"}) {
@@ -214,6 +219,9 @@ struct Translator {
     Id in_frag_coord = 0, in_front_facing = 0, in_vertex_index = 0, in_instance_index = 0, in_local_id = 0,
        in_workgroup_id = 0, in_subgroup_lane = 0, in_helper = 0;
     Id ubo_var = 0;
+    // BBHOST_USER_PUSH: the user SGPRs' push-constant block and its u32
+    // pointer (push_var null: they are loaded from the params block).
+    Id push_var = 0, p_push_u32 = 0;
     Id v_patch_culled = 0;  // Domain: this patch has no projection (tess_patch_cull)
     std::vector<Id> interface;
     std::map<std::uint32_t, Id> vertex_in_vars;  // TranslateOptions::vertex_input: location -> Input uvec4
@@ -4262,6 +4270,19 @@ struct Translator {
         m.decorate(ubo_var, spv::DecBinding, {kBindingParams});
         m.name(ubo_var, "params");
         interface.push_back(ubo_var);
+        // BBHOST_USER_PUSH: the user SGPRs again as push constants, in this
+        // stage's slot of the 128 bytes (translate.h). The params block keeps
+        // its member for every stage that falls back - and for this one's
+        // other members, which stay in the block.
+        if (user_push_eligible(opt)) {
+            const Id t_push = m.type_struct({t_user_arr});
+            m.decorate(t_push, spv::DecBlock);
+            m.member_decorate(t_push, 0, spv::DecOffset, {0});  // the stage's slot is its pipeline layout range's offset
+            push_var = m.global_variable(m.type_pointer(spv::ScPushConstant, t_push), spv::ScPushConstant);
+            p_push_u32 = m.type_pointer(spv::ScPushConstant, t_u32);
+            m.name(push_var, "user_push");
+            interface.push_back(push_var);
+        }
         const Id p_uni_u64 = m.type_pointer(spv::ScUniform, t_u64);
         p_uni_u32 = m.type_pointer(spv::ScUniform, t_u32);
 
@@ -4460,7 +4481,11 @@ struct Translator {
                                               ? 7u
                                               : 2u;
         for (int k = 0; k < nuser; ++k) {
-            const Id p = m.access_chain(p_uni_u32, ubo_var, {cu(user_member), cu(k / 4), cu(k % 4)});
+            // BBHOST_USER_PUSH: from this stage's push-constant slot instead
+            // of the params block (user_member 7 is a tessellation stage's,
+            // which never pushes).
+            const Id p = push_var ? m.access_chain(p_push_u32, push_var, {cu(k / 4), cu(k % 4)})
+                                  : m.access_chain(p_uni_u32, ubo_var, {cu(user_member), cu(k / 4), cu(k % 4)});
             m.store(sgpr_var(k), m.load(t_u32, p));
         }
         sym_user_data();

@@ -549,6 +549,40 @@ constexpr std::uint32_t kOobViewSmaller = 9, kOobViewLarger = 10;
 std::uint32_t vk_stage_of(const TranslateOptions& o);
 inline bool subgroup_ops_in(const TranslateOptions& o) { return (subgroup_stages() & vk_stage_of(o)) != 0; }
 
+// User SGPRs as push constants (BBHOST_USER_PUSH, off until the host turns it
+// on at device creation: gcn::set_user_push, translate.cpp). StageParams
+// keeps its layout and still carries the same words - a stage that falls
+// back reads them there - but an eligible stage's entry loads instead come
+// from a push-constant block, { uvec4 user[4] } at its slot below, so a draw
+// or dispatch pushes 16 dwords rather than writing a 512-byte params block
+// for them. The slots are per Vulkan stage, because one draw pushes one
+// buffer the vertex and pixel stages both see: 128 bytes in all, the
+// Vulkan minimum the host checks the device against.
+constexpr std::uint32_t kUserPushDwords = 16;
+constexpr std::uint32_t kUserPushBytes = kUserPushDwords * 4;  // one stage's user SGPRs
+constexpr std::uint32_t kUserPushOffsetVertex = 0;
+constexpr std::uint32_t kUserPushOffsetPixel = 64;
+constexpr std::uint32_t kUserPushOffsetCompute = 0;
+constexpr std::uint32_t kUserPushTotal = 128;
+void set_user_push(bool on);
+bool user_push_on();
+// Whether a translation or lift with these options takes its user SGPRs from
+// push constants: on, and a plain vertex, pixel or compute stage. Every
+// tessellation role shares its params slots between stages (the LS's and
+// hull's user data live where a vertex stage keeps its formats) and a
+// geometry pipeline has three stages with three sets of user data, past the
+// 128 bytes - those read StageParams, as they did.
+// Part of every translation's key while on (translation_switches(), and the
+// host tags its stage and pipeline keys with it: render.cpp, gpu.cpp).
+inline bool user_push_eligible(const TranslateOptions& o) {
+    if (!user_push_on()) return false;
+    if (o.tess_role != TranslateOptions::TessRole::None || o.gs_role != TranslateOptions::GsRole::None) return false;
+    return o.stage == Stage::Vertex || o.stage == Stage::Pixel || o.stage == Stage::Compute;
+}
+inline std::uint32_t user_push_offset_of(const TranslateOptions& o) {
+    return o.stage == Stage::Pixel ? kUserPushOffsetPixel : kUserPushOffsetVertex;
+}
+
 // The ps_input_map entry of an input whose SPI_PS_INPUT_CNTL_n is `cntl`: the
 // param register OFFSET names (bits 0-4) or, with `defaults`, GCN's default
 // constant where OFFSET has bit 5 (TranslateOptions::kPsInputDefault |

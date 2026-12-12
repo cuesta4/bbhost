@@ -453,6 +453,12 @@ struct GfxPipeline {
     std::uint32_t clip_discard = 0;
     std::uint32_t table_reads[2] = {~0u, ~0u};  // user-data slots the VS / PS read, or whose tables they read (table_slots_read)
     std::uint32_t user_reads[2] = {~0u, ~0u};   // user-data dwords the VS / PS touch at all, as data too (table_slots_read's `any`)
+    // BBHOST_USER_PUSH: each stage takes its user SGPRs from push constants
+    // (its slot of the 128 bytes) instead of its params block, which still
+    // carries them. Set at the build from the draw state, as the stages'
+    // options are (build_gfx_pipeline): the vertex slot never pushes on a
+    // tessellation or geometry pipeline, the pixel slot always may.
+    bool vs_user_push = false, ps_user_push = false;
     std::uint64_t draws = 0;   // draws bound to it (under g.mu)
     std::uint64_t gx_draws = 0, token_draws = 0;  // of them: rendered from GX records, from host-draw tokens
     std::string name;
@@ -3565,7 +3571,9 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
         k.cb_shader_mask = s.cb_shader_mask;
         std::memcpy(k.ps_input_cntl, s.ps_input_cntl, sizeof(k.ps_input_cntl));
     }
-    return fnv1a(&k, bytes);
+    std::uint64_t key = fnv1a(&k, bytes);
+    if (gcn::user_push_on()) key ^= 0x75736870756bull;  // eligible stages read their user SGPRs from push constants
+    return key;
 }
 
 // Path-only translation cache: the resource paths of a program do not depend
@@ -4485,6 +4493,14 @@ VkPipelineLayout stage_pipeline_layout(VkDescriptorSetLayout vs, VkDescriptorSet
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = g.bindless ? 4 : cb_push_on() ? 3 : 2;  // set 3: the global views and samplers
     plci.pSetLayouts = sets;
+    // BBHOST_USER_PUSH: the user SGPRs' slots (gpu.cpp's shared layout has
+    // them too). Declared whether these stages push or fall back.
+    static const VkPushConstantRange ranges[2] = {{VK_SHADER_STAGE_VERTEX_BIT, gcn::kUserPushOffsetVertex, gcn::kUserPushBytes},
+                                                  {VK_SHADER_STAGE_FRAGMENT_BIT, gcn::kUserPushOffsetPixel, gcn::kUserPushBytes}};
+    if (g.user_push) {
+        plci.pushConstantRangeCount = 2;
+        plci.pPushConstantRanges = ranges;
+    }
     VkPipelineLayout layout = VK_NULL_HANDLE;
     const auto t0 = std::chrono::steady_clock::now();
     const VkResult r = vkCreatePipelineLayout(g.device, &plci, nullptr, &layout);
@@ -5087,6 +5103,7 @@ std::uint64_t ps_stage_key(const PsStageInputs& in) {
     key = fnv1a(in.input_map->data(), in.input_map->size(), key);
     if (in.clip_discard) key = fnv1a(&in.clip_discard, sizeof(in.clip_discard), key ^ 0xc11bd15cull);
     if (g.bindless) key ^= 0xb1d1e55b1d1e55ull;  // another translation
+    if (gcn::user_push_on()) key ^= 0x7573687073ull;  // BBHOST_USER_PUSH: the pixel stage pushes (translate.h)
     return dims_modes_key(key, *in.dims, *in.modes);
 }
 gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
@@ -5281,6 +5298,9 @@ std::uint64_t vs_stage_key(const VsStageInputs& in) {
         }
     }
     if (g.bindless) key ^= 0xb1d1e55b1d1e55ull;  // another translation
+    // BBHOST_USER_PUSH: a plain vertex stage pushes (translate.h); the
+    // domain case in this key (tess_hw / domain_level above) never does.
+    if (gcn::user_push_on() && !in.tess_hw && !in.domain_level) key ^= 0x7573687673ull;
     return dims_modes_key(key, *in.dims, *in.modes);
 }
 // The host tessellator's LS as a vertex stage, by what its
@@ -6290,6 +6310,14 @@ VkPipelineLayout tess_native_pipeline_layout(VkDescriptorSetLayout vs, VkDescrip
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = 5;
     plci.pSetLayouts = sets;
+    // BBHOST_USER_PUSH: as stage_pipeline_layout's - a native hull pipeline's
+    // pixel stage still pushes; its tessellation stages fall back.
+    static const VkPushConstantRange ranges[2] = {{VK_SHADER_STAGE_VERTEX_BIT, gcn::kUserPushOffsetVertex, gcn::kUserPushBytes},
+                                                  {VK_SHADER_STAGE_FRAGMENT_BIT, gcn::kUserPushOffsetPixel, gcn::kUserPushBytes}};
+    if (g.user_push) {
+        plci.pushConstantRangeCount = 2;
+        plci.pPushConstantRanges = ranges;
+    }
     VkPipelineLayout layout = VK_NULL_HANDLE;
     const auto t0 = std::chrono::steady_clock::now();
     const VkResult r = vkCreatePipelineLayout(g.device, &plci, nullptr, &layout);
@@ -7753,6 +7781,13 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     pl.clip_discard = clip_discard;
     if (clip_discard) note_clip_discard_pipeline(pl.name, clip_discard);
     pl.tess_hw = s.tess_hw;
+    // BBHOST_USER_PUSH (translate.h): the vertex slot pushes only as a plain
+    // vertex stage - vs_translate_options gives a tessellation draw's domain
+    // stage a role, and a geometry draw's stage the GS's - and the pixel slot
+    // pushes whenever the switch is on. The stages' translations and lifts
+    // decide the same from their options, on a cache hit or a fresh build.
+    pl.vs_user_push = gcn::user_push_on() && !s.tess_hw && !s.domain_level && !s.tess_native && !s.gs;
+    pl.ps_user_push = gcn::user_push_on() && has_ps;
     pl.tess_control_points = s.tess_control_points;
     const std::uint32_t vs_out_cntl =
         s.vs_out_cntl | (clip_discard ? gcn::TranslateOptions::kVsOutCntlClipVarying |
@@ -26885,6 +26920,8 @@ static bool draw_impl(const GpuDraw& d) {
         cd.translate.set("rect_geometry_shader", s.rect);
         cd.translate.set("ps_lifted", bind_pl->ps.lifted);
         cd.translate.set("vs_lifted", bind_pl->vs.lifted);
+        cd.translate.set("vs_user_push", bind_pl->vs_user_push);  // BBHOST_USER_PUSH: its user SGPRs come from push constants
+        cd.translate.set("ps_user_push", bind_pl->ps_user_push);
         cd.translate.set("vertex_formats_from_params", bind_pl->vs_formats_from_params);
         cd.translate.set("link_by_register", true);  // gcnlift: identity output links, pixel-shader inputs at SPI_PS_INPUT_CNTL's registers
         cd.translate.set("ps_input_defaults", g_ps_input_defaults);  // gcnlift: OFFSET bit 5 reads DEFAULT_VAL (gcn::ps_input_map_entry)
@@ -27590,6 +27627,14 @@ static bool draw_impl(const GpuDraw& d) {
         }
         cmds.push_buffers(draw_layout, bindings, ranges, n);
     }
+    // BBHOST_USER_PUSH: each pushing stage's user SGPRs, from the params
+    // blocks just built (their user_sgpr member is what a falling-back
+    // stage - and every tessellation or geometry stage - reads). After the
+    // sets and the pushed constant buffers, before the draw.
+    if (bind_pl->vs_user_push)
+        cmds.push_user(draw_layout, VK_SHADER_STAGE_VERTEX_BIT, gcn::kUserPushOffsetVertex, stage_params[0].user_sgpr);
+    if (bind_pl->ps_user_push)
+        cmds.push_user(draw_layout, VK_SHADER_STAGE_FRAGMENT_BIT, gcn::kUserPushOffsetPixel, stage_params[1].user_sgpr);
     draw_stamp.to(kRenderCostBindCmds);
     // Viewport: screen = offset + ndc * scale (y scale is negative on GCN for a y-down framebuffer).
     // The pass the draw records in: the one open - or, a list-mode draw

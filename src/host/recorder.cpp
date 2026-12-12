@@ -145,6 +145,15 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     std::uint32_t pushes = 0;  // constant buffers pushed into set 2 after the binds: binding and range
     std::uint32_t push_binding[2 * gcn::kMaxBuffers];
     VkDescriptorBufferInfo push_infos[2 * gcn::kMaxBuffers];
+    // BBHOST_USER_PUSH: a pushing stage's user SGPRs (DrawCmds::push_user),
+    // slot 0 the vertex stage's, 1 the pixel stage's - pushed after the
+    // binds, before the draw, and skipped on a chained replay that pushed
+    // the same words for the same pipeline (replay_packet).
+    bool upush_set[2] = {};
+    VkShaderStageFlags upush_stages[2] = {};
+    std::uint32_t upush_offset[2] = {};
+    VkPipelineLayout upush_layout = VK_NULL_HANDLE;
+    std::uint32_t upush_data[2][gcn::kUserPushDwords] = {};
     bool viewport = false, scissor = false, bounds = false, stencil = false, blend = false;
     VkViewport vp{};
     VkRect2D sc{};
@@ -213,6 +222,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         copy_orders = 0;
         nregions = 0;
         pushes = 0;
+        upush_set[0] = upush_set[1] = false;
+        upush_layout = VK_NULL_HANDLE;
         vertex_buffers = 0;
     }
 };
@@ -244,6 +255,8 @@ void prefetch_packet_for_write(const DrawPacket& p) {
     line(&p.push_infos[0]);
     line(reinterpret_cast<const char*>(&p.push_infos[0]) + 64);
     line(reinterpret_cast<const char*>(&p.push_infos[0]) + 128);
+    line(&p.upush_set[0]);
+    line(&p.upush_data[0][0]);
     line(&p.viewport);
     line(&p.stencil_words[0]);
     line(&p.index);
@@ -255,7 +268,7 @@ void prefetch_packet_for_write(const DrawPacket& p) {
 
 // Nothing a pass change must precede is in the packet yet.
 bool before_binds(const DrawPacket& p) {
-    return !p.objects && !p.pipeline && !p.library && !p.bind_sets && !p.stage_set_bound && !p.pushes && !p.viewport && !p.scissor && !p.bounds && !p.stencil && !p.blend &&
+    return !p.objects && !p.pipeline && !p.library && !p.bind_sets && !p.stage_set_bound && !p.pushes && !p.upush_set[0] && !p.upush_set[1] && !p.viewport && !p.scissor && !p.bounds && !p.stencil && !p.blend &&
            !p.index && !p.vertex_buffers && !p.draw;
 }
 
@@ -663,6 +676,20 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
             writes[k].pBufferInfo = &p.push_infos[k];
         }
         g.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 2, p.pushes, writes);
+    }
+    // BBHOST_USER_PUSH: a chained replay on the same pipeline pushed the
+    // same words just before (same_pl: no pass change between them), so the
+    // push is already in effect - the binds above skip the same way.
+    for (std::uint32_t k = 0; k < 2; ++k) {
+        if (!p.upush_set[k]) continue;
+        const bool same = same_pl && prev && prev->upush_set[k] && prev->upush_layout == p.upush_layout &&
+                          prev->upush_stages[k] == p.upush_stages[k] && prev->upush_offset[k] == p.upush_offset[k] &&
+                          std::memcmp(prev->upush_data[k], p.upush_data[k], sizeof(p.upush_data[k])) == 0;
+        if (same) {
+            ++skipped;
+            continue;
+        }
+        vkCmdPushConstants(cmd, p.upush_layout, p.upush_stages[k], p.upush_offset[k], gcn::kUserPushBytes, p.upush_data[k]);
     }
     const auto same_dyn = [&](bool mine, bool theirs, const void* a, const void* b, std::size_t n) {
         const bool same = same_pl && mine && theirs && std::memcmp(a, b, n) == 0;
@@ -2472,6 +2499,20 @@ void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindin
     p.pushes = n;
     std::memcpy(p.push_binding, bindings, n * sizeof(std::uint32_t));
     std::memcpy(p.push_infos, infos, n * sizeof(VkDescriptorBufferInfo));
+}
+
+void DrawCmds::push_user(VkPipelineLayout layout, VkShaderStageFlags stages, std::uint32_t offset, const std::uint32_t* data) {
+    if (!packet_) {
+        vkCmdPushConstants(g_cmd(), layout, stages, offset, gcn::kUserPushBytes, data);
+        return;
+    }
+    DrawPacket& p = *static_cast<DrawPacket*>(packet_);
+    const std::uint32_t k = stages & VK_SHADER_STAGE_FRAGMENT_BIT ? 1 : 0;  // the pixel slot, else the vertex slot
+    p.upush_set[k] = true;
+    p.upush_stages[k] = stages;
+    p.upush_offset[k] = offset;
+    p.upush_layout = layout;
+    std::memcpy(p.upush_data[k], data, gcn::kUserPushBytes);
 }
 
 void DrawCmds::viewport(const VkViewport& vp, bool counted) {

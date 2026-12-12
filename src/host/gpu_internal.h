@@ -313,6 +313,9 @@ struct ComputePipeline {
     // not asked for), and the dispatches that ran it (under g.mu).
     bool lifted = false;
     std::string lift_why;
+    // BBHOST_USER_PUSH: its stage takes its user SGPRs from push constants,
+    // pushed at the dispatch (gpu.cpp); the params block still carries them.
+    bool user_push = false;
     std::uint64_t dispatches = 0;
     // The user-data dwords the translation touches at all (table_slots_read's
     // `any`), worked out the first time a dispatch asks for it
@@ -541,6 +544,14 @@ struct Gpu {
     // set 1 cb_push_layout. Null without push descriptors.
     VkPipelineLayout cs_buffers_layout = VK_NULL_HANDLE;
     VkPipelineLayout gfx_pipe_layout = VK_NULL_HANDLE;     // graphics: set 0 VS, set 1 PS
+    // BBHOST_USER_PUSH (gcn::kUserPushTotal): the same layouts with the user
+    // SGPR push ranges, for the pipelines whose stages take their user data
+    // from push constants (compute's two; graphics declares the ranges on
+    // gfx_pipe_layout and the per-stage layouts themselves). Null with the
+    // switch off, a short device, or a failed creation - then no stage
+    // pushes (gpu.cpp decides at device creation, before any translation).
+    bool user_push = false;
+    VkPipelineLayout pipe_layout_push = VK_NULL_HANDLE, cs_buffers_layout_push = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkPipelineCache cache = VK_NULL_HANDLE;
     VkPipelineCache side_cache = VK_NULL_HANDLE;  // PipelineCacheUse: creations while a save serializes `cache`
@@ -3132,6 +3143,9 @@ public:
     void bind_sets(VkPipelineLayout layout, const VkDescriptorSet sets[2], const std::uint32_t* dynamic = nullptr, bool bindless = false);
     // Constant buffers into set 2 (cb_push_on()): `n` bindings and their ranges.
     void push_buffers(VkPipelineLayout layout, const std::uint32_t* bindings, const VkDescriptorBufferInfo* infos, std::uint32_t n);
+    // User SGPRs as push constants (BBHOST_USER_PUSH): one stage's 16 dwords
+    // at `offset` for `stages` (a draw's vertex or pixel slot, recorder.cpp).
+    void push_user(VkPipelineLayout layout, VkShaderStageFlags stages, std::uint32_t offset, const std::uint32_t* data);
     // One more set at `index`, after bind_sets' (a pipeline's own, past the
     // shared layout's sets), with up to two dynamic offsets.
     void bind_stage_set(VkPipelineLayout layout, std::uint32_t index, VkDescriptorSet set, std::uint32_t dynamic_count = 0,

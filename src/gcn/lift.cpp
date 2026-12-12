@@ -389,6 +389,9 @@ private:
     Id p_uni_u32 = 0, p_in_v4f = 0, p_in_bool = 0, p_out_v4f = 0, p_ssbo_u32 = 0, p_in_u32 = 0, p_in_v4u = 0, t_v4u = 0;
     Id t_v2u = 0, t_v3u = 0;  // direct_mirror vector runs (created on use)
     Id ubo_var = 0, fn_main = 0;
+    // BBHOST_USER_PUSH: the user SGPRs' push-constant block (push_var null:
+    // loaded from the params block), as the translator declares it.
+    Id push_var = 0, p_push_u32 = 0;
     // compute(): guest memory through the page table at StageParams::l1_table,
     // as the reference's xlate() walks it - physical storage buffer pointers to
     // a dword, and the helper function.
@@ -1041,7 +1044,11 @@ private:
                 reject("the LS of a window reads user data as a value, which its pipeline's params do not hold");
             }
             const std::uint32_t member = (tess_ls() || tess_hs()) && !(tess && tess->own_params) ? 7 : 2;
-            const Id p = m.access_chain(p_uni_u32, ubo_var, {cu(member), cu(static_cast<std::uint32_t>(key / 4)), cu(static_cast<std::uint32_t>(key % 4))});
+            // BBHOST_USER_PUSH: from the push constants (translate.h); a
+            // tessellation stage, whose user data may sit in member 7, never
+            // pushes.
+            const Id p = push_var ? m.access_chain(p_push_u32, push_var, {cu(static_cast<std::uint32_t>(key / 4)), cu(static_cast<std::uint32_t>(key % 4))})
+                                  : m.access_chain(p_uni_u32, ubo_var, {cu(member), cu(static_cast<std::uint32_t>(key / 4)), cu(static_cast<std::uint32_t>(key % 4))});
             return word(m.load(t_u32, p));
         }
         if (compute() && key < 104) {
@@ -8247,6 +8254,18 @@ private:
         m.decorate(ubo_var, spv::DecBinding, {tess && tess->own_params ? tess->params_binding : kBindingParams});
         m.name(ubo_var, "params");
         interface.push_back(ubo_var);
+        // BBHOST_USER_PUSH: the translator's push block, in this stage's slot
+        // (its pipeline layout range's offset); the params block keeps its
+        // member for the stages that fall back.
+        if (user_push_eligible(opt)) {
+            const Id t_push = m.type_struct({t_user_arr});
+            m.decorate(t_push, spv::DecBlock);
+            m.member_decorate(t_push, 0, spv::DecOffset, {0});
+            push_var = m.global_variable(m.type_pointer(spv::ScPushConstant, t_push), spv::ScPushConstant);
+            p_push_u32 = m.type_pointer(spv::ScPushConstant, t_u32);
+            m.name(push_var, "user_push");
+            interface.push_back(push_var);
+        }
 
         // The reference's bindings, same numbers and types - or, bindless, the
         // same global arrays it reads (one alias per image type).
