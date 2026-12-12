@@ -73,6 +73,7 @@ struct Reach;  // host/gpu_markers.h
 }  // namespace gpu_markers
 
 namespace gpu {
+struct ObjectDraw;
 
 // BBHOST_RUN_COMMIT (render.cpp run_commit): a run worker's counters, kept
 // apart while it commits its part and added to the shared ones by the command
@@ -376,6 +377,7 @@ struct Gpu {
     std::uint32_t subgroup_size = 0;                 // VkPhysicalDeviceSubgroupProperties::subgroupSize: the default
     std::uint32_t subgroup_min = 0, subgroup_max = 0;  // VkPhysicalDeviceSubgroupSizeControlProperties
     std::uint32_t subgroup_required_stages = 0;      // ... ::requiredSubgroupSizeStages
+    bool shader_objects = false;
     bool has_gpl = false;                 // VK_EXT_graphics_pipeline_library enabled, with fast linking
     bool has_sparse = false;              // sparseBinding + sparseResidencyBuffer on a queue with SPARSE_BINDING
     // Direct memory imported as dma-bufs of the memfd (/dev/udmabuf) rather
@@ -3121,6 +3123,7 @@ public:
                    const std::vector<VkDescriptorBufferInfo>& buffers, const VkDescriptorBufferInfo* extra, std::size_t n_extra);
     // `discard`: the pipeline takes rasterizer discard as a dynamic state, set
     // on after it is bound (a draw PA_CL_CLIP_CNTL's DX_RASTERIZATION_KILL kills).
+    void bind_objects(const ObjectDraw* objects);
     void bind_pipeline(VkPipeline pipeline, bool discard = false);
     void library_state(const DrawLibraryState& s, bool has_depth_bounds);
     // `dynamic`: the params blocks' offsets (set_cache_on()), else null.
@@ -3132,8 +3135,8 @@ public:
     // shared layout's sets), with up to two dynamic offsets.
     void bind_stage_set(VkPipelineLayout layout, std::uint32_t index, VkDescriptorSet set, std::uint32_t dynamic_count = 0,
                         const std::uint32_t* dynamic = nullptr);
-    void viewport(const VkViewport& vp);
-    void scissor(const VkRect2D& sc);
+    void viewport(const VkViewport& vp, bool counted = false);
+    void scissor(const VkRect2D& sc, bool counted = false);
     void depth_bounds(float lo, float hi);
     void stencil(const std::uint32_t words[6]);
     void blend_constants(const float c[4]);

@@ -45,6 +45,7 @@
 // to bb-submit (R4).
 
 #include "host/gpu_internal.h"
+#include "host/shader_objects.h"
 #include "host/gpu_markers.h"
 #include "host/gxvk_lists.h"
 #include "host/list_resolve.h"
@@ -122,6 +123,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     std::vector<VkDescriptorBufferInfo> taken_buffers;
     VkDescriptorBufferInfo extra[2] = {};
 
+    const ObjectDraw* objects = nullptr;
+    bool counted = false;
     VkPipeline pipeline = VK_NULL_HANDLE;  // null: keep the bound one
     bool raster_discard = false;           // the pipeline's dynamic rasterizer discard, set on after the bind
     bool library = false;
@@ -196,6 +199,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         images.clear();
         write_buffer.clear();
         write_image.clear();
+        objects = nullptr;
+        counted = false;
         pipeline = VK_NULL_HANDLE;
         raster_discard = false;
         library = bind_sets = viewport = scissor = bounds = stencil = blend = index = draw = marker = false;
@@ -250,7 +255,7 @@ void prefetch_packet_for_write(const DrawPacket& p) {
 
 // Nothing a pass change must precede is in the packet yet.
 bool before_binds(const DrawPacket& p) {
-    return !p.pipeline && !p.library && !p.bind_sets && !p.stage_set_bound && !p.pushes && !p.viewport && !p.scissor && !p.bounds && !p.stencil && !p.blend &&
+    return !p.objects && !p.pipeline && !p.library && !p.bind_sets && !p.stage_set_bound && !p.pushes && !p.viewport && !p.scissor && !p.bounds && !p.stencil && !p.blend &&
            !p.index && !p.vertex_buffers && !p.draw;
 }
 
@@ -624,6 +629,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
     const bool same_pl = prev && p.pipeline && prev->pipeline == p.pipeline && prev->raster_discard == p.raster_discard && !p.end_pass &&
                          !p.begin_pass && !p.xfer_begin && !p.ncopies && !p.nregions;
     std::uint32_t skipped = 0;
+    if (p.objects) p.objects->bind(cmd);
     if (p.pipeline && !same_pl) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
     else if (p.pipeline) ++skipped;
     if (p.pipeline && p.raster_discard && !same_pl) vkCmdSetRasterizerDiscardEnable(cmd, VK_TRUE);
@@ -663,8 +669,14 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
         if (same) ++skipped;
         return same;
     };
-    if (p.viewport && !same_dyn(p.viewport, prev && prev->viewport, &p.vp, prev ? &prev->vp : nullptr, sizeof(p.vp))) vkCmdSetViewport(cmd, 0, 1, &p.vp);
-    if (p.scissor && !same_dyn(p.scissor, prev && prev->scissor, &p.sc, prev ? &prev->sc : nullptr, sizeof(p.sc))) vkCmdSetScissor(cmd, 0, 1, &p.sc);
+    if (p.viewport && !same_dyn(p.viewport, prev && prev->viewport, &p.vp, prev ? &prev->vp : nullptr, sizeof(p.vp))) {
+        if (p.counted) vkCmdSetViewportWithCount(cmd, 1, &p.vp);
+        else vkCmdSetViewport(cmd, 0, 1, &p.vp);
+    }
+    if (p.scissor && !same_dyn(p.scissor, prev && prev->scissor, &p.sc, prev ? &prev->sc : nullptr, sizeof(p.sc))) {
+        if (p.counted) vkCmdSetScissorWithCount(cmd, 1, &p.sc);
+        else vkCmdSetScissor(cmd, 0, 1, &p.sc);
+    }
     if (p.bounds && !same_dyn(p.bounds, prev && prev->bounds, p.depth_bounds, prev ? prev->depth_bounds : nullptr, sizeof(p.depth_bounds)))
         vkCmdSetDepthBounds(cmd, p.depth_bounds[0], p.depth_bounds[1]);
     if (p.stencil && !same_dyn(p.stencil, prev && prev->stencil, p.stencil_words, prev ? prev->stencil_words : nullptr, sizeof(p.stencil_words)))
@@ -2380,6 +2392,11 @@ void DrawCmds::take_sets(std::vector<VkWriteDescriptorSet>& writes, std::vector<
     p.taken_images.swap(images);
 }
 
+void DrawCmds::bind_objects(const ObjectDraw* objects) {
+    if (!packet_) return objects->bind(g_cmd());
+    static_cast<DrawPacket*>(packet_)->objects = objects;
+}
+
 void DrawCmds::bind_pipeline(VkPipeline pipeline, bool discard) {
     if (!packet_) {
         vkCmdBindPipeline(g_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -2457,23 +2474,27 @@ void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindin
     std::memcpy(p.push_infos, infos, n * sizeof(VkDescriptorBufferInfo));
 }
 
-void DrawCmds::viewport(const VkViewport& vp) {
+void DrawCmds::viewport(const VkViewport& vp, bool counted) {
     if (!packet_) {
-        vkCmdSetViewport(g_cmd(), 0, 1, &vp);
+        if (counted) vkCmdSetViewportWithCount(g_cmd(), 1, &vp);
+        else vkCmdSetViewport(g_cmd(), 0, 1, &vp);
         return;
     }
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.viewport = true;
+    p.counted = counted;
     p.vp = vp;
 }
 
-void DrawCmds::scissor(const VkRect2D& sc) {
+void DrawCmds::scissor(const VkRect2D& sc, bool counted) {
     if (!packet_) {
-        vkCmdSetScissor(g_cmd(), 0, 1, &sc);
+        if (counted) vkCmdSetScissorWithCount(g_cmd(), 1, &sc);
+        else vkCmdSetScissor(g_cmd(), 0, 1, &sc);
         return;
     }
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.scissor = true;
+    p.counted = counted;
     p.sc = sc;
 }
 

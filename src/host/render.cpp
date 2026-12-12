@@ -16,6 +16,7 @@
 #include "host/copy_census.h"
 #include "host/full_write.h"
 #include "host/gpu_internal.h"
+#include "host/shader_objects.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
@@ -358,6 +359,7 @@ struct GfxPipeline {
     // Once made, changed only by the command processor adopting an optimized relink (apply_relinks_locked), or
     // creating a deferred fallback under the readers' lock: stage 4b's pool reads it through handle_of().
     VkPipeline pipeline = VK_NULL_HANDLE;
+    std::shared_ptr<const ObjectDraw> objects;
     ShaderStage vs, ps, gs;
     // A pass of the game's velocity map (the motion blur's) by its pixel
     // shader, for the upscaler's motion (upscale_pass.cpp): the scale its
@@ -410,6 +412,7 @@ struct GfxPipeline {
     // the geometry stage above instead.
     bool gs_as_vs = false;
     bool gs_es_input = false;  // its ES takes Vulkan vertex input (a triangle GS's: the OnePass cube shadows')
+    std::vector<uint32_t> gs_vs_words;
     VkShaderModule gs_vs_module = VK_NULL_HANDLE;
     std::uint32_t gs_vertices = 0;  // a particle's vertices: one strip of them (gs_strip), or quads
     bool gs_strip = false;
@@ -520,6 +523,7 @@ inline bool lean_building_of(GfxPipeline& pl) { return std::atomic_ref<bool>(pl.
 inline VkPipeline handle_of(const GfxPipeline& pl) {
     return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.pipeline)).load(std::memory_order_acquire);
 }
+inline bool ready(const GfxPipeline& pl) { return pl.objects || handle_of(pl); }
 inline VkPipeline generic_of(const GfxPipeline& pl) {
     return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.generic)).load(std::memory_order_acquire);
 }
@@ -4331,6 +4335,7 @@ bool use_pipeline_library() {
     }();
     return on && g.has_gpl && g_set_layouts;
 }
+bool shared_shader_stages() { return g.shader_objects || use_pipeline_library(); }
 // Set on the threads that build pipelines behind the game (the precompile
 // workers, the no-fallback variants' builders); the command processor's builds
 // are the ones a draw waits for.
@@ -4404,7 +4409,7 @@ struct PipelineBuildScope {
                  "waiting for another thread's library %.2f ms; stage translations %llu; the rest %.2f ms",
                  pl.name.c_str(), pl.lean ? " (no-fallback)" : pl.layout_only ? " (fallback, laid out)" : "",
                  static_cast<unsigned long long>(hle_video_flip_count()), us / 1000.0, what,
-                 pl.failed ? "failed" : pl.prebuilt ? "built at the start" : pl.library ? "linked" : pl.pipeline ? "whole" : "not created",
+                 pl.failed ? "failed" : pl.prebuilt ? "built at the start" : pl.objects ? "shader objects" : pl.library ? "linked" : pl.pipeline ? "whole" : "not created",
                  static_cast<unsigned long long>(dn[kWorkShaderLibrary]), du[kWorkShaderLibrary] / 1000.0,
                  static_cast<unsigned long long>(dn[kWorkInterfaceLibrary]), du[kWorkInterfaceLibrary] / 1000.0,
                  static_cast<unsigned long long>(dn[kWorkLink]), du[kWorkLink] / 1000.0, static_cast<unsigned long long>(dn[kWorkWhole]),
@@ -4741,10 +4746,10 @@ void record_shader_created(int creator, const std::uint8_t* container, std::size
         // compiles at a first one) against 0.45 s of the command processor's
         // translations in a first session. The stage and pipeline manifests
         // make a later start's stages for the draws that need them.
-        if (stage == 1 && precompile_enabled() && use_pipeline_library() && (precompile_stage_mask() & 2)) {
+        if (stage == 1 && precompile_enabled() && shared_shader_stages() && (precompile_stage_mask() & 2)) {
             queue_ps_precompile(name, std::vector<std::uint8_t>(container, container + size));
         }
-        if (stage == 0 && precompile_enabled() && use_pipeline_library() && (precompile_stage_mask() & 1)) {
+        if (stage == 0 && precompile_enabled() && shared_shader_stages() && (precompile_stage_mask() & 1)) {
             queue_vs_precompile(name, std::vector<std::uint8_t>(container, container + size));
         }
     }
@@ -6066,11 +6071,12 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
         pre = it->second;
         if (const auto r = g_pmanifest.by_key.find(key); r != g_pmanifest.by_key.end()) recipe = r->second;
     }
-    if (!pre->pipeline || pre->failed) return false;
+    if (!ready(*pre) || pre->failed) return false;
     if (pre->layout != pl.layout) {  // the same stages lay out alike: a pipeline layout made for another set
         g_pmanifest.layout_differs.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    pl.objects = pre->objects;
     pl.pipeline = pre->pipeline;
     pl.library = pre->library;
     pl.generic = pre->generic;
@@ -6270,9 +6276,10 @@ VkDescriptorSetLayout tess_native_set_layout(const gcn::TranslateResult& ls, con
 
 // The pipeline layout: the vertex and pixel stages' sets, the shared sets 2
 // and 3 (an empty layout where the device has neither), and set 4.
+VkDescriptorSetLayout g_empty_layout = VK_NULL_HANDLE;
 VkPipelineLayout tess_native_pipeline_layout(VkDescriptorSetLayout vs, VkDescriptorSetLayout ps, VkDescriptorSetLayout tess) {
     std::lock_guard<std::mutex> lk(g_stage_layout_mu);
-    static VkDescriptorSetLayout empty = VK_NULL_HANDLE;  // under g_stage_layout_mu
+    auto& empty = g_empty_layout;  // under g_stage_layout_mu
     if (!empty) {
         VkDescriptorSetLayoutCreateInfo eci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         if (vkCreateDescriptorSetLayout(g.device, &eci, nullptr, &empty) != VK_SUCCESS) return VK_NULL_HANDLE;
@@ -6738,6 +6745,7 @@ bool build_gs_vertex_stage(GfxPipeline& pl, std::string& why) {
                  "%zu words",
                  pl.name.c_str(), st.vertices, st.strip ? "one strip" : "quads", st.path_emits, st.spirv.size());
     }
+    if (g.shader_objects) pl.gs_vs_words = std::move(st.spirv);
     return true;
 }
 
@@ -7375,7 +7383,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
             why = "hull module";
             return false;
         }
-        if (hlsl_on()) pl.tess_hull_spirv = lifted.spirv;
+        if (hlsl_on() || g.shader_objects) pl.tess_hull_spirv = lifted.spirv;
         pl.tess_hs = ref;
         pl.tess_hs.spirv.clear();  // the bindings are what the draws read
         pl.tess_hs.spirv.shrink_to_fit();
@@ -7739,7 +7747,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     // A native hull pipeline's vertex input is its LS's: the domain shader in
     // the vertex slot is translated as the ring path's is, without any.
     const VertexInputPlan* const vs_input = s.tess_native || s.gs ? nullptr : vertex_input;
-    const bool vs_formats_from_params = vs_input && g_vertex_format_params && use_pipeline_library() &&
+    const bool vs_formats_from_params = vs_input && g_vertex_format_params && shared_shader_stages() &&
                                         gcn::vertex_formats_from_params_supported(vs_input->elements);
     pl.vs_formats_from_params = vs_formats_from_params;
     pl.clip_discard = clip_discard;
@@ -8201,10 +8209,10 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         // vertex shader it runs with. (Libraries laid out with their own set only,
         // a null or empty set in the other stage's slot and independent sets,
         // fast-linked into pipelines that lost the device on the RTX 4070 driver.)
-        pl.set_layouts[0] = use_pipeline_library() ? g.gfx_set_layout : stage_set_layout(pl.vs.meta());
+        pl.set_layouts[0] = shared_shader_stages() ? g.gfx_set_layout : stage_set_layout(pl.vs.meta());
         // Under libraries both sets take the shared layout, so a vertex shader's
         // pre-rasterization library does not depend on its pixel shader (step 6b).
-        pl.set_layouts[1] = use_pipeline_library() ? g.gfx_set_layout : stage_set_layout(pl.ps.meta());  // params only without a PS
+        pl.set_layouts[1] = shared_shader_stages() ? g.gfx_set_layout : stage_set_layout(pl.ps.meta());  // params only without a PS
         pl.layout = pl.set_layouts[0] && pl.set_layouts[1] ? stage_pipeline_layout(pl.set_layouts[0], pl.set_layouts[1]) : VK_NULL_HANDLE;
         if (pl.tess_set_layout) {  // a native hull pipeline's, or a particle LS's constant buffers
             pl.layout = pl.set_layouts[0] && pl.set_layouts[1] ? tess_native_pipeline_layout(pl.set_layouts[0], pl.set_layouts[1], pl.tess_set_layout)
@@ -9267,7 +9275,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
     t_tess_ls_fetch = nullptr;
     t_library_owner = nullptr;
     t_replaying = false;
-    ok = ok && key != 0 && pl->pipeline;
+    ok = ok && key != 0 && ready(*pl);
     // The host tessellator's LS passes the recorded draws ran: their compute
     // pipelines too, or a draw builds them on the command processor.
     if (ok) ls_pass_prebuild(r);
@@ -9475,6 +9483,25 @@ const bool g_eft_twins = [] {
 }();
 std::atomic<std::uint64_t> g_eft_twins_built{0};
 
+VkPipeline warm_vertex(const ShaderStage& vs, VkPipelineLayout layout, const VkDescriptorSetLayout* sets, bool keep = true) {
+    if (g.shader_objects && shader_object(VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, vs.meta().spirv, {}))
+        return kLibraryWarmed;
+    if (!use_pipeline_library()) return VK_NULL_HANDLE;
+    return pre_raster_library(vs, {}, VK_POLYGON_MODE_FILL, false, layout, sets, nullptr, nullptr, keep);
+}
+
+VkPipeline warm_fragment(const gcn::TranslateResult& meta, VkShaderModule module, VkDescriptorSetLayout set, VkPipelineLayout layout,
+                         bool keep = true) {
+    if (g.shader_objects) {
+        VkPipelineShaderStageCreateInfo info{};
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave{};
+        fragment_stage_wave(meta, info, wave);
+        if (shader_object(VK_SHADER_STAGE_FRAGMENT_BIT, 0, meta.spirv, info)) return kLibraryWarmed;
+    }
+    if (!use_pipeline_library()) return VK_NULL_HANDLE;
+    return fragment_library(meta, module, set, layout, nullptr, keep);
+}
+
 // An edited shader of a program compiled ahead (host/shader_overrides.h):
 // beside the game's own stage `key`, its lifted variant under the program's
 // salt as it stands now - the key a draw makes with that salt - with its
@@ -9506,7 +9533,7 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
     cache_stage(skey, st.meta(), st.module, true);
     const RunOnlyCache run_only(true);
     t_library_owner = name.c_str();
-    if (use_pipeline_library()) library(st);
+    if (shared_shader_stages()) library(st);
     t_library_owner = nullptr;
 }
 
@@ -9613,13 +9640,13 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     }
     if (!job.sweep) w.translate_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
     const auto t1 = std::chrono::steady_clock::now();
-    const bool libraries = use_pipeline_library();  // without them the stage alone (precompile_enabled)
+    const bool libraries = shared_shader_stages();  // without them the stage alone (precompile_enabled)
     const VkDescriptorSetLayout set = g.gfx_set_layout;  // both sets take the shared layout under libraries (build_gfx_pipeline)
     const VkPipelineLayout layout = set && libraries ? stage_pipeline_layout(g.gfx_set_layout, set) : VK_NULL_HANDLE;
     dump_spirv("precompile-" + job.name, stage.meta().spirv);
     t_library_owner = job.name.c_str();
     const VkPipeline library = !libraries ? kLibraryWarmed
-                               : layout   ? fragment_library(stage.meta(), stage.module, set, layout, nullptr, !job.sweep)
+                               : layout   ? warm_fragment(stage.meta(), stage.module, set, layout, !job.sweep)
                                           : VK_NULL_HANDLE;
     t_library_owner = nullptr;
     if (!job.sweep) w.library_us.fetch_add(pl_us_since(t1), std::memory_order_relaxed);
@@ -9656,7 +9683,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
             if (ok && cacheable) cache_stage(twin_key, twin, twin_module, stage.lifted);
         }
         t_library_owner = job.name.c_str();
-        ok = ok && (!libraries || fragment_library(twin, twin_module, set, layout, nullptr, !job.sweep) != VK_NULL_HANDLE);
+        ok = ok && (!libraries || warm_fragment(twin, twin_module, set, layout, !job.sweep) != VK_NULL_HANDLE);
         t_library_owner = nullptr;
         // Uncached, the module served the library build only.
         if (!have && !cacheable && twin_module) vkDestroyShaderModule(g.device, twin_module, nullptr);
@@ -9667,7 +9694,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     if (lift && cacheable) {
         const gcn::TranslateOptions options = ps_translate_options(in);
         precompile_salted(job.name, key, false, prog, options, nullptr, [&](const ShaderStage& st) {
-            if (!layout || !fragment_library(st.meta(), st.module, set, layout)) return false;
+            if (!layout || !warm_fragment(st.meta(), st.module, set, layout)) return false;
             if (!twin_key) return true;
             gcn::TranslateResult twin = st.meta();
             VkShaderModule twin_module = VK_NULL_HANDLE;
@@ -9676,7 +9703,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
             spirv_drop_early_fragment_tests(twin.spirv);
             if (!make_module(twin.spirv, twin_module)) return false;
             cache_stage(salted_twin, twin, twin_module, true);
-            return fragment_library(twin, twin_module, set, layout) != VK_NULL_HANDLE;
+            return warm_fragment(twin, twin_module, set, layout) != VK_NULL_HANDLE;
         });
     }
     if (job.sweep) {
@@ -9789,16 +9816,15 @@ void precompile_manifest(const ManifestStage& m) {
         ok = stage.meta().ok() && make_module(stage.meta().spirv, stage.module);
         if (ok && g_stage_cache_on) cache_stage(key, stage.meta(), stage.module, stage.lifted);
     }
-    if (ok && !m.tess_hw && !m.domain_level && use_pipeline_library()) {
+    if (ok && !m.tess_hw && !m.domain_level && shared_shader_stages()) {
         const VkDescriptorSetLayout set = g.gfx_set_layout;  // both sets take the shared layout under libraries
         const VkDescriptorSetLayout sets[2] = {set, set};
         const VkPipelineLayout layout = set ? stage_pipeline_layout(set, set) : VK_NULL_HANDLE;
         t_library_owner = m.name.c_str();
         if (m.stage) {
-            ok = layout && fragment_library(stage.meta(), stage.module, set, layout) != VK_NULL_HANDLE;
+            ok = layout && warm_fragment(stage.meta(), stage.module, set, layout) != VK_NULL_HANDLE;
         } else {
-            const ShaderStage no_gs;
-            ok = layout && pre_raster_library(stage, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets) != VK_NULL_HANDLE;
+            ok = layout && warm_vertex(stage, layout, sets) != VK_NULL_HANDLE;
         }
         t_library_owner = nullptr;
     }
@@ -9807,10 +9833,9 @@ void precompile_manifest(const ManifestStage& m) {
         const VkDescriptorSetLayout set = g.gfx_set_layout;
         const VkDescriptorSetLayout sets[2] = {set, set};
         const VkPipelineLayout layout = set ? stage_pipeline_layout(set, set) : VK_NULL_HANDLE;
-        const ShaderStage no_gs;
         if (m.stage) {
             precompile_salted(m.name, key, false, prog, ps_translate_options(m.ps_inputs()), nullptr, [&](const ShaderStage& st) {
-                return layout && fragment_library(st.meta(), st.module, set, layout) != VK_NULL_HANDLE;
+                return layout && warm_fragment(st.meta(), st.module, set, layout) != VK_NULL_HANDLE;
             });
         } else if (m.tess_hw) {  // a domain shader on the host's tessellator: no library of its own
             gcn::TessLift tl;
@@ -9820,7 +9845,7 @@ void precompile_manifest(const ManifestStage& m) {
         } else {
             precompile_salted(m.name, key, true, prog, vs_translate_options(m.vs_inputs(), m.fetch_words.empty() ? nullptr : &fetch_prog), nullptr,
                               [&](const ShaderStage& st) {
-                                  return layout && pre_raster_library(st, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets) != VK_NULL_HANDLE;
+                                  return layout && warm_vertex(st, layout, sets) != VK_NULL_HANDLE;
                               });
         }
     }
@@ -9898,7 +9923,7 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
     // formats as constants (build_gfx_pipeline's vs_formats_from_params), which
     // only the draw's vertex buffers give: nothing to make ahead but the ones
     // with no vertex inputs.
-    if (!use_pipeline_library() && !fetchless) return give_up("formats are the draw's without pipeline libraries");
+    if (!shared_shader_stages() && !fetchless) return give_up("formats are the draw's without pipeline libraries");
     if (inputs > 16 || input_table + inputs * 4 > c.size()) return give_up("an input table past 16 entries or the container");
     Precompiler::VsRecord rec;
     for (std::size_t k = 0; k < inputs; ++k) {
@@ -9968,14 +9993,13 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
         }
         if (!job.sweep) w.vs_translate_us.fetch_add(pl_us_since(tb), std::memory_order_relaxed);
         const auto t1 = std::chrono::steady_clock::now();
-        const bool libraries = use_pipeline_library();  // without them the stage alone (precompile_enabled)
+        const bool libraries = shared_shader_stages();  // without them the stage alone (precompile_enabled)
         const VkDescriptorSetLayout sets[2] = {g.gfx_set_layout, g.gfx_set_layout};  // both sets take the shared layout under libraries
         const VkPipelineLayout layout = libraries ? stage_pipeline_layout(g.gfx_set_layout, g.gfx_set_layout) : VK_NULL_HANDLE;
-        const ShaderStage no_gs;
         t_library_owner = job.name.c_str();
         const VkPipeline library =
             !libraries ? kLibraryWarmed
-            : layout   ? pre_raster_library(stage, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets, nullptr, nullptr, !job.sweep)
+            : layout   ? warm_vertex(stage, layout, sets, !job.sweep)
                        : VK_NULL_HANDLE;
         t_library_owner = nullptr;
         if (job.sweep && stage.module) vkDestroyShaderModule(g.device, stage.module, nullptr);  // it served the library build only
@@ -9987,7 +10011,7 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
         // The program's edited shaders: its variant beside it.
         if (lift && cacheable) {
             precompile_salted(job.name, key, true, prog, vs_translate_options(in, nullptr), nullptr, [&](const ShaderStage& st) {
-                return layout && pre_raster_library(st, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets) != VK_NULL_HANDLE;
+                return layout && warm_vertex(st, layout, sets) != VK_NULL_HANDLE;
             });
         }
         return true;
@@ -10108,6 +10132,7 @@ std::string sweep_stamp() {
     char buf[256];
     std::snprintf(buf, sizeof(buf), "translator %s\ndevice %08x:%08x:%08x:%s\n", translator_fingerprint(), props.vendorID, props.deviceID,
                   props.driverVersion, uuid);
+    if (g.shader_objects) return std::string("shader objects\n") + buf;
     return buf;
 }
 void sweep_thread(int index) {
@@ -10231,7 +10256,7 @@ void shader_sweep_start(const std::string& stamp_path, const std::string& eboot_
     const bool force = session || e[0] == '2';
     // Without pipeline libraries the compile session still makes every stage:
     // translations, lifts and DXC's modules, for the caches.
-    if (!precompile_enabled() || (!use_pipeline_library() && !session) || stamp_path.empty()) {
+    if (!precompile_enabled() || (!shared_shader_stages() && !session) || stamp_path.empty()) {
         if (force) host_log("render: shader sweep: not without pipeline libraries and the shader caches");
         return;
     }
@@ -11334,7 +11359,8 @@ int hlsl_stages_from_lifts(GfxPipeline& pl, bool make) {
         hull.spirv = pl.tess_hull_spirv;
         if (const std::shared_ptr<const CachedStage> lift = hlsl_lift_stage(hull, make)) {
             pl.tess_tcs = lift->module;
-            pl.tess_hull_spirv.clear();
+            if (g.shader_objects) pl.tess_hull_spirv = lift->meta.spirv;
+            else pl.tess_hull_spirv.clear();
             ++swapped;
         }
     }
@@ -11510,6 +11536,48 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     gpci.pDynamicState = &dsi;
     gpci.layout = pl.layout ? pl.layout : g.gfx_pipe_layout;
     const auto t0 = std::chrono::steady_clock::now();
+    if (g.shader_objects) {
+        auto draw = std::make_shared<ObjectDraw>();
+        const auto make = [&](int index, VkShaderStageFlagBits bit, VkShaderStageFlags next, const std::vector<uint32_t>& code) {
+            VkPipelineShaderStageCreateInfo info{};
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave{};
+            if (bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
+                if (linked) fragment_stage_wave(pl.ps.meta(), info, wave);
+                else info = stages.back();
+            }
+            draw->shaders[index] = shader_object(bit, next, code, info, pl.tess_set_layout,
+                                                 pl.tess_set_layout ? g_empty_layout : VK_NULL_HANDLE);
+            return draw->shaders[index] != VK_NULL_HANDLE;
+        };
+        const bool geo = (pl.gs_native && !pl.gs_as_vs) || pl.gs.module;
+        const auto next = geo ? VK_SHADER_STAGE_GEOMETRY_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+        bool ok;
+        if (pl.tess_hw) {
+            const auto control = pl.tess_native ? pl.tess_hull_spirv : s.tess_hull ? tess_hull_spirv(s)
+                : gcn::make_tess_constant_tcs(s.tess_outer, s.tess_inner, s.tess_control_points, pl.tess_attrs ? pl.tess_attr_vec4s : 0);
+            static const auto passthrough = gcn::make_tess_passthrough_vs();
+            ok = make(0, VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                      pl.tess_attrs || pl.tess_native ? pl.tess_ls.meta().spirv : passthrough) &&
+                 make(3, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, control) &&
+                 make(4, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, next, pl.vs.meta().spirv);
+        } else {
+            ok = make(0, VK_SHADER_STAGE_VERTEX_BIT, next, pl.gs_as_vs ? pl.gs_vs_words :
+                      pl.gs_native ? pl.gs_es.meta().spirv : pl.vs.meta().spirv);
+        }
+        if (ok && geo) ok = make(1, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                 pl.gs_native ? pl.vs.meta().spirv : pl.gs.meta().spirv);
+        if (ok && pl.ps.module) ok = make(2, VK_SHADER_STAGE_FRAGMENT_BIT, 0, pl.ps.meta().spirv);
+        if (ok) {
+            draw->prepare(f, vi, ia.topology, pl.tess_hw ? ts.patchControlPoints : 0);
+            pl.objects = std::move(draw);
+            pl.raster_discard = f.rasterizer_discard;
+            if (content_key && !t_replaying) recipe_note_created(pl, content_key);
+            t_library_owner = owner;
+            if (!t_pipeline_worker) g_pl_create_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
+            g.gfx_pipelines.fetch_add(1);
+            return true;
+        }
+    }
     // A whole pipeline, without libraries: the driver compiles every stage.
     const auto create_whole = [&] {
         const auto w0 = std::chrono::steady_clock::now();
@@ -17008,6 +17076,7 @@ void host_gpu_pipeline_work(std::uint64_t out[14]) {
 struct RecordedState {
     std::uint64_t serial = ~0ull;  // Gpu::record_serial of the recording this describes
     VkPipeline pipeline = VK_NULL_HANDLE;
+    const ObjectDraw* objects = nullptr;
     bool viewport_set = false, scissor_set = false, bounds_set = false, stencil_set = false, blend_set = false;
     VkViewport viewport{};
     VkRect2D scissor{};
@@ -19470,7 +19539,7 @@ void pack_vertex_input(VertexInputPlan& p, bool ask_usable = true) {
 // one component a channel (broken geometry wherever a shipped list or an
 // earlier session's manifest replayed on such a run).
 void replan_recorded_vertex_input(VertexInputPlan& p, bool tess_native) {
-    const bool draws_pack = g_vertex_pack && !tess_native && g_vertex_format_params && use_pipeline_library() &&
+    const bool draws_pack = g_vertex_pack && !tess_native && g_vertex_format_params && shared_shader_stages() &&
                             gcn::vertex_formats_from_params_supported(p.elements);
     if (!draws_pack && g_vertex_key_packing) {
         unpack_vertex_attributes(p.elements, p.attributes);  // host/vertex_plan.h
@@ -23980,7 +24049,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (digest) {
         t_run_digest = RunDigest{};
         t_ring_cb[0] = t_ring_cb[1] = RingCbNote{};
-        t_run_digest.part_first = part && rs.pipeline == VK_NULL_HANDLE;  // for the log: its part bound nothing yet
+        t_run_digest.part_first = part && !rs.objects && rs.pipeline == VK_NULL_HANDLE;  // for the log: its part bound nothing yet
         t_run_digest.flip = hle_video_flip_count();
     }
     // BBHOST_RUN_BATCH: how many times the GPU mutex has been taken, this take
@@ -24479,7 +24548,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (part && run->stop >= 0) return false;  // its programs or vertex input stopped it (BBHOST_RUN_COMMIT)
     // Elements a vertex shader reading its formats from its params can take
     // packed (build_gfx_pipeline decides vs_formats_from_params the same way).
-    if (use_vertex_input && g_vertex_pack && !(t_tess && t_tess->native) && !s.gs && g_vertex_format_params && use_pipeline_library() &&
+    if (use_vertex_input && g_vertex_pack && !(t_tess && t_tess->native) && !s.gs && g_vertex_format_params && shared_shader_stages() &&
         gcn::vertex_formats_from_params_supported(vertex_input.elements))
         pack_vertex_input(vertex_input);
     if (use_vertex_input && velo_cloth_vs(vs_name)) {
@@ -24807,8 +24876,8 @@ static bool draw_impl(const GpuDraw& d) {
     GfxPipeline& pl = gfx_pipeline(s, key, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
                                    tess_native || gs_native, vertex_plan, tess_native || gs_native || !lean_first, layout_only);
     pipeline_timer.next(kPhaseBind);
-    if (tess_native && (pl.failed || !pl.tess_native || !pl.pipeline)) return tess_native_refuse("its native pipeline was not built");
-    if (gs_native && (pl.failed || !pl.gs_native || !pl.pipeline)) return gs_refuse("its pipeline was not built");
+    if (tess_native && (pl.failed || !pl.tess_native || !ready(pl))) return tess_native_refuse("its native pipeline was not built");
+    if (gs_native && (pl.failed || !pl.gs_native || !ready(pl))) return gs_refuse("its pipeline was not built");
     // An LS pass the command processor had to build for this draw (no recipe
     // held it) joins the recipe of the pipeline drawing it: a take or a build
     // adds only the first draw's pass, and one pipeline meets several (the
@@ -25651,7 +25720,7 @@ static bool draw_impl(const GpuDraw& d) {
     bool user_partial[2] = {false, false};
     if (g_skip_tables && g.cb_lean && gx_records) {
         const GfxPipeline* lean = lean_of(pl);
-        if (lean && !lean->failed && handle_of(*lean)) {
+        if (lean && !lean->failed && ready(*lean)) {
             table_masks[0] = lean->table_reads[0];
             table_masks[1] = lean->table_reads[1];
             if (g_skip_user_data) {
@@ -26561,7 +26630,7 @@ static bool draw_impl(const GpuDraw& d) {
             // A worker builds the variant only while a created fallback can draw
             // meanwhile; otherwise (BBHOST_LEAN_FIRST) it is built here, and the
             // fallback is never created unless a draw lacks a binding.
-            if (g_async_pipelines && pl.pipeline && !g_dump_spirv && !g_token_user_data_check) {
+            if (g_async_pipelines && ready(pl) && !g_dump_spirv && !g_token_user_data_check) {
                 queue_lean_variant(pl, lean_key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes,
                                    ps_sampler_modes, vertex_plan);
             } else {
@@ -26671,7 +26740,7 @@ static bool draw_impl(const GpuDraw& d) {
             if (!meta.buffers.empty()) bound = bound && stage_params[st].cb_valid == (1u << meta.buffers.size()) - 1;
         }
         GfxPipeline* const lean = lean_of(pl);
-        if (bound && any_buffers && g.cb_lean && lean && !lean->failed && handle_of(*lean) && lean->layout == pl.layout) {
+        if (bound && any_buffers && g.cb_lean && lean && !lean->failed && ready(*lean) && lean->layout == pl.layout) {
             bind_pl = lean;
             g_skip_rebuilds_lean.fetch_add(1, std::memory_order_relaxed);
         }
@@ -27366,7 +27435,7 @@ static bool draw_impl(const GpuDraw& d) {
     // BBHOST_LAYOUT_FROM_LEAN: a draw that reads constant buffers through the
     // page table needs the fallback's own translation. Without constant
     // buffers the two variants translate alike, and its stages serve.
-    if (!handle_of(*bind_pl)) {
+    if (!ready(*bind_pl)) {
         if (run_part_stop(kRunStopPipeline)) return false;  // made in order (BBHOST_RUN_COMMIT; stage 4b's pool)
         // The pipeline is made, and stage 4b's pool may be reading it: its stages translated again in place and its
         // handle created under the readers' lock (host/cache_rw.h), so no pool draw meets either half done.
@@ -27420,15 +27489,19 @@ static bool draw_impl(const GpuDraw& d) {
             bump(g_spec_w3_misses);
         }
     }
-    if (rs.pipeline != bind_vk) {
-        cmds.bind_pipeline(bind_vk, bind_pl->raster_discard);
+    const ObjectDraw* objects = bind_pl->objects.get();
+    if (rs.pipeline != bind_vk || rs.objects != objects) {
+        if (bool(rs.objects) != bool(objects)) rs.viewport_set = rs.scissor_set = rs.library_set = false;
+        if (objects) cmds.bind_objects(objects);
+        else cmds.bind_pipeline(bind_vk, bind_pl->raster_discard);
+        rs.objects = objects;
         rs.pipeline = bind_vk;
         // A pipeline with this state static (the host tessellator's are built
         // whole) leaves the dynamic values invalid: the next library draw sets
         // them all again, not only what changed.
-        if (!bind_pl->library) rs.library_set = false;
+        if (!objects && !bind_pl->library) rs.library_set = false;
     }
-    if (bind_pl->library) {  // BBHOST_PIPELINE_LIBRARY: rasterizer, depth and stencil state per draw
+    if (objects || bind_pl->library) {  // BBHOST_PIPELINE_LIBRARY: rasterizer, depth and stencil state per draw
         GfxFixedState d;
         fixed_raster_depth(s, d);
         DrawLibraryState now;
@@ -27600,7 +27673,7 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     if (!rs.viewport_set || std::memcmp(&rs.viewport, &vp, sizeof(vp)) != 0) {
-        cmds.viewport(vp);
+        cmds.viewport(vp, objects != nullptr);
         rs.viewport = vp;
         rs.viewport_set = true;
     }
@@ -27618,7 +27691,7 @@ static bool draw_impl(const GpuDraw& d) {
         return true;  // fully scissored out
     }
     if (!rs.scissor_set || std::memcmp(&rs.scissor, &sc, sizeof(sc)) != 0) {
-        cmds.scissor(sc);
+        cmds.scissor(sc, objects != nullptr);
         rs.scissor = sc;
         rs.scissor_set = true;
     }
@@ -32294,7 +32367,7 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
     ours.device = props.deviceID;
     ours.driver = props.driverVersion;
     std::memcpy(ours.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
-    ours.libraries = use_pipeline_library();
+    ours.libraries = shared_shader_stages();
     std::uint32_t run = 0, unread = 0;
     recipe_file::Origin theirs = ours;
     std::vector<std::shared_ptr<PipelineRecipe>> recipes;
@@ -32455,7 +32528,7 @@ void pipeline_manifest_save(const std::string& path) {
     ours.device = props.deviceID;
     ours.driver = props.driverVersion;
     std::memcpy(ours.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
-    ours.libraries = use_pipeline_library();
+    ours.libraries = shared_shader_stages();
     manifest_file::Writer out;
     out.u32(recipe_file::kMagic);
     out.u32(recipe_file::kVersion);

@@ -14,6 +14,7 @@
 #include "host/draw_capture.h"
 #include "host/gpu_catch_up.h"
 #include "host/gpu_internal.h"
+#include "host/shader_objects.h"
 #include "host/gpu_markers.h"
 #include "host/gxvk.h"
 #include "host/gxvk_table.h"
@@ -3216,7 +3217,7 @@ static void shader_caches_check_build() {
     } else {
         std::uintmax_t freed = 0;
         int removed = 0;
-        for (const std::string& path : {pipelines, translation_cache_path()}) {
+        for (const std::string& path : {pipelines, translation_cache_path(), dir + "vulkan-shader-objects.bin"}) {
             const std::uintmax_t bytes = std::filesystem::file_size(path, ec);
             if (ec) continue;
             if (std::filesystem::remove(path, ec)) freed += bytes, ++removed;
@@ -4348,6 +4349,7 @@ bool init_locked() {
                      stages, subp.supportedOperations);
         }
     }
+    bool mesh_supported = false;
     {
         // Shader-level compile paths: D3D11 titles compile
         // each stage once when it is created and keep state separate; these are
@@ -4362,6 +4364,14 @@ bool init_locked() {
             }
             return false;
         };
+        const char* objects = std::getenv("BBHOST_SHADER_OBJECTS");
+        if (has(VK_EXT_SHADER_OBJECT_EXTENSION_NAME) && !(objects && *objects == '0')) {
+            VkPhysicalDeviceShaderObjectFeaturesEXT so{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT};
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &so};
+            vkGetPhysicalDeviceFeatures2(g.phys, &query);
+            g.shader_objects = so.shaderObject;
+            mesh_supported = has(VK_NV_MESH_SHADER_EXTENSION_NAME) || has(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        }
         const bool gpl = has("VK_EXT_graphics_pipeline_library") && has("VK_KHR_pipeline_library");
         VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gplp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
         if (gpl) {
@@ -4928,6 +4938,13 @@ bool init_locked() {
             host_log("gpu: bindless asked for, but the device lacks descriptor indexing or push descriptors; off");
         }
     }
+    // GOW3decomp saw device loss on pre-Turing proprietary NVIDIA drivers.
+    if (g.pipeline_stats || (g.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY && !mesh_supported)) g.shader_objects = false;
+    VkPhysicalDeviceShaderObjectFeaturesEXT objects{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT, f2.pNext, VK_TRUE};
+    if (g.shader_objects) {
+        f2.pNext = &objects;
+        dext.push_back(VK_EXT_SHADER_OBJECT_EXTENSION_NAME);
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
@@ -4938,6 +4955,13 @@ bool init_locked() {
     VkResult dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
     upscaler_device_done(dr);
     if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    if (dr != VK_SUCCESS && g.shader_objects) {
+        host_log("gpu: device creation with shader objects failed (%d), retrying without them", int(dr));
+        g.shader_objects = false;
+        f2.pNext = objects.pNext;
+        --dci.enabledExtensionCount;
+        dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    }
     if (dr == VK_SUCCESS) upscaler_attach(g.instance, g.phys, g.device, kSlots + 2);
     if (dr == VK_SUCCESS && g.has_push_descriptor) {
         g.cmd_push_descriptor_set =
@@ -5072,6 +5096,8 @@ bool init_locked() {
     // The driver ignores data from another device or driver version; another
     // translator throws it away itself (and its translations with it).
     shader_caches_check_build();
+    if (g.shader_objects) g.shader_objects = init_shader_objects(pipeline_cache_path());
+    host_log("gpu: graphics shader objects %s", g.shader_objects ? "enabled" : "off, using pipelines");
     std::vector<char> cache_data;
     if (const std::string path = pipeline_cache_path(); !path.empty()) {
         std::ifstream in(path, std::ios::binary);
@@ -11335,6 +11361,7 @@ void host_gpu_save_pipeline_cache_at_exit() {
         g_cache_divert.store(false);
     }
     save_pipeline_cache_now(path, false);  // the flag stays set: no save after this one
+    if (g.shader_objects) save_shader_objects();
     stage_manifest_save(stage_manifest_path());
     pipeline_manifest_save(pipeline_manifest_path());
     translation_cache_save(translation_cache_path(), true);
