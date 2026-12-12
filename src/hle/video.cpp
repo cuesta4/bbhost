@@ -803,18 +803,6 @@ void start_vsync() {
             while (g_vsync_run.load()) {
                 // Follow the display's rate, asked once a second so a window
                 // dragged to another monitor follows it.
-                //
-                // Not its *phase*: that needs a real vsync signal to lock to
-                // (VK_KHR_present_wait, or the presentation-timing
-                // extension). Steering by when the presenting thread's last
-                // present returned was tried and removed - that thread runs
-                // behind this one, and where there is no real vsync (a
-                // compositor, a virtual display) the present returns at once,
-                // so the timestamp carries no phase at all and the loop
-                // chases its own tail: asked for 30 Hz it ran at 40, and
-                // correcting modulo the period made it wander instead
-                // (26.7 and 57.1 for 30 and 50). A rate with no phase is
-                // honest; a phase locked to nothing is not.
                 if (!forced_rate && (vcount % 60) == 0) {
                     const float hz = host_window_refresh_hz();
                     const auto want = hz >= 20.0f && hz <= 1000.0f ? period_for(hz) : kDefaultPeriod;
@@ -830,6 +818,8 @@ void start_vsync() {
                     }
                 }
                 next += period;
+                // Follow the same present_wait phase correction as the limiter.
+                if (!forced_rate) next += std::chrono::microseconds(host_tick_shift_us());
                 // On the high-resolution waitable timer (host_sleep_until ->
                 // host_sleep_us), to an absolute deadline, so a late tick does
                 // not move the ones after it.

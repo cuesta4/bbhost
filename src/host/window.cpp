@@ -49,6 +49,7 @@
 #if defined(BBHOST_HAVE_SDL3)
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#include "host/display_pacing.h"
 #include <vulkan/vulkan.h>
 #if defined(_WIN32)
 // VK_EXT_full_screen_exclusive's structure and query (exclusive_policy) are
@@ -66,6 +67,8 @@ static std::atomic<void (*)(int, int)> g_on_pixels{nullptr};
 void note_window_display();  // the window's display's size, for any thread (host_window_display_now)
 
 namespace {
+
+std::atomic<std::int64_t> g_limiter_shift{0}, g_tick_shift{0};
 
 std::atomic<bool> g_active{false};
 std::mutex g_pad_mu;
@@ -162,9 +165,7 @@ std::atomic<int> g_mode_w{0}, g_mode_h{0};
 // Stay borderless: Borderless never made exclusive (exclusive_policy).
 std::atomic<bool> g_want_stay_borderless{false};
 std::atomic<bool> g_want_vsync{true};
-// When the presenting thread last finished a present, and how many it has
-// finished: with V-Sync on that instant is a display vblank, which is the
-// phase the flip clock steers towards.
+// CPU present returns for diagnostics. Only present_wait drives phase.
 std::atomic<std::uint64_t> g_present_last_ns{0}, g_present_serial{0};
 std::atomic<bool> g_swap_dirty{false};
 // The presenting thread's id (host_thread_id), for the focus lines to ask the
@@ -396,6 +397,14 @@ struct Presenter {
     std::uint64_t frames = 0;
 };
 Presenter g_vk;
+display_pacing::Feedback g_feedback;
+display_pacing::Pacer g_display;
+
+void reset_display_pacing() {
+    g_display = {};
+    g_limiter_shift.store(0, std::memory_order_relaxed);
+    g_tick_shift.store(0, std::memory_order_relaxed);
+}
 
 // ---- How a frame reaches the display, and the switches back ----------------
 // BBHOST_PRESENT_LEGACY=1 puts every one of these back as it was before them,
@@ -675,6 +684,9 @@ void framegen_end_for_idle() {
 }
 
 bool vk_create_swapchain() {
+    // Even passing oldSwapchain to vkCreateSwapchainKHR retires it.
+    g_feedback.stop();
+    reset_display_pacing();
     VkSurfaceCapabilitiesKHR caps{};
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps);
     std::uint32_t nfmt = 0;
@@ -811,6 +823,8 @@ bool vk_create_swapchain() {
     }
     [[maybe_unused]] const std::string modules_after = host_graphics_modules();
     g_vk.mode = sci.presentMode;
+    if (!fg && g_feedback.wait && (g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR))
+        g_feedback.start(g_vk.device, g_vk.swapchain);
     if (old) {
         vkDestroySwapchainKHR(g_vk.device, old, nullptr);
         host_log("present: swapchain %ux%u", g_vk.extent.width, g_vk.extent.height);
@@ -928,6 +942,8 @@ bool vk_start() {
     vkGetPhysicalDeviceProperties2(g_vk.phys, &props2);
     const VkPhysicalDeviceProperties& props = props2.properties;
     g_vk.gpu_wait = present_gpu_wait_default(drv.driverID);
+    if (!present_env_off("BBHOST_PRESENT_WAIT") && !present_env_off("BBHOST_PRESENT_PACE"))
+        g_feedback.wait = reinterpret_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(g_vk.device, "vkWaitForPresentKHR"));
     if (!vk_create_swapchain()) {
         return false;
     }
@@ -1304,6 +1320,36 @@ struct PresentPacer {
     }
 };
 PresentPacer g_pacer;
+
+bool adaptive_pace(std::int64_t arrival, bool fifo) {
+    const auto interval = frame_rate_present_interval_us();
+    const bool variable = host_settings_ref().vrr || g_vrr_seen.load(std::memory_order_relaxed);
+    const bool feedback = g_feedback.worker.joinable();
+    if (!arrival || !fifo || !g_present_pace || framegen_active() || interval <= 0 || (!feedback && !variable)) {
+        if (g_display.interval) reset_display_pacing();
+        return false;
+    }
+    const float hz = host_window_refresh_hz();
+    const auto refresh = hz >= 20 && hz <= 1000 ? std::llround(1e6 / hz) : 0;
+    auto& p = g_display;
+    if (interval != p.interval || refresh != p.refresh || variable != p.variable || arrival <= p.last || arrival - p.last > 250000) {
+        reset_display_pacing();
+        p.interval = interval;
+        p.refresh = refresh;
+        p.variable = variable;
+    }
+    if (feedback) {
+        const auto s = g_feedback.take();
+        if (s.id && p.first && s.arrival >= p.first) {
+            const auto shift = p.observe(s);
+            g_limiter_shift.store(shift, std::memory_order_relaxed);
+            g_tick_shift.store(shift, std::memory_order_relaxed);
+        }
+    }
+    p.arrive(arrival);
+    g_pacer.slot_us = g_pacer.interval_us = 0;
+    return true;
+}
 
 // What the presenting thread did over the last 300 presents, for the second
 // `present:` line. Only that thread touches it.
@@ -1760,16 +1806,33 @@ bool vk_present() {
     const auto t_submitted = std::chrono::steady_clock::now();
     // The frame done on the GPU before the present is asked for, on no lock
     // (BBHOST_PRESENT_GPU_WAIT). Bounded: a lost device signals nothing.
-    if (g_vk.gpu_wait) {
+    const bool fifo = g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+    const auto arrival = static_cast<std::int64_t>(flip.arrived_ns / 1000);
+    const bool adaptive = adaptive_pace(arrival, fifo);
+    bool ready = false;
+    if (g_vk.gpu_wait || adaptive) {
         present_step("waiting for the frame on the GPU");
         slow_calls::Scope timed(kCopyGpuSite);
-        vkWaitForFences(g_vk.device, 1, &g_vk.fence, VK_TRUE, 1000000000ull);
+        const auto left = g_display.grid + g_display.interval * 9 / 10 - display_pacing::now();
+        const auto timeout = g_vk.gpu_wait ? 1000000000ull : static_cast<std::uint64_t>(std::max<std::int64_t>(0, left)) * 1000;
+        ready = vkWaitForFences(g_vk.device, 1, &g_vk.fence, VK_TRUE, timeout) == VK_SUCCESS;
     }
     const auto t_gpu_done = std::chrono::steady_clock::now();
     present_step("pacing");
-    if (g_present_pace && (g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) && g_window)
+    if (g_present_pace && fifo && g_window)
         vblank_watch_start(SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
-    g_pacer.pace(g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR, framegen_active());
+    if (adaptive) {
+        const auto due = g_display.ready(ready ? display_pacing::now() : 0);
+        const auto delay = due - display_pacing::now();
+        if (delay > 400) host_sleep_us(static_cast<std::uint64_t>(delay - 400));
+        while (due && display_pacing::now() < due) {
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
+    } else {
+        g_pacer.pace(fifo, framegen_active());
+    }
     const auto t_paced = std::chrono::steady_clock::now();
     // The present itself goes on this thread's own queue, with no lock: it can
     // block - Xvfb copies the image inside it, ~20 ms a frame, and a full FIFO
@@ -1789,11 +1852,15 @@ bool vk_present() {
         queue_held = true;
     }
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    const std::uint64_t id = g_vk.frames + 1;
+    const VkPresentIdKHR tag{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &id};
+    if (adaptive && ready && g_feedback.worker.joinable()) pi.pNext = &tag;
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &rendered;
     pi.swapchainCount = 1;
     pi.pSwapchains = &g_vk.swapchain;
     pi.pImageIndices = &idx;
+    const auto submitted = display_pacing::now();
     present_step("presenting");
     VkResult pr;
     {
@@ -1805,6 +1872,8 @@ bool vk_present() {
         host_gpu_unlock();
         locked = false;
     }
+    if (pi.pNext && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR))
+        g_feedback.post({id, arrival, submitted});
     // The next frame rebuilds first when the present says the swapchain no
     // longer fits: out of date always, suboptimal only on a new size.
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || (pr == VK_SUBOPTIMAL_KHR && surface_size_changed())) g_swap_dirty.store(true);
@@ -1910,6 +1979,10 @@ bool vk_present() {
                      static_cast<unsigned long long>(g_pacer.late_total), static_cast<unsigned long long>(g_pacer.regrid),
                      static_cast<unsigned long long>(g_pacer.later), static_cast<unsigned long long>(g_pacer.earlier),
                      static_cast<unsigned long long>(g_pacer.locked), static_cast<double>(g_vblank_period_ns.load()) / 1e6);
+        if (g_display.interval)
+            host_log("present: %s pacing, present_wait %s, GPU ready budget p95 %.2f ms, %d/%d on refresh cadence",
+                     g_display.locked ? "fixed" : "variable", g_feedback.worker.joinable() ? "on" : "off",
+                     static_cast<double>(g_display.p95) / 1000, std::popcount(g_display.coherent), g_display.samples);
         g_pacer.locked = 0;
         g_pacer.held = g_pacer.late_total = g_pacer.regrid = g_pacer.later = g_pacer.earlier = g_pacer.waited_us = 0;
         ps = PresentStats{};
@@ -2550,6 +2623,8 @@ std::atomic<float> g_desktop_hz_at_start{0.0f};
 }  // namespace
 
 bool host_display_vrr_seen() { return g_vrr_seen.load(std::memory_order_relaxed); }
+std::int64_t host_limiter_shift_us() { return g_limiter_shift.exchange(0, std::memory_order_relaxed); }
+std::int64_t host_tick_shift_us() { return g_tick_shift.exchange(0, std::memory_order_relaxed); }
 
 float host_display_refresh_hz() {
     if (const float hz = host_window_refresh_hz(); hz > 0.0f) return hz;
@@ -3514,8 +3589,6 @@ void present_thread_main() {
             std::lock_guard<std::mutex> lk(g_present_mu);
             g_present_next.has = false;
         }
-        // With V-Sync on this returned on the display's vblank: the flip clock
-        // uses it to stay in phase with the display.
         g_present_last_ns.store(static_cast<std::uint64_t>(
                                     std::chrono::steady_clock::now().time_since_epoch().count()),
                                 std::memory_order_relaxed);
@@ -3567,6 +3640,7 @@ void host_window_stop() {
         g_present_cv.notify_all();
     }
     if (g_present_thread.joinable()) g_present_thread.join();
+    g_feedback.stop();
     if (g_vk.ok) {
         std::lock_guard<std::mutex> lock(g_vk.mu);
         g_vk.ok = false;

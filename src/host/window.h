@@ -296,6 +296,9 @@ float host_display_refresh_hz();
 // rate says, with V-Sync on (Windows): it refreshes when frames arrive
 // (FreeSync, G-Sync, VRR). Stays true for the run.
 bool host_display_vrr_seen();
+// Each clock consumes a display phase correction at most once.
+std::int64_t host_limiter_shift_us();
+std::int64_t host_tick_shift_us();
 // The steady-clock time, in nanoseconds, at which the presenting thread last
 // finished a present, and a counter of finished presents. With V-Sync on the
 // present returns on the display's own vblank, which is the phase the flip
