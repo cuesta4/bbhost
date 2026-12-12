@@ -14,6 +14,7 @@ struct HostConfig {
     std::string tmp;           // paths.tmp
     std::string mods;          // paths.mods: the asset overlay, resolved ahead of /app0
     std::string eboot;         // paths.eboot
+    bool eboot_explicit = false;  // paths.eboot/--eboot given, not found by the fallback search in config_load
     std::string online_host;   // online.host: replaces *.scej-network.jp in game URLs
     std::string online_scheme; // online.scheme: "http"/"https" forced for those hosts ("" keeps)
     bool online_verify_tls = false;  // online.verify_tls
@@ -94,9 +95,11 @@ struct HostConfig {
     std::string profile;       // --config's file name without .toml ("" without one): names its own F10 settings
     std::string profile_config; // that --config file
     bool setup_requested = false;  // --setup: open the setup window (host/launcher.h)
-    // startup.setup_window: open it at every start. A release build's default
-    // is true, a build from source's false (its harnesses never stop there);
-    // BBHOST_SETUP_WINDOW=0|1 overrides.
+    bool launcher_requested = false;  // -launcher/--launcher (and --setup above): the only way the setup window opens (main.cpp)
+    // startup.setup_window: a release build's default is true, a build from
+    // source's false; BBHOST_SETUP_WINDOW=0|1 overrides. Legacy: a plain
+    // start no longer opens the window for it (only -launcher does); the
+    // setup window's Settings toggle still reads and writes it.
     bool setup_always = false;
     // startup.setup_animations: the setup window's motion - the drifting
     // painting and its motes, the moon's breathing, the Play button's pulse
@@ -118,10 +121,11 @@ struct HostConfig {
     bool tooling = true;
 };
 
-// Parse argv (--config, --app0, --data, --eboot, first positional = eboot),
-// then the config file (next to the binary, cwd, or --config). Command line
-// wins over file. Returns false on a hard error (bad flag, unreadable file
-// that was explicitly requested).
+// Parse argv (--config, --app0, --data, --eboot, -launcher/--launcher/--setup,
+// --no-setup, first positional = eboot), then the config file (per-user, next
+// to the binary or in the cwd, or --config). Command line wins over file.
+// Returns false on a hard error (bad flag, unreadable file that was
+// explicitly requested).
 bool config_load(int argc, char** argv, HostConfig* out, std::string* error);
 const HostConfig& config();
 // The options screen (host/options.h) owns this one once it has read its own
@@ -166,7 +170,7 @@ GameFolders config_game_folders(const std::string& app0);
 // folder it was read from, "" for the game folder's own. The 1.09 eboot needs
 // the 1.09 update's files: without them the game stops when it reads one.
 struct App0Version {
-    std::string app_ver, category, update;
+    std::string app_ver, category, update, title_id;  // TITLE_ID ("CUSA00900")
 };
 App0Version config_app0_version(const std::string& app0);
 // The PC enhancements, the same way: the options file's choices (F10, the

@@ -637,10 +637,16 @@ bool config_load(int argc, char** argv, HostConfig* out, std::string* error) {
             if (!val(&write_template)) return false;
         } else if (a == "--headless") {
             c.headless = true;
-        } else if (a == "--setup") {
+        } else if (a == "-launcher" || a == "--launcher" || a == "--setup") {
+            // -launcher (and --setup, its earlier spelling): the setup window
+            // first, then the game (main.cpp). The last of these switches wins.
             c.setup_requested = true;
+            c.launcher_requested = true;
+            c.setup_skip = false;
         } else if (a == "--no-setup") {
             c.setup_skip = true;
+            c.setup_requested = false;
+            c.launcher_requested = false;
         } else if (a == "--log") {
             // main.cpp's log_to_file_if_asked took it
         } else if (a.rfind("--", 0) == 0) {
@@ -774,6 +780,15 @@ bool config_load(int argc, char** argv, HostConfig* out, std::string* error) {
     // A config that still holds the template's stand-in path is not configured.
     if (is_placeholder(c.app0)) c.app0.clear();
     if (is_placeholder(c.eboot)) c.eboot.clear();
+    c.eboot_explicit = !c.eboot.empty();  // given (file or command line), not found by the search below
+    if (c.eboot.empty() && !c.launcher_requested && file_exists(exe_dir() + "/eboot.bin")) {
+        // Direct launch (no -launcher): the eboot beside this executable
+        // first. main.cpp refuses a direct launch whose eboot is not beside
+        // the executable, so this and an explicit paths.eboot/--eboot are
+        // the only ways in there; the searches below keep serving a
+        // -launcher start and config_load's other callers.
+        c.eboot = exe_dir() + "/eboot.bin";
+    }
     if (c.eboot.empty()) {
         // Next to the working directory first (a developer's tree), then next
         // to the executable (a package the player unzipped somewhere).
@@ -785,6 +800,11 @@ bool config_load(int argc, char** argv, HostConfig* out, std::string* error) {
                 break;
             }
         }
+    }
+    if (c.app0.empty() && !c.launcher_requested && dir_exists(exe_dir() + "/dvdroot_ps4")) {
+        // The game folder beside the executable (the single-exe layout:
+        // bbhost, eboot.bin and the dump in one folder).
+        c.app0 = exe_dir();
     }
     if (c.eboot.empty() && !c.app0.empty()) {
         // Then the game's own eboot.bin, the update's first, when it is an
@@ -935,7 +955,7 @@ std::string config_eboot_help(const HostConfig& c, const std::string& sha256, co
     std::string out;
     const auto line = [&out](const std::string& s) { out += s + "\n"; };
     const std::string from = c.config_path.empty() ? std::string("the command line") : c.config_path;
-    line("bbhost: this eboot is not the Bloodborne 1.09 build, the only one bbhost runs.");
+    line("bbhost: this eboot is not a known Bloodborne 1.09 build.");
     line("    eboot   " + c.eboot);
     line("    sha256  " + sha256);
     line("    1.09's  " + std::string(want_sha256));
@@ -953,13 +973,14 @@ std::string config_eboot_help(const HostConfig& c, const std::string& sha256, co
     line("");
     if (ver == "01.09") {
         line("The game in app0 is 1.09, so the eboot is the file that is off: set paths.eboot");
-        line("in " + from + " to that game's eboot.bin, decrypted to an ELF.");
+        line("in " + from + " to that game's 1.09 eboot.bin (ELF or SELF).");
     } else {
-        line("bbhost needs the eboot.bin of the game's 1.09 update (CUSA00900, APP_VER 01.09),");
-        line("decrypted to an ELF. A dump of the game without the update carries the 1.00 eboot.");
-        line("Copy the update's files over the game's in the app0 folder, so its");
+        line("bbhost needs a 1.09 dump's eboot.bin (APP_VER 01.09; the reference build is");
+        line("CUSA00900, sha256 above, and the other regions' 1.09 dumps run too), as a");
+        line("decrypted ELF or the SELF itself. A dump of the game without the update carries");
+        line("the 1.00 eboot. Copy the update's files over the game's in the app0 folder, so its");
         line("sce_sys/param.sfo says APP_VER 01.09, and set paths.eboot in " + from);
-        line("to the update's decrypted eboot.bin.");
+        line("to the update's eboot.bin.");
     }
     line("");
     line("BBHOST_ANY_EBOOT=1 starts this eboot anyway, without any of bbhost's patches;");
@@ -1030,6 +1051,7 @@ App0Version config_app0_version(const std::string& app0) {
     }
     if (sfo.count("APP_VER")) v.app_ver = sfo["APP_VER"].text;
     if (sfo.count("CATEGORY")) v.category = sfo["CATEGORY"].text;
+    if (sfo.count("TITLE_ID")) v.title_id = sfo["TITLE_ID"].text;
     return v;
 }
 

@@ -25,7 +25,13 @@ struct ElfImage {
     std::uint64_t init = 0;
     std::uint64_t fini = 0;
     std::vector<ImportReloc> imports;
-    std::string sha256;  // hex digest of the ELF file, gates address-based patches
+    std::string sha256;  // hex digest of the ELF file
+    // The dump's TITLE_ID and APP_VER (main fills them from param.sfo) and
+    // whether this eboot is a known 1.09 build whose addresses the engine
+    // tables describe: the reference SHA-256 above, or a known 1.09 title
+    // (engine/addr.h eboot_known_109). Gates address-based patches.
+    std::string title_id, app_ver;
+    bool known_109 = false;
     std::vector<ElfSegment> segments;
     // The R_X86_64_RELATIVE relocations the loader applied: the slot and the
     // address it was given, both ELF addresses (engine/image_text.h moves
@@ -45,4 +51,7 @@ struct ElfImage {
 // arena: the bytes to reserve after the tail for core/legacy_cpu.h's routines
 // (legacy_cpu_arena_size()).
 bool load_orbis_elf(const char* path, ElfImage* image, std::size_t arena = 0);
+// SHA-256 of the ELF inside path (a SELF is unpacked first), "" when the
+// file cannot be read.
+std::string orbis_elf_sha256(const char* path);
 void unload_elf(ElfImage* image);

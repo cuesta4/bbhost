@@ -95,7 +95,9 @@ void shader_compile_set_args(int argc, char** argv) {
     if (argc > 0 && argv[0]) g_exe_name = fs::path(argv[0]).filename().string();
     for (int i = 1; i < argc; ++i) {
         // The setup window's own switches: the child says for itself.
-        if (std::strcmp(argv[i], "--setup") == 0 || std::strcmp(argv[i], "--no-setup") == 0) continue;
+        if (std::strcmp(argv[i], "--setup") == 0 || std::strcmp(argv[i], "--no-setup") == 0 ||
+            std::strcmp(argv[i], "-launcher") == 0 || std::strcmp(argv[i], "--launcher") == 0)
+            continue;
         g_args.emplace_back(argv[i]);
     }
 }

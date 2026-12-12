@@ -37,7 +37,7 @@ std::uint64_t guest_of(std::uint64_t bn) { return g_slide + (bn - kPreferredGues
 
 void lua_events_install(ElfImage* image) {
     g_slide = image->mem.slide;
-    g_ok = image->sha256 == kEboot109Sha256;
+    g_ok = image->known_109;
 }
 
 bool lua_event_queue(const char* name) {

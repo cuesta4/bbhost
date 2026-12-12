@@ -968,7 +968,11 @@ void patch_manifests_apply(ElfImage* image) {
         read.push_back(std::move(m));
     }
     for (Manifest& b : built_in_manifests()) {
-        if (b.eboot != image->sha256) continue;
+        // Built-ins are written for the reference 1.09 build, whose layout
+        // every known 1.09 regional build shares.
+        if (b.eboot != image->sha256 && !(b.eboot == kEboot109Sha256 && image->known_109)) {
+            continue;
+        }
         if (std::none_of(read.begin(), read.end(), [&](const Manifest& m) { return m.name == b.name; })) {
             g_built_in.insert(b.name);
             read.push_back(std::move(b));

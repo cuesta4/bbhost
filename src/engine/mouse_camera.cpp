@@ -204,7 +204,7 @@ int mouse_camera_setting_from_ds3(int setting) { return mouse_camera::setting_fr
 bool mouse_camera_installed() { return g_mode != Mode::None; }
 
 void mouse_camera_install(ElfImage* image) {
-    if (!image || image->sha256 != kEboot109Sha256) return;
+    if (!image || !image->known_109) return;
     const auto at = [&](std::uint64_t bn) { return image->mem.slide + (bn - kPreferredGuestSlide); };
     const int placed = decomp_placed("NS_SPRJ::ChrExFollowCam::Update");
     if (placed == 1) {

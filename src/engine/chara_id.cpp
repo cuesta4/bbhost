@@ -56,7 +56,7 @@ GUEST_ABI std::int64_t chara_step_hook(std::uint64_t, const std::uint64_t*) {
 }  // namespace
 
 void chara_id_install(ElfImage* image) {
-    if (!image || image->sha256 != kEboot109Sha256) {
+    if (!image || !image->known_109) {
         host_log("chara id: off - not the 1.09 eboot");
         return;
     }
