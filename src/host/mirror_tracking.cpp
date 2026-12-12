@@ -388,6 +388,11 @@ struct MirrorTracker::Impl {
     mutable std::mutex mu;
     std::vector<std::unique_ptr<Track>> slots;
     std::vector<std::uint64_t> slot_epochs;
+    TrackId next_slot = 0;
+    // All planner operations hold mu until their workers finish.
+    std::vector<std::uint8_t> masks;
+    std::vector<std::uint32_t> hash_pages;
+    std::vector<char> touched, failed_pages, new_pages;
     std::size_t total_bytes = 0;
     unsigned default_workers = 0;
     Stats stats;
@@ -443,11 +448,14 @@ Status MirrorTracker::track_range(std::uint64_t va, const std::uint8_t* host, st
     std::lock_guard<std::mutex> lock(impl_->mu);
     if (impl_->total_bytes + len > kMaxTotalTrackedBytes) return Status::kTooLarge;
     TrackId id = kInvalidTrack;
-    for (TrackId i = 0; i < kMaxTracks; ++i)
+    for (TrackId n = 0; n < kMaxTracks; ++n) {
+        const TrackId i = (impl_->next_slot + n) % kMaxTracks;
         if (!impl_->slots[i]) {
             id = i;
+            impl_->next_slot = (i + 1) % kMaxTracks;
             break;
         }
+    }
     if (id == kInvalidTrack) return Status::kNoFreeTrack;
     auto t = std::make_unique<Track>();
     t->va = va;
@@ -471,6 +479,7 @@ Status MirrorTracker::untrack(TrackId id) {
     disarm_range(*t, 0, track_pages(*t));
     impl_->total_bytes -= t->len;
     impl_->slots[id].reset();
+    impl_->next_slot = id;
     ++impl_->slot_epochs[id];
     return Status::kOk;
 }
@@ -624,8 +633,10 @@ Status MirrorTracker::collect(TrackId id, Plan& plan, const Options& opts) {
     if (opts.check_maps_generation && hle_kernel_maps_generation() != t->maps_generation) return Status::kMappingChanged;
 
     const std::uint32_t np = track_pages(*t), nb = track_blocks(*t);
-    std::vector<std::uint8_t> masks(np, 0);  // changed-block bits per page
-    std::vector<std::uint32_t> hash_pages;
+    auto& masks = impl_->masks;
+    masks.assign(np, 0);
+    auto& hash_pages = impl_->hash_pages;
+    hash_pages.clear();
     hash_pages.reserve(np);
     for (std::uint32_t p = 0; p < np; ++p) {
         if (gpu_owned(*t, p)) {
@@ -755,7 +766,8 @@ Status MirrorTracker::stage(Plan& plan, std::uint8_t* staging, std::size_t stagi
     if (plan.state_ != Plan::State::kCollected) return Status::kBadPlan;
 
     const std::uint32_t np = track_pages(*t);
-    std::vector<char> touched(np, 0);
+    auto& touched = impl_->touched;
+    touched.assign(np, 0);
     for (const Span& sp : plan.spans) {
         const std::uint32_t p0 = sp.offset / static_cast<std::uint32_t>(kPageBytes);
         const std::uint32_t p1 = static_cast<std::uint32_t>((sp.offset + sp.length + kPageBytes - 1) / kPageBytes);
@@ -818,7 +830,10 @@ Status MirrorTracker::commit(Plan& plan, const bool* uploaded_ok) {
     if (plan.state_ != Plan::State::kStaged) return Status::kBadPlan;
 
     const std::uint32_t np = track_pages(*t);
-    std::vector<char> touched_ok(np, 0), touched_failed(np, 0);
+    auto& touched_ok = impl_->touched;
+    auto& touched_failed = impl_->failed_pages;
+    touched_ok.assign(np, 0);
+    touched_failed.assign(np, 0);
     std::uint32_t failed = 0;
     for (std::size_t i = 0; i < plan.spans.size(); ++i) {
         const Span& sp = plan.spans[i];
@@ -842,7 +857,8 @@ Status MirrorTracker::commit(Plan& plan, const bool* uploaded_ok) {
     // window), over whole clean pages only: a page whose upload partly
     // failed is not counted as uploaded.
     const std::uint64_t now = now_ms();
-    std::vector<char> newly(np, 0);
+    auto& newly = impl_->new_pages;
+    newly.assign(np, 0);
     for (std::uint32_t p = 0; p < np; ++p) {
         if (!touched_ok[p] || touched_failed[p]) continue;
         PageMeta& pg = t->pages[p];
@@ -883,7 +899,8 @@ Status MirrorTracker::abort(Plan& plan) {
     }
     if (plan.state_ != Plan::State::kCollected && plan.state_ != Plan::State::kStaged) return Status::kBadPlan;
     const std::uint32_t np = track_pages(*t);
-    std::vector<char> touched(np, 0);
+    auto& touched = impl_->touched;
+    touched.assign(np, 0);
     for (const Span& sp : plan.spans) {
         const std::uint32_t b0 = sp.offset / static_cast<std::uint32_t>(kBlockBytes);
         const std::uint32_t bn = static_cast<std::uint32_t>((sp.length + kBlockBytes - 1) / kBlockBytes);

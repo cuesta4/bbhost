@@ -4527,7 +4527,8 @@ bool init_locked() {
              one_queue && one_queue[0] == '1' ? " (BBHOST_VK_QUEUES=1)" : "");
     std::vector<const char*> dext = {"VK_EXT_external_memory_host"};
     VkPhysicalDeviceMaintenance5FeaturesKHR fm5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-    if (usable[static_cast<std::size_t>(chosen)].maint5 && ::sparse_mirror::wanted()) {
+    const bool want_mirror = ::sparse_mirror::wanted(g.phys);
+    if (usable[static_cast<std::size_t>(chosen)].maint5 && want_mirror) {
         VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         q.pNext = &fm5;
         vkGetPhysicalDeviceFeatures2(g.phys, &q);
@@ -4812,18 +4813,15 @@ bool init_locked() {
         f2.features.sparseResidencyBuffer = g.has_sparse ? VK_TRUE : VK_FALSE;
         sparse_binding_was = f2.features.sparseBinding;
         sparse_residency_was = f2.features.sparseResidencyBuffer;
-        // The sparse guest mirror (host/sparse_mirror.h): opt-in, with its own gate rather than
-        // the buffer shadow's vendor test above. Enabling the features costs nothing until the
-        // mirror's buffer is made at init, which falls back to inactive on any failure.
-        g.sparse_mirror = ::sparse_mirror::wanted() && ::sparse_mirror::capable(g.phys, g.family);
+        g.sparse_mirror = want_mirror && ::sparse_mirror::capable(g.phys, g.family);
         if (g.sparse_mirror) {
             f2.features.sparseBinding = VK_TRUE;
             f2.features.sparseResidencyBuffer = VK_TRUE;
             mirror_features = true;
         }
         host_log("gpu: sparse guest mirror %s",
-                 mirror_features ? "features on (BBHOST_SPARSE_MIRROR=1; its buffer is made at init, no consumer reads through it yet)"
-                 : ::sparse_mirror::wanted() ? "off (this device or its queue lacks sparse residency, bufferDeviceAddress or a SPARSE_BINDING queue)"
+                 mirror_features ? "features on"
+                 : want_mirror ? "off (this device or its queue lacks sparse residency, bufferDeviceAddress or a SPARSE_BINDING queue)"
                                              : "not requested (BBHOST_SPARSE_MIRROR=1 turns it on)");
         if (!buffer_shadow_on())
             host_log("gpu: buffer shadow off (%s): draws read vertex and index data from the imports",
@@ -6094,7 +6092,11 @@ std::shared_ptr<ComputeDirect> build_compute_direct(const gcn::Program& prog, st
                                                     const std::vector<bool>& modes, const gcn::TranslateResult& regular,
                                                     const gcn::TranslateResult* lean_meta, std::uint64_t key, const std::string& name,
                                                     bool lift, std::uint64_t salt = 0) {
-    if (!cs_direct_on()) return nullptr;
+    // Writes still target guest storage. Avoid compiling a second shader
+    // when the reference already rules out a bounded read-only variant.
+    const auto& ref = lean_meta ? *lean_meta : regular;
+    if (!cs_direct_on() || ref.read_buffers.empty() || !ref.store_buffers.empty() ||
+        ref.untraced_reads || ref.untraced_stores) return nullptr;
     auto dir = std::make_shared<ComputeDirect>();
     dir->buffers = lean_meta != nullptr;
     const gcn::TranslateOptions options = compute_options(rsrc1, rsrc2, threads, dims, modes, dir->buffers, true);
@@ -6138,14 +6140,15 @@ std::shared_ptr<ComputeDirect> build_compute_direct(const gcn::Program& prog, st
         why = "translation: " + dir->meta.errors[0];
     } else if (!dir->meta.direct_mirror || !dir->meta.walks.empty()) {
         why = "walks remain";
-    } else if (!dir->meta.mirror_loads && !dir->meta.mirror_stores && !dir->meta.mirror_atomics) {
+    } else if (!dir->meta.mirror_loads || dir->meta.read_buffers.empty() || dir->meta.mirror_stores ||
+               dir->meta.mirror_atomics || !dir->meta.store_buffers.empty() || (!dir->buffers && !dir->meta.buffers.empty())) {
         g_cs_direct_none.fetch_add(1, std::memory_order_relaxed);  // nothing for the mirror to convert
         return nullptr;
     } else if (dir->meta.untraced_reads || dir->meta.untraced_stores) {
         why = "untraced accesses";
     } else {
         for (const gcn::TranslateResult::BufferRead& r : dir->meta.read_buffers) {
-            if (r.dynamic_pointer || (r.pointer && !r.max_dw)) {
+            if (!r.path.immediate || r.dynamic_pointer || (r.pointer && !r.max_dw)) {
                 why = "an unbounded pointer read";
                 break;
             }
@@ -6159,10 +6162,7 @@ std::shared_ptr<ComputeDirect> build_compute_direct(const gcn::Program& prog, st
             dir->meta.spirv = std::move(l.spirv);
             dir->lifted = true;
         } else {
-            if (g_cs_direct_lift_refused.fetch_add(1, std::memory_order_relaxed) < 16) {
-                host_log("gpu: compute shader %s: its direct-mirror lift was refused (%s); its dispatches walk the page table",
-                         name.c_str(), l.rejections.empty() ? "no module" : l.rejections[0].c_str());
-            }
+            g_cs_direct_lift_refused.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
     }
@@ -6198,10 +6198,7 @@ std::shared_ptr<ComputeDirect> build_compute_direct(const gcn::Program& prog, st
         }
     }
     if (!why.empty()) {
-        if (g_cs_direct_failed.fetch_add(1, std::memory_order_relaxed) < 16) {
-            host_log("gpu: compute shader %s: no direct-mirror variant (%s); its dispatches walk the page table", name.c_str(),
-                     why.c_str());
-        }
+        g_cs_direct_failed.fetch_add(1, std::memory_order_relaxed);
         if (dir->module) vkDestroyShaderModule(g.device, dir->module, nullptr);
         return nullptr;
     }
@@ -7255,11 +7252,11 @@ void compute_precompile_report() {
                  static_cast<unsigned long long>(g_cs_lean_failed.load()), static_cast<unsigned long long>(g_cs_lean_dispatches.load()),
                  static_cast<unsigned long long>(g_cs_lean_fallbacks.load()));
     }
-    if (g_cs_direct_built.load() || g_cs_direct_dispatches.load()) {
-        host_log("gpu: compute shaders with direct sparse-mirror addressing: %llu built, %llu with none to convert, %llu not built; "
+    if (g_cs_direct_built.load() || g_cs_direct_none.load() || g_cs_direct_failed.load() || g_cs_direct_lift_refused.load()) {
+        host_log("gpu: compute shaders with direct sparse-mirror addressing: %llu built, %llu with none to convert, %llu not built, %llu lifts refused; "
                  "dispatches %llu with it, %llu falling back per dispatch",
                  static_cast<unsigned long long>(g_cs_direct_built.load()), static_cast<unsigned long long>(g_cs_direct_none.load()),
-                 static_cast<unsigned long long>(g_cs_direct_failed.load()),
+                 static_cast<unsigned long long>(g_cs_direct_failed.load()), static_cast<unsigned long long>(g_cs_direct_lift_refused.load()),
                  static_cast<unsigned long long>(g_cs_direct_dispatches.load()),
                  static_cast<unsigned long long>(g_cs_direct_fallbacks.load()));
     }
@@ -7741,22 +7738,7 @@ void note_pending_write_locked(std::uint64_t va, const std::uint8_t* data, std::
     spans.emplace(va, std::move(span));
 }
 
-// The sparse mirror's sync point before host code consumes guest bytes
-// (a CPU read of guest memory, a staging memcpy, a copy source): while the
-// mirror is active, mirror_read_locked stages the range safely through the
-// shadow uploads and reports whether the mirror may serve it (false for
-// GPU-owned ranges, whose newest bytes are the mirror's). Callers that
-// stage from guest memory skip their staging copy on false and take their
-// existing locate path; pure readers call it for the sync it performs and
-// read guest memory as before. Inactive mirror: true, no work.
-bool mirror_sync_read_locked(std::uint64_t va, std::uint64_t bytes) {
-    if (!::sparse_mirror::active() || !bytes) return true;
-    Located probe;
-    return gpu::mirror_read_locked(va, bytes, probe);
-}
-
 void read_guest_locked(std::uint64_t va, std::size_t bytes, void* out) {
-    mirror_sync_read_locked(va, bytes);
     std::memcpy(out, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(va)), bytes);
     if (g.pending_writes.empty()) return;
     const std::uint64_t end = va + bytes;
@@ -10696,12 +10678,6 @@ bool direct_mirror_dispatch_ok(const GpuDispatch& d, const ComputeDirect& dir, b
         }
         if (!range_ok(base, bytes)) return false;
     }
-    for (const gcn::ResourcePath& path : dir.meta.store_buffers) {
-        std::uint32_t v[4]{};
-        if (!resolve_resource(path, d.user_data, 4, v)) return false;
-        const std::uint64_t base = v[0] | (std::uint64_t{v[1] & 0xff} << 32);
-        if (!range_ok(base, std::max(v_extent(v), std::uint64_t{16}))) return false;
-    }
     return true;
 }
 
@@ -11235,7 +11211,6 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
     if (d.indirect_va) {
         if (g_import_audit) audit_range(d.indirect_va, 12, kUseIndex);
         const ImportSite site("a dispatch's indirect arguments");
-        mirror_sync_read_locked(d.indirect_va, 12);
         const Located loc = locate(d.indirect_va, 12);
         if (!loc.buffer || loc.avail < 12) {
             g.failures.fetch_add(1);
@@ -11344,8 +11319,7 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         }
         // (A live twin takes the stores: guest memory stays as it was until
         // the twin is copied back, which notes its own write.) shadow_written
-        // also notes the write to the sparse mirror (mirror_written_locked):
-        // a direct dispatch's stores land in the mirror, not in guest memory.
+        // also excludes these pages from the read-only sparse mirror.
         if (!twin_holds_live_locked(base, bytes)) shadow_written_locked(base, bytes, true);
     }
     if (pl.meta.untraced_stores && !pl.untraced_stores_logged) {
@@ -12115,7 +12089,7 @@ bool twin_fill_locked(std::uint64_t memory, std::uint64_t bytes, VkBuffer twin, 
     if (!cmd) return false;
     VkBuffer src = VK_NULL_HANDLE;
     VkDeviceSize so = 0;
-    if (!imports_whole() && !gpu_writes_pending_locked(memory, bytes) && mirror_sync_read_locked(memory, bytes) &&
+    if (!imports_whole() && !gpu_writes_pending_locked(memory, bytes) &&
         hle_kernel_va_mapped(memory, bytes)) {
         DevBuffer sb;
         if (acquire_staging_locked(sb, bytes, so)) {
@@ -13492,7 +13466,6 @@ bool host_gpu_mem_copy(std::uint64_t dst, std::uint64_t src, std::size_t bytes) 
     std::lock_guard<GpuMutex> lock(g.mu);
     if (!g.ok) return false;
     if (dst < src + bytes && src < dst + bytes) return false;  // overlapping: memmove on the host
-    mirror_sync_read_locked(src, bytes);
     Located d, sr;
     {
         const ImportSite site("a CP copy's destination");
@@ -13548,7 +13521,6 @@ bool host_gpu_counter_copy(std::uint64_t dst, std::uint64_t src, std::size_t byt
     Located d, sr;
     {
         const ImportSite site("a counter copy's source");
-        mirror_sync_read_locked(src, bytes);
         if (!twin_candidate_holds(src, bytes)) import_windows(src, bytes);
         if (!locate_range(src, bytes, sr)) return false;
     }
@@ -13697,7 +13669,7 @@ bool host_gpu_copy_guest(std::uint64_t dst, std::uint64_t src, std::size_t bytes
         cb_capture::bound(cap_piece, g.flushes);
         cb_capture::count(cb_capture::kUseGuestCopy);
     } else if (!imports_whole() && bytes <= kStagedCopyMax && !twin_covers_locked(src, bytes) && !gpu_writes_pending_locked(src, bytes) &&
-               mirror_sync_read_locked(src, bytes) && !find_render_target(src) && !surfaces_may_cover_locked(src, bytes)) {
+               !find_render_target(src) && !surfaces_may_cover_locked(src, bytes)) {
         DevBuffer sb;
         VkDeviceSize so = 0;
         if (acquire_staging_locked(sb, bytes, so)) {
@@ -14140,7 +14112,6 @@ bool copy_version_make_locked(std::uint64_t dst, std::uint64_t src, std::uint64_
         }
     }
     if (!v.heap && !v.ring) {
-        if (!earlier && !mirror_sync_read_locked(src, bytes)) return refuse(kCvSource);
         if (!acquire_staging_locked(v.copy, bytes, v.offset)) return refuse(kCvOther);
         std::memcpy(v.copy.map, from, bytes);
     }

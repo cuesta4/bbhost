@@ -28,11 +28,6 @@ constexpr std::uint64_t kMinMirrorBytes = 256ull << 20;
 constexpr std::uint64_t kMinPageBytes = 64ull << 10;  // the GCN page (gcn::kPageShift)
 constexpr std::uint64_t kWaitNs = 250000000ull;  // one bounded completion wait, when evicting
 
-const bool g_wanted = [] {
-    const char* e = std::getenv("BBHOST_SPARSE_MIRROR");
-    return e && e[0] == '1';
-}();
-
 std::uint64_t env_u64(const char* name, std::uint64_t fallback) {
     const char* e = std::getenv(name);
     if (!e || !*e) return fallback;
@@ -146,7 +141,7 @@ bool chunk_reapable(const Chunk& c, std::uint64_t done) { return !chunk_pinned(c
 // submit path owns clearing it, for the buffer shadow's give-back).
 void refresh_effective() {
     s.effective_budget =
-        memory_policy::sparse_mirror_effective_budget(s.budget, s.chunk_bytes_held, vram_headroom(), vram_reserve_bytes());
+        memory_policy::sparse_mirror_effective_budget(s.budget, s.chunk_bytes_held, gpu::vram_headroom(), gpu::vram_reserve_bytes());
 }
 
 bool bit_set(std::uint32_t p) { return (s.bitmap[p >> 6] >> (p & 63)) & 1ull; }
@@ -411,10 +406,6 @@ int new_chunk() {
     if (r != VK_SUCCESS) {
         s.retry_serial = gpu::g.flushes + 16;
         c_chunk_failures.fetch_add(1, std::memory_order_relaxed);
-        static std::atomic<int> said{0};
-        if (said.fetch_add(1, std::memory_order_relaxed) < 6)
-            host_log("sparse mirror: chunk allocation of %llu MiB failed (%d); ensure() will fail until a later recording retries",
-                     static_cast<unsigned long long>(s.chunk_bytes >> 20), static_cast<int>(r));
         return -1;
     }
     Chunk c;
@@ -475,7 +466,14 @@ int pick_chunk() {
 
 }  // namespace
 
-bool wanted() { return g_wanted; }
+bool wanted(VkPhysicalDevice phys) {
+    const char* e = std::getenv("BBHOST_SPARSE_MIRROR");
+    if (e && *e) return e[0] == '1';
+    // Same tested driver family as the buffer shadow's sparse bindings.
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(phys, &props);
+    return props.vendorID == 0x10de;
+}
 
 bool capable(VkPhysicalDevice phys, std::uint32_t family) {
     if (phys == VK_NULL_HANDLE) return false;
@@ -498,11 +496,7 @@ bool capable(VkPhysicalDevice phys, std::uint32_t family) {
 bool init_locked() {
     if (s.inited) return active();
     s.inited = true;
-    if (!g_wanted) return false;
-    if (!gpu::g.sparse_mirror) {
-        host_log("sparse mirror: BBHOST_SPARSE_MIRROR=1 but the sparse features stayed off at device creation (gpu: line above); mirror inactive");
-        return false;
-    }
+    if (!gpu::g.sparse_mirror) return false;
     if (!gpu::g.device || !gpu::g.queue) {
         host_log("sparse mirror: no device/queue; mirror inactive");
         return false;
@@ -747,12 +741,6 @@ bool ensure(std::uint64_t va, std::uint64_t bytes) {
         }
         if (zombie_chunk >= 0) {
             c_ensure_failures.fetch_add(1, std::memory_order_relaxed);
-            static std::atomic<int> said{0};
-            if (said.fetch_add(1, std::memory_order_relaxed) < 6)
-                host_log("sparse mirror: page 0x%llx of [0x%llx, +%llu) is retired but not yet safely unbound; ensure fails, "
-                         "the caller falls back",
-                         static_cast<unsigned long long>(s.lo + static_cast<std::uint64_t>(p0) * s.page),
-                         static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes));
             return false;
         }
         if (s.missing.empty()) {
@@ -774,12 +762,6 @@ bool ensure(std::uint64_t va, std::uint64_t bytes) {
         if (ci < 0 || s.chunks[ci].free_slots.empty()) {
             rollback();
             c_ensure_failures.fetch_add(1, std::memory_order_relaxed);
-            static std::atomic<int> said{0};
-            if (said.fetch_add(1, std::memory_order_relaxed) < 6)
-                host_log("sparse mirror: no chunk for page 0x%llx (budget %llu MiB, %llu held, nothing safe to evict); ensure fails, "
-                         "the caller falls back",
-                         static_cast<unsigned long long>(s.lo + static_cast<std::uint64_t>(p) * s.page),
-                         static_cast<unsigned long long>(s.budget >> 20), static_cast<unsigned long long>(s.chunk_bytes_held >> 20));
             return false;
         }
         const std::uint32_t slot = s.chunks[ci].free_slots.back();
@@ -811,10 +793,6 @@ bool ensure(std::uint64_t va, std::uint64_t bytes) {
         rollback();
         if (host_gpu_device_lost()) s.dead = true;
         c_ensure_failures.fetch_add(1, std::memory_order_relaxed);
-        static std::atomic<int> said{0};
-        if (said.fetch_add(1, std::memory_order_relaxed) < 6)
-            host_log("sparse mirror: binding %zu entries for [0x%llx, +%llu) failed; ensure fails (pages already bound stay bound)",
-                     s.scratch.size(), static_cast<unsigned long long>(va), static_cast<unsigned long long>(bytes));
         return false;
     }
     c_binds.fetch_add(s.scratch.size(), std::memory_order_relaxed);

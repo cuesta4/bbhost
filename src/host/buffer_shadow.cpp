@@ -60,6 +60,7 @@
 #include <chrono>
 #include <cstring>
 #include <string>
+#include <list>
 #include <map>
 #include <unordered_map>
 #include <vector>
@@ -2112,30 +2113,10 @@ bool shadow_mirror_locked(std::uint64_t va, std::uint64_t bytes, Located& out) {
 }
 
 // ---- Sparse-mirror upload consumer (host/mirror_upload.h) --------------------
-// The sparse buffer is addressed by guest VA, so one device address serves
-// every view of a physical range with no per-chunk mirror to make and no
-// import to need. Tracking is by fixed 2 MiB canonical blocks: a block is
-// created whole on its first read (the tracker arms its CPU and alias
-// views in one run each, and its first collect plans it whole - the
-// upload a shadow window would make anyway), reused from then on, and
-// dropped whole by mirror_forget_locked or least-recently-used when the
-// tracker's 256 tracks / 512 MiB are spent - a dropped block's next read
-// replans it whole, which is correct at the price of one re-upload. A
-// block's collect scans its 512 watch pages, so within one recording a
-// block whose subrange was already ensured answers from a stamp memo
-// (cleared by every write here, as the shadow's per-recording checks
-// are): the common case - a mesh read by several draws of one
-// submission - uploads and hashes once. Across recordings a clean armed
-// block costs only its pages' watch checks; dirty and dynamic pages are
-// hash-compared inside collect, never per draw. Eviction is lazy: a
-// block whose sparse pages were reclaimed while it was not read finds
-// itself !resident at its next read and invalidates its hashes before
-// ensure rebinds the pages, so no stale baseline survives an eviction -
-// including evictions other ranges' ensures caused.
+// One track fits inside a single sparse page. Pin the entire request before
+// staging any blocks and re-upload whenever the backing allocation changes.
 namespace {
-
-constexpr std::uint64_t kMirrorBlockBytes = 2ull << 20;
-constexpr std::uint64_t kMirrorStageBytes = 4ull << 20;
+constexpr std::uint64_t kMirrorBlockBytes = 64ull << 10;
 constexpr std::uint64_t kMirrorCanonBase = 0x100000000ull;  // CPU direct view: + phys
 constexpr int kMirrorProtCpuRead = 1;                       // SCE_KERNEL_PROT_CPU_READ
 
@@ -2160,16 +2141,15 @@ struct MirrorEntry {
     ::mirror_tracking::Plan plan;      // reused across collect/stage/commit passes
     std::vector<std::uint64_t> gpu_bits;  // per 4 KiB page: GPU-owned (mirror_written_locked)
     std::uint64_t stamp = 0;           // recording `stamp` last ensured under
-    std::uint64_t gen = 0;             // bumped by writes, forgets and eviction invalidations
-    std::uint64_t memo_gen = ~0ull;
-    std::uint64_t ok_lo = 0, ok_hi = 0;  // ensured [lo, hi) block offsets while stamp/gen current
-    std::uint64_t last_use = 0;
+    std::uint64_t binding = 0;
+    std::uint64_t changed_after_read = 0;
+    std::list<std::uint64_t>::iterator lru;
 };
 
 std::map<std::uint64_t, MirrorEntry> g_mirror_entries;  // by block canonical VA, under g.mu
-std::uint64_t g_mirror_tick = 0;
+std::list<std::uint64_t> g_mirror_lru;
 
-void mirror_touch(MirrorEntry& e) { e.last_use = ++g_mirror_tick; }
+void mirror_touch(MirrorEntry& e) { g_mirror_lru.splice(g_mirror_lru.end(), g_mirror_lru, e.lru); }
 
 // Guest VA -> physical address and canonical CPU VA, within one mapping.
 bool mirror_canon_of(std::uint64_t va, std::uint64_t bytes, std::uint64_t& phys, std::uint64_t& canon) {
@@ -2196,13 +2176,16 @@ bool mirror_readable_mapped(std::uint64_t va, std::uint64_t bytes) {
 // The least recently read block goes: untracking disarms its views (other
 // watchers of its pages see them dirty once, as they should).
 bool mirror_evict_lru() {
-    if (g_mirror_entries.empty()) return false;
-    auto worst = g_mirror_entries.begin();
-    for (auto it = g_mirror_entries.begin(); it != g_mirror_entries.end(); ++it)
-        if (it->second.last_use < worst->second.last_use) worst = it;
-    mirror_tracker().untrack(worst->second.id);
-    g_mirror_entries.erase(worst);
-    return true;
+    for (auto va : g_mirror_lru) {
+        auto it = g_mirror_entries.find(va);
+        const auto& e = it->second;
+        if (e.stamp == g.record_serial + 1 || e.changed_after_read == g.record_serial + 1) continue;
+        mirror_tracker().untrack(e.id);
+        g_mirror_lru.erase(e.lru);
+        g_mirror_entries.erase(it);
+        return true;
+    }
+    return false;
 }
 
 // The block's track, made on first read. Null when the tracker is off or
@@ -2228,7 +2211,7 @@ MirrorEntry* mirror_entry_for(std::uint64_t block_canon, std::uint64_t block_phy
     e.block_len = block_len;
     const std::uint64_t pages = (block_len + ::mirror_tracking::kPageBytes - 1) / ::mirror_tracking::kPageBytes;
     e.gpu_bits.assign(static_cast<std::size_t>((pages + 63) / 64), 0);
-    mirror_touch(e);
+    e.lru = g_mirror_lru.insert(g_mirror_lru.end(), block_canon);
     return &e;
 }
 
@@ -2239,91 +2222,52 @@ void mirror_rearm_all_locked() {
     ::mirror_tracking::MirrorTracker& tr = mirror_tracker();
     for (auto& kv : g_mirror_entries) {
         tr.rearm(kv.second.id, 0, 0);
-        ++kv.second.gen;
         kv.second.stamp = 0;
-        kv.second.ok_lo = kv.second.ok_hi = 0;
     }
 }
 
-// One block segment [seg_off, seg_off+seg_len) resident with current
-// bytes: evicted hashes invalidated, pages ensured, changed spans staged
-// through the upload staging and copied into the sparse buffer on the
-// shadow's upload command buffer, baselines committed only for the spans
-// actually recorded. False leaves the range to the caller's fallback;
-// spans committed before the failure hold current bytes and stay valid.
-bool mirror_upload_segment(MirrorEntry& e, std::uint64_t seg_canon, std::uint64_t seg_off, std::uint64_t seg_len) {
-    ::mirror_tracking::MirrorTracker& tr = mirror_tracker();
-    if (!::sparse_mirror::resident(seg_canon, seg_len)) {
-        // Evicted (by this range's own earlier ensure, by another
-        // range's, or never bound): the resident pages no longer hold
-        // the baselined bytes, so the segment replans whole. Before
-        // ensure, whose binds would make !resident unobservable.
-        tr.invalidate(e.id, static_cast<std::uint32_t>(seg_off), static_cast<std::uint32_t>(seg_len));
-        ++e.gen;
+bool mirror_upload_segment(MirrorEntry& e, std::uint64_t block) {
+    using namespace mirror_tracking;
+    auto& tr = mirror_tracker();
+    Options opts;
+    opts.workers = 1;
+    if (tr.collect(e.id, e.plan, opts) != Status::kOk) return false;
+    if (e.plan.spans.empty()) return true;
+    DevBuffer sb;
+    VkDeviceSize offset = 0;
+    const auto bytes = e.plan.staging_bytes;
+    if (!acquire_staging_locked(sb, bytes, offset) ||
+        tr.stage(e.plan, static_cast<std::uint8_t*>(sb.map), bytes, opts) != Status::kOk) {
+        tr.abort(e.plan);
+        return false;
     }
-    if (!::sparse_mirror::ensure(seg_canon, seg_len)) return false;
-    const VkBuffer dst_buffer = ::sparse_mirror::buffer();
-    const std::uint64_t guest_lo = ::sparse_mirror::guest_lo();
-    ::mirror_tracking::Options opts;
-    opts.workers = 1;  // under g.mu, on the recording thread: no fresh threads per collect
-    for (int pass = 0; pass < 16; ++pass) {
-        const ::mirror_tracking::Status st = tr.collect(e.id, e.plan, opts);
-        if (st != ::mirror_tracking::Status::kOk && st != ::mirror_tracking::Status::kTruncated) return false;
-        if (e.plan.spans.empty()) return true;  // the mirror already holds the segment
-        const std::size_t cap = std::min<std::size_t>(e.plan.staging_bytes, static_cast<std::size_t>(kMirrorStageBytes));
-        if (!cap) return true;  // spans without bytes: nothing stands between them and the mirror
-        DevBuffer sb;
-        VkDeviceSize base_off = 0;
-        if (!acquire_staging_locked(sb, cap, base_off)) {
-            tr.abort(e.plan);
-            return false;
-        }
-        tr.stage(e.plan, static_cast<std::uint8_t*>(sb.map), cap, opts);  // kPartialFailure: the rest replans below
-        bool any = false;
-        for (const ::mirror_tracking::Span& sp : e.plan.spans) any = any || sp.staged_ok;
-        VkCommandBuffer cmd = VK_NULL_HANDLE;
-        if (any && !(cmd = upload_cmd_locked())) any = false;
-        // commit's per-span flags: collect clamps spans to kMaxSpansPerPlan.
-        thread_local bool uploaded_ok[::mirror_tracking::kMaxSpansPerPlan];
-        const std::size_t n_spans = std::min<std::size_t>(e.plan.spans.size(), ::mirror_tracking::kMaxSpansPerPlan);
-        for (std::size_t i = 0; i < n_spans; ++i) uploaded_ok[i] = false;
-        for (std::size_t i = 0; i < n_spans; ++i) {
-            const ::mirror_tracking::Span& sp = e.plan.spans[i];
-            if (!sp.staged_ok || !cmd) continue;
-            const VkBufferCopy region{base_off + sp.staging_offset,
-                                      (seg_canon - seg_off + sp.offset) - guest_lo, sp.length};
-            vkCmdCopyBuffer(cmd, sb.buffer, dst_buffer, 1, &region);
-            uploaded_ok[i] = true;
-            if (g_sparse_bytes.fetch_add(sp.length, std::memory_order_relaxed) == 0)
-                host_log("buffer shadow: sparse mirror uploading geometry through staging");
-        }
-        const ::mirror_tracking::Status cst = tr.commit(e.plan, uploaded_ok);
-        if (cst == ::mirror_tracking::Status::kStaleGeneration || cst == ::mirror_tracking::Status::kBadPlan ||
-            cst == ::mirror_tracking::Status::kBadTrack || cst == ::mirror_tracking::Status::kDisabled)
-            return false;
-        if (!e.plan.truncated && !e.plan.failed_spans) return true;
-        // A truncated plan or a span past the staging cap: loop and
-        // collect the remainder - but only while passes make progress.
-        bool progressed = false;
-        for (std::size_t i = 0; i < n_spans; ++i) progressed = progressed || uploaded_ok[i];
-        if (!progressed) return false;
+    VkCommandBuffer cmd = upload_cmd_locked();
+    if (!cmd) {
+        tr.abort(e.plan);
+        return false;
     }
-    return false;  // still truncated after 16 progressing passes: let the fallback serve it
+    VkBufferCopy regions[kMirrorBlockBytes / mirror_tracking::kBlockBytes];
+    std::uint32_t count = 0;
+    for (const auto& sp : e.plan.spans)
+        regions[count++] = {offset + sp.staging_offset, block - ::sparse_mirror::guest_lo() + sp.offset, sp.length};
+    vkCmdCopyBuffer(cmd, sb.buffer, ::sparse_mirror::buffer(), count, regions);
+    g_sparse_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    return tr.commit(e.plan, nullptr) == Status::kOk;
 }
 
 }  // namespace
 
 bool mirror_read_locked(std::uint64_t va, std::uint64_t bytes, Located& out) {
-    if (!bytes || !mirror_upload_on()) return false;
-    if (!::sparse_mirror::active() || !g.mirror || !mirror_tracker().enabled()) {
-        if (::sparse_mirror::active()) bump(g_sparse_refused);
+    if (!::sparse_mirror::active() || !bytes || !mirror_upload_on()) return false;
+    if (!g.mirror || !mirror_tracker().enabled()) {
+        bump(g_sparse_refused);
         return false;
     }
     const auto refuse = [] {
         bump(g_sparse_refused);
         return false;
     };
-    if (run_part()) return refuse();  // uploads are recorded in order; a part stops for the shadow
+    if (run_part() || (t_run_draw && t_run_draw->list)) return refuse();  // uploads are recorded in order; a part stops for the shadow
     if (twin_covers_locked(va, bytes)) return refuse();
     std::uint64_t phys = 0, canon = 0;
     if (!mirror_canon_of(va, bytes, phys, canon)) return refuse();
@@ -2359,6 +2303,7 @@ bool mirror_read_locked(std::uint64_t va, std::uint64_t bytes, Located& out) {
             p += take;
         }
     }
+    if (!::sparse_mirror::ensure(canon, bytes)) return refuse();
     std::uint64_t done = 0;
     while (done < bytes) {
         const std::uint64_t seg_phys = phys + done;
@@ -2370,36 +2315,29 @@ bool mirror_read_locked(std::uint64_t va, std::uint64_t bytes, Located& out) {
         seg_len = std::min(seg_len, g.mirror_size - block_phys);
         const std::uint64_t block_len = std::min(kMirrorBlockBytes, g.mirror_size - block_phys);
         MirrorEntry* entry = mirror_entry_for(block_canon, block_phys, block_len);
-        if (!entry) return refuse();
+        // All uploads precede all draws in this recording. A second version
+        // would overwrite the first draw's data before that draw ran.
+        if (!entry || entry->changed_after_read == stamp) return refuse();
         const std::uint32_t tp0 = static_cast<std::uint32_t>(block_off / ::mirror_tracking::kPageBytes);
         const std::uint32_t tp1 = static_cast<std::uint32_t>((block_off + seg_len - 1) / ::mirror_tracking::kPageBytes);
         if (any_set(entry->gpu_bits, tp0, tp1)) return refuse();  // GPU-owned: never served here
-        const std::uint64_t seg_canon = kMirrorCanonBase + seg_phys;
-        const bool memo = entry->stamp == stamp && entry->memo_gen == entry->gen && block_off >= entry->ok_lo &&
-                          block_off + seg_len <= entry->ok_hi;
-        if (memo && ::sparse_mirror::resident(seg_canon, seg_len)) {
-            done += seg_len;
-            continue;
+        const auto binding = ::sparse_mirror::generation(block_canon);
+        if (!binding) return refuse();
+        if (binding != entry->binding) {
+            if (entry->binding) mirror_tracker().invalidate(entry->id, 0, static_cast<std::uint32_t>(block_len));
+            entry->binding = binding;
+            entry->stamp = 0;
         }
-        if (!mirror_upload_segment(*entry, seg_canon, block_off, seg_len)) return refuse();
-        if (entry->stamp == stamp && entry->memo_gen == entry->gen && entry->ok_hi > entry->ok_lo) {
-            entry->ok_lo = std::min(entry->ok_lo, block_off);
-            entry->ok_hi = std::max(entry->ok_hi, block_off + seg_len);
-        } else {
+        if (entry->stamp != stamp) {
+            if (!mirror_upload_segment(*entry, block_canon)) return refuse();
             entry->stamp = stamp;
-            entry->memo_gen = entry->gen;
-            entry->ok_lo = block_off;
-            entry->ok_hi = block_off + seg_len;
         }
         done += seg_len;
     }
     out.buffer = ::sparse_mirror::buffer();
     out.offset = canon - ::sparse_mirror::guest_lo();
     out.avail = bytes;
-    if (g_sparse_served.fetch_add(1, std::memory_order_relaxed) == 0) {
-        host_log("buffer shadow: sparse mirror serving geometry (guest base 0x%llx)",
-                 static_cast<unsigned long long>(::sparse_mirror::guest_lo()));
-    }
+    g_sparse_served.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -2431,9 +2369,8 @@ void mirror_written_locked(std::uint64_t va, std::uint64_t bytes, bool by_gpu) {
                 } else {
                     tr.invalidate(e.id, static_cast<std::uint32_t>(off), static_cast<std::uint32_t>(len));
                 }
-                ++e.gen;
+                if (e.stamp == g.record_serial + 1) e.changed_after_read = e.stamp;
                 e.stamp = 0;
-                e.ok_lo = e.ok_hi = 0;
                 mirror_touch(e);
             }
         }
@@ -2446,6 +2383,7 @@ void mirror_forget_locked(std::uint64_t va, std::uint64_t bytes) {
     if (bytes == UINT64_MAX) {
         for (auto& kv : g_mirror_entries) tr.untrack(kv.second.id);
         g_mirror_entries.clear();
+        g_mirror_lru.clear();
         if (::sparse_mirror::active()) {
             const std::uint64_t lo = ::sparse_mirror::guest_lo(), hi = ::sparse_mirror::guest_hi();
             if (hi > lo) ::sparse_mirror::retire(lo, hi - lo);
@@ -2467,6 +2405,7 @@ void mirror_forget_locked(std::uint64_t va, std::uint64_t bytes) {
         auto it = g_mirror_entries.find(kMirrorCanonBase + block_phys);
         if (it != g_mirror_entries.end()) {
             tr.untrack(it->second.id);
+            g_mirror_lru.erase(it->second.lru);
             g_mirror_entries.erase(it);
         }
         p = std::min(end, block_phys + kMirrorBlockBytes);
@@ -3273,7 +3212,13 @@ VkCommandBuffer shadow_end_uploads_locked() {
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    VkPipelineStageFlags readers = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    if (::sparse_mirror::active()) {
+        readers |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        mb.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, readers, 0, 1, &mb, 0, nullptr, 0, nullptr);
     vkEndCommandBuffer(cmd);
     g_upload_slot = -1;
     return cmd;

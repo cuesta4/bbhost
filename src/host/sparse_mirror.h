@@ -13,7 +13,7 @@
 // address replaces a
 // copy handle per range, as the buffer shadow's per-chunk mirrors do today.
 //
-// Opt-in: BBHOST_SPARSE_MIRROR=1. Off (or on a device/queue without sparse
+// Default on NVIDIA, BBHOST_SPARSE_MIRROR=0/1 overrides. Off (or on a device/queue without sparse
 // residency) every function reports inactive and the renderer is unchanged.
 // BBHOST_SPARSE_MIRROR_MB=<n> caps the device memory the mirror's chunks may
 // hold (counting spare chunks kept for reuse) and BBHOST_SPARSE_MIRROR_CHUNK_MB
@@ -140,8 +140,8 @@
 
 namespace sparse_mirror {
 
-// BBHOST_SPARSE_MIRROR=1 (any thread; read once).
-bool wanted();
+// Device default and environment override.
+bool wanted(VkPhysicalDevice phys);
 // Whether `phys` and the queue family `family` can host the mirror: the
 // sparseBinding and sparseResidencyBuffer features, bufferDeviceAddress
 // (Vulkan 1.2), and VK_QUEUE_SPARSE_BINDING_BIT on the family the renderer

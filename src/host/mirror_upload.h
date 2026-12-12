@@ -8,7 +8,7 @@
 // included, which the tracker hash-compares instead of sending to host
 // memory for good - and leaves every other range to the shadow and the
 // imports exactly as before. Off unless the sparse mirror is active
-// (BBHOST_SPARSE_MIRROR=1 on a capable device) and the tracker is enabled
+// (default on capable NVIDIA devices) and the tracker is enabled
 // (BBHOST_MIRROR_TRACK != 0); BBHOST_SPARSE_MIRROR_UPLOAD=0 turns this
 // consumer off alone, whatever the backend and tracker do.
 //
@@ -57,12 +57,8 @@
 // CPU-canonical arithmetic as a fallback when the snapshot no longer
 // maps `va` at all.
 //
-// Residency is managed here and nowhere else: evictions are detected
-// lazily as !resident at the next read (hashes invalidated before
-// ensure rebinds), which assumes sparse pages are bound and dropped
-// through mirror_read_locked and mirror_forget_locked - a consumer
-// that ensures or retires sparse pages directly can rebind a page
-// with fresh contents under a still-clean baseline, unseen here.
+// Each track covers at most 64 KiB. A changed sparse binding generation
+// invalidates its baseline even when the page has already been rebound.
 // Within one recording an already-ensured subrange is served without
 // re-collecting (the shadow's checked-once-per-recording semantics);
 // mirror_written_locked between draws clears that memo.

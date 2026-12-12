@@ -1210,17 +1210,6 @@ VkDeviceAddress mirror_address_of(const Located& loc) {
     return ::sparse_mirror::base() + ::sparse_mirror::guest_lo() + loc.offset;
 }
 
-// The upload command buffer's copies visible to this recording's reads of the mirror (twin_fill_locked's closing
-// barrier): appended after mirror_read_locked's copies, before every use of them in the recording.
-void mirror_order_locked() {
-    const VkCommandBuffer cmd = shadow_upload_cmd_locked();
-    if (!cmd) return;
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-}
-
 void check_stale_upload(const Surface& sf);
 
 std::atomic<std::uint64_t> g_unwatched_uploads{0};  // uploads of a GX resource's image, not write-watched (identity)
@@ -1701,7 +1690,6 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
                     passes.clear();
                 }
             }
-            if (in_mirror) mirror_order_locked();
         }
     }
     if (!in_mirror && g_gpu_untile == 1 && g_untile_vram && !g_untile_check && sf.base != tex_probe_base() &&

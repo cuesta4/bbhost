@@ -402,7 +402,7 @@ struct Gpu {
     bool shader_objects = false;
     bool has_gpl = false;                 // VK_EXT_graphics_pipeline_library enabled, with fast linking
     bool has_sparse = false;              // sparseBinding + sparseResidencyBuffer on a queue with SPARSE_BINDING
-    bool sparse_mirror = false;           // BBHOST_SPARSE_MIRROR=1 with those features enabled for it (host/sparse_mirror.h)
+    bool sparse_mirror = false;           // sparse guest mirror features enabled (host/sparse_mirror.h)
     // Direct memory imported as dma-bufs of the memfd (/dev/udmabuf) rather
     // than as host pointers, which AMD's Linux driver refuses for it (gpu.cpp,
     // choose_dmem_import). can_dmabuf: VK_KHR_external_memory_fd and

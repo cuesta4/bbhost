@@ -97,7 +97,7 @@ inline constexpr std::size_t kPageBytes = 4096;
 inline constexpr std::uint32_t kBlocksPerPage = 8;
 inline constexpr std::size_t kMaxTrackBytes = 64ull << 20;
 inline constexpr std::size_t kMaxTotalTrackedBytes = 512ull << 20;
-inline constexpr std::uint32_t kMaxTracks = 256;
+inline constexpr std::uint32_t kMaxTracks = kMaxTotalTrackedBytes / (64u << 10);
 inline constexpr std::uint32_t kMaxSpansPerPlan = 2048;
 // Changed blocks closer than this upload as one span (the gap blocks are
 // staged and hashed too): one upload call instead of two, at the price of
