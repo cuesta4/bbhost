@@ -9,7 +9,6 @@
 
 #include "core/write_watch.h"
 #include "hle/modules.h"
-#include "log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -164,22 +163,9 @@ __attribute__((target("avx2"))) std::uint64_t hash_avx2(std::uint8_t* dst, const
 }
 
 int detect_tier() {
-#ifdef _WIN32
-    int regs[4] = {};
-    __cpuid(regs, 1);
-    if (!(regs[3] & (1 << 26))) return 0;  // no SSE2
-    const bool osxsave = (regs[2] & (1 << 27)) != 0;
-    const bool avx = (regs[2] & (1 << 28)) != 0;
-    if (osxsave && avx && (_xgetbv(0) & 0x6) == 0x6) {
-        __cpuid(regs, 7);
-        if (regs[1] & (1 << 5)) return 2;  // AVX2, OS-enabled
-    }
-    return 1;
-#else
     if (__builtin_cpu_supports("avx2")) return 2;
     if (__builtin_cpu_supports("sse2")) return 1;
     return 0;
-#endif
 }
 #endif  // MIRROR_TRACK_X86
 
@@ -405,9 +391,8 @@ struct MirrorTracker::Impl {
     std::size_t total_bytes = 0;
     unsigned default_workers = 0;
     Stats stats;
-    int dynamic_logs = 0;
     explicit Impl(unsigned dw) : default_workers(dw > kMaxWorkers ? kMaxWorkers : dw) {
-        slots.assign(kMaxTracks, nullptr);
+        slots.resize(kMaxTracks);
         slot_epochs.assign(kMaxTracks, 1);
     }
     Track* get(TrackId id) { return id < kMaxTracks ? slots[id].get() : nullptr; }
@@ -663,6 +648,18 @@ Status MirrorTracker::collect(TrackId id, Plan& plan, const Options& opts) {
         if (candidate) hash_pages.push_back(p);
     }
 
+    // Arm before deciding which blocks to skip. Re-arming at stage could
+    // erase a write to a skipped block between the comparison and the copy.
+    for (std::size_t i = 0; i < hash_pages.size();) {
+        const auto p = hash_pages[i++];
+        if (t->pages[p].cls == PageClass::kDynamic) continue;
+        auto q = p + 1;
+        while (i < hash_pages.size() && hash_pages[i] == q && t->pages[q].cls != PageClass::kDynamic) {
+            ++i;
+            ++q;
+        }
+        arm_run(*t, p, q);
+    }
     std::uint64_t hashed_blocks = 0;
     for (std::uint32_t p : hash_pages) hashed_blocks += page_block_count(*t, p);
     impl_->stats.blocks_hashed_collect += hashed_blocks;
@@ -688,8 +685,8 @@ Status MirrorTracker::collect(TrackId id, Plan& plan, const Options& opts) {
     std::uint32_t staging_off = 0, pending_blocks = 0;
     bool truncated = false;
     const auto gap_has_gpu_page = [&t](std::uint32_t b0, std::uint32_t b1) {
-        for (std::uint32_t p = b0 / kBlocksPerPage; p * kBlocksPerPage < b1 && p < track_pages(t); ++p)
-            if (gpu_owned(t, p)) return true;
+        for (std::uint32_t p = b0 / kBlocksPerPage; p * kBlocksPerPage < b1 && p < track_pages(*t); ++p)
+            if (gpu_owned(*t, p)) return true;
         return false;
     };
     const auto flush_span = [&](std::uint32_t first_block, std::uint32_t last_block_excl, bool& stop) {
@@ -764,17 +761,14 @@ Status MirrorTracker::stage(Plan& plan, std::uint8_t* staging, std::size_t stagi
         const std::uint32_t p1 = static_cast<std::uint32_t>((sp.offset + sp.length + kPageBytes - 1) / kPageBytes);
         for (std::uint32_t p = p0; p < p1 && p < np; ++p) touched[p] = 1;
     }
-    // Arm before a byte is copied (the header's order): one arm per
-    // consecutive run of touched, not-yet-dynamic pages. Dynamic pages
-    // stay writable - that is their point. An arm that fails leaves its
-    // pages unarmed and hash-compared; it does not refuse the copy.
+    // Unsynced pages are copied in full and did not need a hash comparison.
     for (std::uint32_t p = 0; p < np;) {
-        if (!touched[p] || t->pages[p].cls == PageClass::kDynamic || gpu_owned(*t, p)) {
+        if (!touched[p] || t->pages[p].synced || t->pages[p].cls == PageClass::kDynamic || gpu_owned(*t, p)) {
             ++p;
             continue;
         }
         std::uint32_t q = p + 1;
-        while (q < np && touched[q] && t->pages[q].cls != PageClass::kDynamic && !gpu_owned(*t, q)) ++q;
+        while (q < np && touched[q] && !t->pages[q].synced && t->pages[q].cls != PageClass::kDynamic && !gpu_owned(*t, q)) ++q;
         arm_run(*t, p, q);
         p = q;
     }
@@ -870,10 +864,6 @@ Status MirrorTracker::commit(Plan& plan, const bool* uploaded_ok) {
         for (std::uint32_t r = p; r < q; ++r) {
             t->pages[r].cls = PageClass::kDynamic;
             ++impl_->stats.pages_classified_dynamic;
-            if (impl_->dynamic_logs++ < 8)
-                host_log("mirror_tracking: the page at 0x%llx keeps being rewritten (%u uploads in %llu ms); hash-compared from now on",
-                         static_cast<unsigned long long>(t->va + static_cast<std::uint64_t>(r) * kPageBytes), t->pages[r].window_uploads,
-                         static_cast<unsigned long long>(now - t->pages[r].window_ms));
         }
         p = q;
     }

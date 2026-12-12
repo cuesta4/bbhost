@@ -48,7 +48,7 @@ namespace {
 // program, and a result field the entry does not hold would come back empty.
 #if defined(__GLIBCXX__) && defined(__x86_64__)
 static_assert(sizeof(gcn::TranslateOptions) == 320, "a new TranslateOptions field: add it to hash_options");  // a bool can land in padding: check the list too
-static_assert(sizeof(gcn::TranslateResult) == 464, "a new TranslateResult field: add it to write_result and read_result");
+static_assert(sizeof(gcn::TranslateResult) == 480, "a new TranslateResult field: add it to write_result and read_result");
 static_assert(sizeof(gcn::ResourcePath) == 40 && sizeof(gcn::ResourceStep) == 8, "a new ResourcePath field: add it to the entry");
 static_assert(sizeof(gcn::ImageBinding) == 64 && sizeof(gcn::SamplerBinding) == 56 && sizeof(gcn::BufferBinding) == 56,
               "a new binding field: add it to the entry");
@@ -62,7 +62,7 @@ static_assert(sizeof(gcn::LiftResult) == 296, "a new LiftResult field: add it to
 constexpr std::uint32_t kMagic = 0x43544242;  // "BBTC"
 // The file's own layout. The translator's changes are its fingerprint's;
 // this changes only when the entries are written differently.
-constexpr std::uint32_t kVersion = 5;  // 5: preserve dynamic pointer reads alongside constant offsets
+constexpr std::uint32_t kVersion = 6;  // 6: mirror addressing and access counts
 // What the file may hold (compressed; it is kept in memory while the game
 // runs): past it, the entries this run did not use go first. A world run's
 // ~9,000 translations and lifts are a few tens of MiB.
@@ -141,6 +141,7 @@ void hash_options(KeyHasher& h, const gcn::TranslateOptions& o) {
     h.u32(static_cast<std::uint32_t>(o.cb_ssbo_exclude.size()));
     for (const std::string& s : o.cb_ssbo_exclude) h.str(s);
     h.flag(o.cb_no_fallback);
+    h.flag(o.direct_mirror);
     h.flag(o.exec_known);
     h.u32(o.rsrc1);
     h.u32(o.rsrc2);
@@ -348,6 +349,10 @@ void write_result(Writer& w, const gcn::TranslateResult& r, bool with_spirv) {
         w.u32(b.max_dw);
     }
     w.u32(r.untraced_reads);
+    w.u8(r.direct_mirror);
+    w.u32(r.mirror_loads);
+    w.u32(r.mirror_stores);
+    w.u32(r.mirror_atomics);
     w.u32(r.unnormalized_samples);
     w.u32(static_cast<std::uint32_t>(r.walks.size()));
     for (const auto& [why, n] : r.walks) {
@@ -418,6 +423,10 @@ bool read_result(Reader& r, gcn::TranslateResult& t) {
         b.max_dw = r.u32();
     }
     t.untraced_reads = r.u32();
+    t.direct_mirror = r.u8() != 0;
+    t.mirror_loads = r.u32();
+    t.mirror_stores = r.u32();
+    t.mirror_atomics = r.u32();
     t.unnormalized_samples = r.u32();
     const std::uint32_t walks = r.count(8);
     for (std::uint32_t k = 0; k < walks && r.ok; ++k) {
@@ -482,11 +491,13 @@ Key key_for(const gcn::Program& prog, const gcn::TranslateOptions& o, Translatio
 
 // A lift's entry: its SPIR-V and its rejections.
 void write_lift(Writer& w, const gcn::LiftResult& l) {
+    w.u8(l.direct_mirror);
     w.words(l.spirv);
     w.u32(static_cast<std::uint32_t>(l.rejections.size()));
     for (const std::string& e : l.rejections) w.str(e);
 }
 bool read_lift(Reader& r, gcn::LiftResult& l) {
+    l.direct_mirror = r.u8() != 0;
     r.words(l.spirv);
     l.rejections.resize(r.count(4));
     for (std::string& e : l.rejections) e = r.str();

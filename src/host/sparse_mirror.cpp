@@ -144,7 +144,7 @@ bool queue_binds(const std::vector<VkSparseMemoryBind>& binds) {
     bi.buffer = s.buffer;
     bi.bindCount = static_cast<std::uint32_t>(binds.size());
     bi.pBinds = binds.data();
-    VkBindSparseInfo bsi{};
+    VkBindSparseInfo bsi{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
     bsi.bufferBindCount = 1;
     bsi.pBufferBinds = &bi;
     VkResult r = VK_SUCCESS;
@@ -227,7 +227,7 @@ void reap_locked() {
 int spare_chunk() {
     for (std::size_t ci = 0; ci < s.chunks.size(); ++ci) {
         const Chunk& c = s.chunks[ci];
-        if (c.bound == 0 && c.zombie == 0) {
+        if (c.bound == 0 && c.zombie == 0 && !c.free_slots.empty()) {
             s.cur_chunk = static_cast<int>(ci);
             return static_cast<int>(ci);
         }
@@ -564,11 +564,18 @@ bool ensure(std::uint64_t va, std::uint64_t bytes) {
     reap_locked();
     std::uint32_t p0 = 0, p1 = 0;
     page_range(va, bytes, p0, p1);
+    if (resident(va, bytes)) {
+        touch_range(p0, p1);
+        return true;
+    }
     std::vector<std::uint32_t> missing;
     std::vector<int> excl;  // chunks owning resident pages of this range: never evicted under it
     missing.reserve(p1 - p0);
     for (std::uint32_t p = p0; p < p1; ++p) {
         const Page& pg = s.pages[p];
+        // A retired page may still be referenced by an earlier submission.
+        // Only reap_locked may unbind it after completion.
+        if (pg.state == PageState::kZombie) return false;
         if (pg.state == PageState::kResident) {
             bool seen = false;
             for (const int e : excl) seen |= e == pg.chunk;
@@ -577,15 +584,9 @@ bool ensure(std::uint64_t va, std::uint64_t bytes) {
             missing.push_back(p);
         }
     }
-    if (missing.empty()) {
-        touch_range(p0, p1);
-        return true;
-    }
     struct Assign {
         std::uint32_t page, slot;
         int chunk;
-        int old_chunk = -1;      // the zombie slot this page replaces, or -1
-        std::uint32_t old_slot = 0;
     };
     std::vector<Assign> assigns;
     assigns.reserve(missing.size());
@@ -608,13 +609,7 @@ bool ensure(std::uint64_t va, std::uint64_t bytes) {
         }
         const std::uint32_t slot = s.chunks[ci].free_slots.back();
         s.chunks[ci].free_slots.pop_back();
-        Assign a{p, slot, ci};
-        const Page& pg = s.pages[p];
-        if (pg.state == PageState::kZombie) {  // rebind replaces its old binding; detach at commit
-            a.old_chunk = pg.chunk;
-            a.old_slot = pg.slot;
-        }
-        assigns.push_back(a);
+        assigns.push_back({p, slot, ci});
         s.cur_chunk = ci;
     }
     s.scratch.clear();
@@ -648,19 +643,6 @@ bool ensure(std::uint64_t va, std::uint64_t bytes) {
     }
     c_binds.fetch_add(s.scratch.size(), std::memory_order_relaxed);
     for (const Assign& a : assigns) {
-        if (a.old_chunk >= 0) {
-            // The bind just submitted replaced this page's zombie binding, so the old slot is
-            // unbound on the device now: give it back at once and take the page off the old
-            // chunk's zombie list, whose deferred unbind must never name this resource again.
-            Chunk& oc = s.chunks[a.old_chunk];
-            const auto it = std::find(oc.zombies.begin(), oc.zombies.end(), a.page);
-            if (it != oc.zombies.end()) {
-                oc.zombies.erase(it);
-                --oc.zombie;
-                oc.free_slots.push_back(a.old_slot);
-                --oc.bound;
-            }
-        }
         Page& pg = s.pages[a.page];
         pg.chunk = a.chunk;
         pg.slot = a.slot;

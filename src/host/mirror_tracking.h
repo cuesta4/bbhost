@@ -40,7 +40,7 @@
 // Soundness under concurrent guest writes (guest threads never take this
 // tracker's lock):
 //
-//   - stage() (re)arms every armed span page before it copies a byte, in
+//   - collect() re-arms before hashing, stage() before a full initial copy, in
 //     the write watch's own order, so a write during the copy faults and
 //     stamps the page past the arming and the next collect rechecks it;
 //   - the baseline hash is taken over the staged bytes (the copy and the
