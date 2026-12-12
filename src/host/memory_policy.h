@@ -13,7 +13,10 @@
 //   (BBHOST_STAGING_RETURN, gpu.staging_return; host/apu_memory.h
 //   staging_return);
 // - with window imports, a window import idle a minute let go
-//   (BBHOST_IMPORT_RETIRE; host/import_retire.h).
+//   (BBHOST_IMPORT_RETIRE; host/import_retire.h);
+// - the sparse guest mirror's chunk budget (BBHOST_SPARSE_MIRROR_MB /
+//   BBHOST_SPARSE_MIRROR_CHUNK_MB; sparse_mirror_budget_bytes below, its
+//   consumer host/sparse_mirror.h).
 // Each part's switch wins on any device. Unset, the device decides:
 //
 //   the device                                  GX's buffers         imports          upload staging   idle windows
@@ -59,8 +62,10 @@
 // more than it must.
 //
 // Kept apart from Vulkan so a test can drive it.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "host/apu_memory.h"
@@ -130,6 +135,63 @@ inline Policy decide(Device d, bool windows_host, std::uint64_t free_at_start, b
     const int retire_dflt = nvidia && windows_host ? import_retire::kOff : import_retire::kOn;
     p.retire = !p.windows ? 0 : import_retire::parse(s.retire, nullptr, nullptr, retire_dflt).mode;
     return p;
+}
+
+// The sparse guest mirror's budget (host/sparse_mirror.h): how much device
+// memory its bound-page chunks may hold, and one chunk's size. `env_mb` /
+// `env_chunk_mb` are BBHOST_SPARSE_MIRROR_MB / BBHOST_SPARSE_MIRROR_CHUNK_MB
+// (MiB; unset or 0, the device decides). The caller floors the budget at
+// 16 MiB, caps it at the local heap and rounds both to the sparse page.
+// Unset, by the device (`local_budget`: the driver's budget for the heap at
+// the start, as gxvk_budget's):
+//   a discrete GPU with room, a roomy integrated   a quarter, 256 MiB-1 GiB
+//   one with small video memory                    an eighth, 128-512 MiB
+//   tight memory, a smaller integrated GPU         an eighth, 64-256 MiB
+// Small and tight cards keep their reserve (vram_reserve_init) and the
+// buffer shadow's mirrors ahead of the mirror: it is a cache, they are not.
+// A chunk is a quarter of the budget, 16-256 MiB, so a small budget evicts
+// in pieces finer than one 256 MiB chunk, and on a roomy card one chunk is
+// the 256 MiB the mirror asked by default before.
+inline std::uint64_t sparse_mirror_budget_bytes(Device d, std::uint64_t local_budget, const char* env_mb) {
+    constexpr std::uint64_t kMiB = 1ull << 20;
+    if (env_mb && *env_mb) {
+        const std::uint64_t mb = std::strtoull(env_mb, nullptr, 10);
+        if (mb) return mb * kMiB;
+    }
+    switch (d) {
+        case Device::kRoomy:
+        case Device::kIntegratedRoomy: return std::clamp(local_budget / 4, 256 * kMiB, 1ull << 30);
+        case Device::kSmallVram: return std::clamp(local_budget / 8, 128 * kMiB, 512 * kMiB);
+        case Device::kTight:
+        case Device::kIntegrated: return std::clamp(local_budget / 8, 64 * kMiB, 256 * kMiB);
+    }
+    return 512 * kMiB;
+}
+inline std::uint64_t sparse_mirror_chunk_bytes(std::uint64_t budget, const char* env_chunk_mb) {
+    constexpr std::uint64_t kMiB = 1ull << 20;
+    if (env_chunk_mb && *env_chunk_mb) {
+        const std::uint64_t mb = std::strtoull(env_chunk_mb, nullptr, 10);
+        if (mb) return std::clamp(mb, 16ull, 1024ull) * kMiB;
+    }
+    return std::clamp(budget / 4, 16 * kMiB, 256 * kMiB);
+}
+
+// The mirror's budget under live pressure: `configured` held, `held` bytes of
+// chunks already, `live_headroom` the video memory this process may still
+// take (vram_headroom, negative when over; our own chunks are already out of
+// it), `reserve` the bytes kept for render targets and device buffers
+// (vram_reserve_bytes). The mirror may not grow into the reserve, and never
+// past `configured`; the result may still be under `held` when other memory
+// has grown into the card since the start - then nothing new is allocated
+// and spare chunks are given back, but bound pages are not dropped for it
+// (only eviction for room, or retire(), drops those).
+inline std::uint64_t sparse_mirror_effective_budget(std::uint64_t configured, std::uint64_t held, std::int64_t live_headroom,
+                                                    std::uint64_t reserve) {
+    if (held >= configured) return configured;
+    const std::uint64_t room = live_headroom > 0 ? static_cast<std::uint64_t>(live_headroom) : 0;
+    const std::uint64_t growth = room > reserve ? room - reserve : 0;
+    const std::uint64_t want = configured - held;
+    return held + (growth < want ? growth : want);
 }
 
 // The log's line for it (after `gpu: memory: `): the device, then each part and what decided it.
