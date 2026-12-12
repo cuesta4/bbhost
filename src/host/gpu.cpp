@@ -4353,6 +4353,8 @@ bool init_locked() {
         }
     }
     bool mesh_supported = false;
+    VkPhysicalDevicePresentIdFeaturesKHR present_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, &present_id};
     {
         // Shader-level compile paths: D3D11 titles compile
         // each stage once when it is created and keep state separate; these are
@@ -4367,6 +4369,12 @@ bool init_locked() {
             }
             return false;
         };
+        const char* feedback = std::getenv("BBHOST_PRESENT_WAIT");
+        if (g_want_present && has_swapchain && (!feedback || *feedback != '0') &&
+            has(VK_KHR_PRESENT_ID_EXTENSION_NAME) && has(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &present_wait};
+            vkGetPhysicalDeviceFeatures2(g.phys, &query);
+        }
         const char* objects = std::getenv("BBHOST_SHADER_OBJECTS");
         if (has(VK_EXT_SHADER_OBJECT_EXTENSION_NAME) && !(objects && *objects == '0')) {
             VkPhysicalDeviceShaderObjectFeaturesEXT so{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT};
@@ -4719,6 +4727,12 @@ bool init_locked() {
         f13.pNext = &flatest;
     }
 #endif
+    if (present_wait.presentWait && present_id.presentId) {
+        dext.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+        dext.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+        present_id.pNext = f13.pNext;
+        f13.pNext = &present_wait;
+    }
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
     {
