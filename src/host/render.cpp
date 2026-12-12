@@ -16,6 +16,7 @@
 #include "host/copy_census.h"
 #include "host/full_write.h"
 #include "host/gpu_internal.h"
+#include "host/sparse_mirror.h"
 #include "host/shader_objects.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
@@ -5093,6 +5094,7 @@ struct PsStageInputs {
     const std::vector<bool>* modes;
     const std::vector<std::uint8_t>* input_map;  // ps_input_locations
     std::uint32_t clip_discard = 0;              // TranslateOptions::ps_clip_discard
+    bool direct_mirror = false;
 };
 std::uint64_t ps_stage_key(const PsStageInputs& in) {
     std::uint64_t key = fnv1a(in.words->data(), in.words->size() * 4, 0x9e3779b97f4a7c15ull);
@@ -5104,6 +5106,7 @@ std::uint64_t ps_stage_key(const PsStageInputs& in) {
     if (in.clip_discard) key = fnv1a(&in.clip_discard, sizeof(in.clip_discard), key ^ 0xc11bd15cull);
     if (g.bindless) key ^= 0xb1d1e55b1d1e55ull;  // another translation
     if (gcn::user_push_on()) key ^= 0x7573687073ull;  // BBHOST_USER_PUSH: the pixel stage pushes (translate.h)
+    if (in.direct_mirror) key ^= 0x6d6972726f727073ull;
     return dims_modes_key(key, *in.dims, *in.modes);
 }
 gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
@@ -5123,6 +5126,7 @@ gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
     po.bindless = g.bindless;
     po.cb_ssbo = g.cb_ssbo;
     po.cb_no_fallback = in.no_fallback;
+    po.direct_mirror = in.direct_mirror;
     po.exec_known = g.exec_known;
     po.early_fragment_tests = in.early_fragment_tests;
     po.debug_ps = g_debug_ps_color;
@@ -5264,6 +5268,7 @@ struct VsStageInputs {
     bool tess_attrs = false;
     std::uint32_t tess_attr_vec4s = 8;
     std::uint32_t tess_window = 0;  // TranslateOptions::tess_window: the game's own hull runs
+    bool direct_mirror = false;
 };
 std::uint64_t vs_stage_key(const VsStageInputs& in) {
     std::uint64_t key = fnv1a(in.words->data(), in.words->size() * 4);
@@ -5301,6 +5306,7 @@ std::uint64_t vs_stage_key(const VsStageInputs& in) {
     // BBHOST_USER_PUSH: a plain vertex stage pushes (translate.h); the
     // domain case in this key (tess_hw / domain_level above) never does.
     if (gcn::user_push_on() && !in.tess_hw && !in.domain_level) key ^= 0x7573687673ull;
+    if (in.direct_mirror) key ^= 0x6d6972726f727673ull;
     return dims_modes_key(key, *in.dims, *in.modes);
 }
 // The host tessellator's LS as a vertex stage, by what its
@@ -6175,6 +6181,7 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.bindless = g.bindless;
     vo.cb_ssbo = g.cb_ssbo;
     vo.cb_no_fallback = in.no_fallback;
+    vo.direct_mirror = in.direct_mirror;
     vo.exec_known = g.exec_known;
     if (in.tess_hw || in.domain_level) {
         // A domain shader has no vertex input: its control points come from
@@ -7560,7 +7567,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                                 const std::vector<std::pair<std::uint32_t, bool>>& vs_dims,
                                 const std::vector<std::pair<std::uint32_t, bool>>& ps_dims,
                                 const std::vector<bool>& vs_sampler_modes, const std::vector<bool>& ps_sampler_modes,
-                                bool cb_no_fallback, const VertexInputPlan* vertex_input, bool create = true, bool layout_only = false) {
+                                bool cb_no_fallback, const VertexInputPlan* vertex_input, bool create = true, bool layout_only = false,
+                                unsigned mirror_stages = 0) {
     pl.name = vs_name + "+" + ps_name;
     pl.lean = cb_no_fallback;
     pl.hlsl_salted = false;  // set by each lifted stage keyed with its edited shaders' salt
@@ -7581,8 +7589,9 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     // a draw that has to create it (fallback_for_draw).
     const bool stage_lean = cb_no_fallback || layout_only;
     pl.layout_only = layout_only;
-    recipe_note_build(pl, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
-                      cb_no_fallback, layout_only, vertex_input);
+    if (!mirror_stages)
+        recipe_note_build(pl, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
+                          cb_no_fallback, layout_only, vertex_input);
     auto fail = [&](const std::string& why) -> GfxPipeline& {
         host_log("render: pipeline %s: %s", pl.name.c_str(), why.c_str());
         pl.failed = true;
@@ -7622,7 +7631,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         clip_discard = ps_clip_discard_count(s.vs_out_cntl, vs_words, ps_input_map);
         const bool early_fragment_tests = !(s.depth_control & 5) && !clip_discard && ps_early_tests_matter(ps_words) != 0;
         const PsStageInputs ps_in{&ps_words, s.ps_rsrc1, s.ps_rsrc2, s.ps_input_ena, ps_flat_mask, early_fragment_tests, stage_lean,
-                                  &ps_dims, &ps_sampler_modes, &ps_input_map, clip_discard};
+                                  &ps_dims, &ps_sampler_modes, &ps_input_map, clip_discard, (mirror_stages & 2) != 0};
         const bool ps_lift = stage_lean && decomp_selects(ps_name);
         std::uint64_t ps_key = lift_key(ps_stage_key(ps_in), ps_lift);
         // Its lift rewritten for rebuilt motion vectors: one per setting (velo_variant).
@@ -7632,7 +7641,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         const std::uint64_t ps_salt = ps_lift ? s.hlsl_salt[kSaltPs] : 0;
         ps_key = salted_key(ps_key, ps_salt);
         if (ps_salt) pl.hlsl_salted = true;
-        const bool ps_noted = !t_replaying && !ps_salt;  // the manifest's and the precompile's and the sweep's notes
+        const bool ps_noted = !t_replaying && !ps_salt && !ps_in.direct_mirror;
         pl.ps_key = ps_key;
         const bool ps_cacheable = g_stage_cache_on;
         const std::shared_ptr<const CachedStage> ps_hit = ps_cacheable ? cached_stage(ps_key) : nullptr;
@@ -7796,7 +7805,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     const VsStageInputs vs_in{&vs_words, &fetch_words, s.vs_rsrc1, s.vs_rsrc2, vs_out_cntl, vs_input ? &vs_input->elements : nullptr,
                               vs_formats_from_params, stage_lean, &vs_dims, &vs_sampler_modes, s.domain_level,
                               s.tess_hw,    s.tess_control_points, s.tess_quads, s.tess_cw, s.tess_spacing, s.tess_attrs, s.tess_attr_vec4s,
-                              s.tess_window};
+                              s.tess_window, (mirror_stages & 1) != 0};
     // BBHOST_DECOMP: the no-fallback variant of a selected vertex shader on
     // vertex input runs its lift, under a key of its own - and so does one
     // that calls no fetch shader at all (its inputs are the vertex and
@@ -7836,7 +7845,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     if (gs_lift) vs_key = salted_key(vs_key, s.hlsl_salt[kSaltEs]);
     const bool vs_salted = vs_salt || (ds_native && (s.hlsl_salt[kSaltLs] | s.hlsl_salt[kSaltHs])) || (gs_lift && s.hlsl_salt[kSaltEs]);
     if (vs_salted) pl.hlsl_salted = true;
-    const bool vs_noted = !t_replaying && !vs_salted;
+    const bool vs_noted = !t_replaying && !vs_salted && !vs_in.direct_mirror;
     pl.vs_key = vs_key;
     const bool vs_cacheable = g_stage_cache_on;
     const std::shared_ptr<const CachedStage> vs_hit = vs_cacheable ? cached_stage(vs_key) : nullptr;
@@ -11771,7 +11780,7 @@ GfxPipeline& gfx_pipeline(const DrawState& s, std::uint64_t key, const std::vect
                           const std::vector<std::pair<std::uint32_t, bool>>& ps_dims,
                           const std::vector<bool>& vs_sampler_modes, const std::vector<bool>& ps_sampler_modes,
                           bool cb_no_fallback = false, const VertexInputPlan* vertex_input = nullptr, bool create = true,
-                          bool layout_only = false) {
+                          bool layout_only = false, unsigned mirror_stages = 0) {
     if (GfxPipeline* pl = gfx_lookup(key)) return *pl;
     if (run_part_stop(kRunStopPipeline)) {
         // Built in order (BBHOST_RUN_COMMIT): a run part's draw stops at a
@@ -11790,9 +11799,31 @@ GfxPipeline& gfx_pipeline(const DrawState& s, std::uint64_t key, const std::vect
         entry = &g_gfx[key];
     }
     GfxPipeline& built = build_gfx_pipeline(*entry, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes,
-                                            ps_sampler_modes, cb_no_fallback, vertex_input, create, layout_only);
+                                            ps_sampler_modes, cb_no_fallback, vertex_input, create, layout_only, mirror_stages);
     std::atomic_ref<bool>(entry->made).store(true, std::memory_order_release);  // the pool's readers may take it now
     return built;
+}
+
+// Only fixed reads from user registers have a byte extent independent of
+// memory the guest may rewrite after recording. Other stages keep their
+// original translation, including any specialized buffer bindings.
+bool mirror_stage_reads(const ShaderStage& stage, const gcn::StageParams& params, bool lean) {
+    const auto& meta = stage.meta();
+    if (stage.lifted || meta.walks.empty() || meta.read_buffers.empty() || meta.untraced_reads || meta.untraced_stores ||
+        !meta.store_buffers.empty() || (!lean && !meta.buffers.empty())) return false;
+    for (const auto& [reason, count] : meta.walks)
+        if (!reason.starts_with("s_load ") && !reason.starts_with("s_buffer_load ")) return false;
+    for (const auto& r : meta.read_buffers) {
+        const int k = r.path.user_sgpr;
+        if (!r.path.immediate || k < 0 || k >= 15 || r.dynamic_pointer || !r.max_dw) return false;
+        const auto* u = params.user_sgpr + k;
+        const std::uint64_t va = u[0] | (std::uint64_t{r.pointer ? u[1] : u[1] & 0xffu} << 32);
+        const std::uint64_t bytes = 4ull * r.max_dw;
+        Located loc;
+        if (!va || (va & 3) || !sparse_mirror::covers(va, bytes) || !shadow_mirror_locked(va, bytes, loc) ||
+            loc.buffer != sparse_mirror::buffer() || loc.offset != va || loc.avail < bytes) return false;
+    }
+    return true;
 }
 
 // Two translations of a stage bind the same resources at the same bindings, so
@@ -27501,6 +27532,34 @@ static bool draw_impl(const GpuDraw& d) {
         if (bind_pl->failed || !create_gfx_pipeline(*bind_pl, s, vertex_plan, fetch_words.size())) {
             draw_failed(kFailPipelineCreate);
             return false;
+        }
+    }
+    // Build a separate pipeline only for stages with residual scalar reads.
+    // Dynamic offsets let this draw switch bases without mutating a cached
+    // descriptor or a params slot still in use by another draw.
+    if (!run && !capture && use_set_cache && !t_tess && !s.gs && !s.tess_hw && !s.domain_level && !bind_pl->layout_only &&
+        !bind_pl->hlsl_salted && t_draw_windows.empty() && g.queued + 2 < kMaxQueued * kStageSlots && sparse_mirror::active() &&
+        (!bind_pl->vs.meta().walks.empty() || !bind_pl->ps.meta().walks.empty())) {
+        const unsigned mask = (mirror_stage_reads(bind_pl->vs, stage_params[0], bind_pl->lean) ? 1u : 0u) |
+                              (mirror_stage_reads(bind_pl->ps, stage_params[1], bind_pl->lean) ? 2u : 0u);
+        if (mask) {
+            const auto mk = fnv1a("direct-mirror", 13, key ^ mask ^ (bind_pl->lean ? 4u : 0u));
+            GfxPipeline& direct = gfx_pipeline(s, mk, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims,
+                                                vs_sampler_modes, ps_sampler_modes, bind_pl->lean, vertex_plan, true, false, mask);
+            const auto fits = [&](const ShaderStage& original, const ShaderStage& replacement, unsigned bit) {
+                const auto& m = replacement.meta();
+                return !(mask & bit) || (m.direct_mirror && m.mirror_loads && !m.mirror_stores && !m.mirror_atomics &&
+                                        same_bindings(original.meta(), m));
+            };
+            if (!direct.failed && ready(direct) && direct.layout == bind_pl->layout &&
+                fits(bind_pl->vs, direct.vs, 1) && fits(bind_pl->ps, direct.ps, 2)) {
+                bind_pl = &direct;
+                for (int st = 0; st < 2; ++st) {
+                    if (!(mask & (1u << st))) continue;
+                    stage_params[st].l1_table = sparse_mirror::base();
+                    alloc_params_slot_locked(stage_params[st], ubi[st]);
+                }
+            }
         }
     }
     if (relink_pending_of(*bind_pl)) {

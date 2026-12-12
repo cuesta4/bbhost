@@ -1353,7 +1353,7 @@ struct Translator {
 
     // A load that walks the page table through the V# (4 registers) or the
     // 64-bit pointer (2) in s[reg]: its base on TranslateResult::read_buffers.
-    void note_read(std::uint16_t reg, bool pointer, std::uint32_t end_dw) {
+    void note_read(std::uint16_t reg, bool pointer, std::uint32_t end_dw, bool dynamic_offset = false) {
         ResourcePath path;
         if (!sym_path(reg, 2, path)) {
             ++res.untraced_reads;
@@ -1363,11 +1363,11 @@ struct Translator {
         for (TranslateResult::BufferRead& r : res.read_buffers) {
             if (r.pointer == pointer && r.path.str() == key) {
                 r.max_dw = std::max(r.max_dw, end_dw);
-                r.dynamic_pointer |= pointer && !end_dw;
+                r.dynamic_pointer |= dynamic_offset;
                 return;
             }
         }
-        res.read_buffers.push_back({path, pointer, end_dw, pointer && !end_dw});
+        res.read_buffers.push_back({path, pointer, end_dw, dynamic_offset});
     }
 
     // ---- images
@@ -2577,7 +2577,8 @@ struct Translator {
                               : res.buffers.size() >= kMaxBuffers  ? " past the buffer limit"
                                                                    : " excluded";
             note_walk(std::string(pointer ? "s_load" : "s_buffer_load") + why);
-            note_read(in.src0, pointer, known ? known_off + static_cast<std::uint32_t>(count) : 0);
+            const auto end = known_off + static_cast<std::uint32_t>(count);
+            note_read(in.src0, pointer, known ? end : 0, !known || end < known_off);
         }
         // direct_mirror: a mirror site unless the host binds this buffer and
         // forbids the fallback, where no mirror load is emitted at all. A

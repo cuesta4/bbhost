@@ -5255,17 +5255,17 @@ bool init_locked() {
     VkDescriptorSetLayout four[4] = {g.gfx_set_layout, g.gfx_set_layout, g.cb_push_layout, g.bindless_layout};
     plci.setLayoutCount = g.bindless ? 4 : cb_push_on() ? 3 : 2;
     plci.pSetLayouts = four;
-    if (g.user_push) {
+    if (g.user_push && g.pipe_layout_push && (!cb_push_on() || g.cs_buffers_layout_push)) {
         plci.pushConstantRangeCount = 2;
         plci.pPushConstantRanges = gfx_ranges;
     }
     VkResult gfx_layout_r = vkCreatePipelineLayout(g.device, &plci, nullptr, &g.gfx_pipe_layout);
-    if (g.user_push && gfx_layout_r != VK_SUCCESS) {  // without the ranges, and the feature off below
+    if (plci.pushConstantRangeCount && gfx_layout_r != VK_SUCCESS) {
         plci.pushConstantRangeCount = 0;
         plci.pPushConstantRanges = nullptr;
         gfx_layout_r = vkCreatePipelineLayout(g.device, &plci, nullptr, &g.gfx_pipe_layout);
     }
-    if (g.user_push && (gfx_layout_r != VK_SUCCESS || !g.pipe_layout_push || (cb_push_on() && !g.cs_buffers_layout_push))) {
+    if (g.user_push && !plci.pushConstantRangeCount) {
         // Still before any translation: no stage has taken its user data from
         // push constants yet, so turning it off here is whole.
         host_log("gpu: a user SGPR push layout was not created; user SGPR push constants off");
