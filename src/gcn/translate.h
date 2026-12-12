@@ -571,6 +571,7 @@ struct TranslateResult {
         ResourcePath path;
         bool pointer = false;
         std::uint32_t max_dw = 0;
+        bool dynamic_pointer = false;  // A known maximum from other loads cannot bound this pointer's dynamic offsets.
     };
     std::vector<BufferRead> read_buffers;
     std::uint32_t untraced_reads = 0;

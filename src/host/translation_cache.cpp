@@ -62,7 +62,7 @@ static_assert(sizeof(gcn::LiftResult) == 296, "a new LiftResult field: add it to
 constexpr std::uint32_t kMagic = 0x43544242;  // "BBTC"
 // The file's own layout. The translator's changes are its fingerprint's;
 // this changes only when the entries are written differently.
-constexpr std::uint32_t kVersion = 4;  // 2: wave64_needs; 3: gds_counters; 4: oob_slot
+constexpr std::uint32_t kVersion = 5;  // 5: preserve dynamic pointer reads alongside constant offsets
 // What the file may hold (compressed; it is kept in memory while the game
 // runs): past it, the entries this run did not use go first. A world run's
 // ~9,000 translations and lifts are a few tens of MiB.
@@ -344,7 +344,7 @@ void write_result(Writer& w, const gcn::TranslateResult& r, bool with_spirv) {
     w.u32(static_cast<std::uint32_t>(r.read_buffers.size()));
     for (const gcn::TranslateResult::BufferRead& b : r.read_buffers) {
         w.path(b.path);
-        w.u8(b.pointer ? 1 : 0);
+        w.u8(static_cast<std::uint8_t>((b.pointer ? 1 : 0) | (b.dynamic_pointer ? 2 : 0)));
         w.u32(b.max_dw);
     }
     w.u32(r.untraced_reads);
@@ -412,7 +412,9 @@ bool read_result(Reader& r, gcn::TranslateResult& t) {
     t.read_buffers.resize(r.count(10));
     for (gcn::TranslateResult::BufferRead& b : t.read_buffers) {
         r.path(b.path);
-        b.pointer = r.u8() != 0;
+        const auto flags = r.u8();
+        b.pointer = flags & 1;
+        b.dynamic_pointer = flags & 2;
         b.max_dw = r.u32();
     }
     t.untraced_reads = r.u32();

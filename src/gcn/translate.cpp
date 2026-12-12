@@ -1270,10 +1270,11 @@ struct Translator {
         for (TranslateResult::BufferRead& r : res.read_buffers) {
             if (r.pointer == pointer && r.path.str() == key) {
                 r.max_dw = std::max(r.max_dw, end_dw);
+                r.dynamic_pointer |= pointer && !end_dw;
                 return;
             }
         }
-        res.read_buffers.push_back({path, pointer, end_dw});
+        res.read_buffers.push_back({path, pointer, end_dw, pointer && !end_dw});
     }
 
     // ---- images
