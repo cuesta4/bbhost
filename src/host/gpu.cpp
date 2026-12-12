@@ -30,6 +30,7 @@
 #include "host/shaders/gpu_stall.spv.h"
 #include "host/shader_bundles.h"
 #include "host/shader_overrides.h"
+#include "host/sparse_mirror.h"
 #include "host/translation_cache.h"
 #include "host/twin_filter.h"
 #include "host/cb_capture.h"
@@ -4758,6 +4759,8 @@ bool init_locked() {
     // The buffer shadow's mirrors are sparse buffers with a 64 KiB device page
     // bound per guest page actually copied (buffer_shadow.cpp): a full 1 GiB
     // block per guest chunk cost 4-5 GiB of VRAM an instance.
+    bool mirror_features = false;  // the sparse guest mirror's features are in f2 (restored on a failed create)
+    VkBool32 sparse_binding_was = VK_FALSE, sparse_residency_was = VK_FALSE;
     {
         VkPhysicalDeviceFeatures sp{};
         vkGetPhysicalDeviceFeatures(g.phys, &sp);
@@ -4777,6 +4780,21 @@ bool init_locked() {
         else if (!(e && e[0] == '1') && !tested) g.has_sparse = false;
         f2.features.sparseBinding = g.has_sparse || g.dmabuf_sparse ? VK_TRUE : VK_FALSE;
         f2.features.sparseResidencyBuffer = g.has_sparse ? VK_TRUE : VK_FALSE;
+        sparse_binding_was = f2.features.sparseBinding;
+        sparse_residency_was = f2.features.sparseResidencyBuffer;
+        // The sparse guest mirror (host/sparse_mirror.h): opt-in, with its own gate rather than
+        // the buffer shadow's vendor test above. Enabling the features costs nothing until the
+        // mirror's buffer is made at init, which falls back to inactive on any failure.
+        g.sparse_mirror = ::sparse_mirror::wanted() && ::sparse_mirror::capable(g.phys, g.family);
+        if (g.sparse_mirror) {
+            f2.features.sparseBinding = VK_TRUE;
+            f2.features.sparseResidencyBuffer = VK_TRUE;
+            mirror_features = true;
+        }
+        host_log("gpu: sparse guest mirror %s",
+                 mirror_features ? "features on (BBHOST_SPARSE_MIRROR=1; its buffer is made at init, no consumer reads through it yet)"
+                 : ::sparse_mirror::wanted() ? "off (this device or its queue lacks sparse residency, bufferDeviceAddress or a SPARSE_BINDING queue)"
+                                             : "not requested (BBHOST_SPARSE_MIRROR=1 turns it on)");
         if (!buffer_shadow_on())
             host_log("gpu: buffer shadow off (%s): draws read vertex and index data from the imports",
                      std::getenv("BBHOST_BUFFER_SHADOW") ? "BBHOST_BUFFER_SHADOW=0"
@@ -4959,6 +4977,17 @@ bool init_locked() {
         g.shader_objects = false;
         f2.pNext = objects.pNext;
         --dci.enabledExtensionCount;
+        dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    }
+    if (dr != VK_SUCCESS && mirror_features) {
+        // Capability fallback: the sparse features were reported supported, so this should not
+        // happen; the mirror is opt-in and must never cost the device. Restore the shadow's
+        // bits and retry without the mirror's.
+        host_log("gpu: device creation with the sparse guest mirror's features failed (%d), retrying without them; the mirror stays off", int(dr));
+        mirror_features = false;
+        g.sparse_mirror = false;
+        f2.features.sparseBinding = sparse_binding_was;
+        f2.features.sparseResidencyBuffer = sparse_residency_was;
         dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
     }
     if (dr == VK_SUCCESS) upscaler_attach(g.instance, g.phys, g.device, kSlots + 2);
@@ -5346,6 +5375,10 @@ bool init_locked() {
     if (const char* root = hle_fs_data_root(); root && *root) hlsl_set_folders(std::string(root) + "/bbhost");
     hlsl_set_name_lookup(&shader_bundle_file_name);
     translation_cache_load(translation_cache_path());
+    // The sparse guest mirror (host/sparse_mirror.h), after the device, its queue and the
+    // video-memory budget it sizes itself from are all ready, and before g.ok so no consumer
+    // can race it. Inactive on any failure; never fails this init.
+    ::sparse_mirror::init_locked();
     g.ok = true;
     start_submit_thread();
     start_hang_watchdog();
@@ -11342,6 +11375,21 @@ void host_gpu_save_pipeline_cache() {
 }
 
 void host_gpu_save_pipeline_cache_at_exit() {
+    {
+        // The sparse guest mirror's teardown (host/sparse_mirror.h): the device is never
+        // destroyed in this process, so this exit path is where its buffer and chunks go.
+        // Bounded try: an exit path that somehow already holds the lock must not deadlock
+        // (and a skipped teardown at exit only leaves the driver to reclaim at process end).
+        bool got = false;
+        for (int tries = 0; tries < 100 && !got; ++tries) {
+            got = g.mu.try_lock();
+            if (!got) host_sleep_us(10000);
+        }
+        if (got) {
+            ::sparse_mirror::shutdown_locked();
+            g.mu.unlock();
+        }
+    }
     if (!g.ok || g.cache == VK_NULL_HANDLE) return;
     const std::string path = pipeline_cache_path();
     if (path.empty()) return;
