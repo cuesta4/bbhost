@@ -204,7 +204,7 @@ struct Row {
 Setting g_set[kSettingCount] = {
     // Borderless was this setting's Fullscreen until 2026-11-04 (an older
     // file's Fullscreen reads as Borderless: host_options_load).
-    {"window_mode", "Window mode", {"Windowed", "Borderless", "Fullscreen"}, 0,
+    {"window_mode", "Window mode", {std::begin(kHostWindowModes), std::end(kHostWindowModes)}, 0,
 #if defined(_WIN32)
      "Windowed is a window you can move and resize. Borderless fills the screen at the desktop's resolution and "
      "switches away at once; the graphics driver may still make it exclusive fullscreen (Stay borderless keeps it a "
@@ -1321,9 +1321,9 @@ void apply(int id) {
             // with one and a smaller Resolution): Fullscreen's display mode
             // follows it, as it follows the Resolution - chosen in the setup
             // window, it stayed the Resolution's.
-            if (id == kUpscaler && g_set[kWindowMode].index == 2) {
+            if (id == kUpscaler && g_set[kWindowMode].index >= 2) {
                 unsigned w = 0, h = 0;
-                if (output_of(&w, &h)) host_window_set_mode(2, static_cast<int>(w), static_cast<int>(h));
+                if (output_of(&w, &h)) host_window_set_mode(g_set[kWindowMode].index, static_cast<int>(w), static_cast<int>(h));
             }
             break;
         }
@@ -1385,7 +1385,7 @@ void apply(int id) {
                 else
                     live_resolution_request(w, h, g_res_prev >= 0 && !g_res_reverting);
                 // Fullscreen's display mode follows the game's size.
-                if (g_set[kWindowMode].index == 2) host_window_set_mode(2, static_cast<int>(w), static_cast<int>(h));
+                if (g_set[kWindowMode].index >= 2) host_window_set_mode(g_set[kWindowMode].index, static_cast<int>(w), static_cast<int>(h));
             }
             break;
         }

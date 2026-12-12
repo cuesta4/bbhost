@@ -158,9 +158,10 @@ std::atomic<bool> g_ime_test_reopen{true};
 // The options screen's display settings (host/options.h). All can be set
 // before the presenter exists, so they are wishes the swapchain reads, not
 // calls into it.
-// Window mode (host_window_set_mode): 0 windowed, 1 borderless, 2 fullscreen,
+// Window mode (host_window_set_mode): 0 windowed, 1 borderless, 2 fullscreen, 3 exclusive,
 // and the size Fullscreen's display mode is to be nearest.
 std::atomic<int> g_want_mode{0};
+std::atomic<bool> g_exclusive_lost{false};
 std::atomic<int> g_mode_w{0}, g_mode_h{0};
 // Stay borderless: Borderless never made exclusive (exclusive_policy).
 std::atomic<bool> g_want_stay_borderless{false};
@@ -391,6 +392,9 @@ struct Presenter {
     std::uint64_t time_domain = 0;
 #if defined(_WIN32)
     PFN_vkGetPhysicalDeviceSurfacePresentModes2EXT present_modes2 = nullptr;  // that extension's mode query
+    PFN_vkAcquireFullScreenExclusiveModeEXT acquire_exclusive = nullptr;
+    PFN_vkReleaseFullScreenExclusiveModeEXT release_exclusive = nullptr;
+    bool exclusive = false;
 #endif
     bool gpu_wait = false;      // sleep on the frame's fence before presenting (present_gpu_wait_default)
     std::uint64_t present_value = 0;  // the last own-queue copy's value on host_gpu_present_timeline()
@@ -533,22 +537,44 @@ const char* present_mode_name(VkPresentModeKHR m) {
 struct ExclusivePolicy {
 #if defined(_WIN32)
     VkSurfaceFullScreenExclusiveInfoEXT info{VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT};
+    VkSurfaceFullScreenExclusiveWin32InfoEXT win32{VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT};
 #endif
     bool chained = false;   // `info` goes on the swapchain and on its present modes' query
     const char* text = "";  // for the `present: mode` line
 };
-ExclusivePolicy exclusive_policy() {
-    ExclusivePolicy p;
+void exclusive_policy([[maybe_unused]] ExclusivePolicy& p, [[maybe_unused]] bool request) {
 #if defined(_WIN32)
     const bool stay = g_want_mode.load() == 1 && g_want_stay_borderless.load();
     if (stay && g_vk.full_screen_exclusive) {
         p.info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
         p.chained = true;
         p.text = ", exclusive fullscreen disallowed (Stay borderless)";
-    } else if (g_vk.full_screen_exclusive && g_want_mode.load() == 2) {
+    } else if (g_vk.full_screen_exclusive && g_want_mode.load() >= 2) {
         p.info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
         p.chained = true;
         p.text = ", exclusive fullscreen allowed";
+        if (g_want_mode.load() == 3) p.text = ", Exclusive fallback to Fullscreen";
+        if (request && g_want_mode.load() == 3 && !g_exclusive_lost.load() && !framegen_wanted() &&
+            g_vk.acquire_exclusive && g_vk.release_exclusive) {
+            const auto hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(g_window),
+                                                                       SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+            if (!hwnd || GetForegroundWindow() != hwnd) return;
+            p.win32.hmonitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            p.info.pNext = &p.win32;
+            p.info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT;
+            const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+                vkGetInstanceProcAddr(g_vk.instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+            VkPhysicalDeviceSurfaceInfo2KHR surface{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, &p.info, g_vk.surface};
+            VkSurfaceCapabilitiesFullScreenExclusiveEXT support{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_FULL_SCREEN_EXCLUSIVE_EXT};
+            VkSurfaceCapabilities2KHR caps{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, &support};
+            if (query && query(g_vk.phys, &surface, &caps) == VK_SUCCESS && support.fullScreenExclusiveSupported) {
+                p.text = ", Vulkan exclusive fullscreen requested";
+            } else {
+                p.info.pNext = nullptr;
+                p.info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
+                p.text = ", Vulkan exclusive unavailable on this display";
+            }
+        }
     } else if (g_vk.full_screen_exclusive) {
         p.text = ", the driver decides on exclusive fullscreen";
     } else {
@@ -557,7 +583,25 @@ ExclusivePolicy exclusive_policy() {
                       : ", the driver decides on exclusive fullscreen (no VK_EXT_full_screen_exclusive)";
     }
 #endif
-    return p;
+}
+
+void release_exclusive() {
+#if defined(_WIN32)
+    if (g_vk.exclusive) {
+        g_vk.release_exclusive(g_vk.device, g_vk.swapchain);
+        g_vk.exclusive = false;
+    }
+#endif
+}
+
+void exclusive_lost() {
+#if defined(_WIN32)
+    // Don't reacquire every frame if another application owns the screen.
+    // A new focus or mode change allows another attempt.
+    if (g_vk.exclusive) g_exclusive_lost.store(true);
+    g_vk.exclusive = false;
+    g_swap_dirty.store(true);
+#endif
 }
 
 // The present modes the surface offers a swapchain with `policy`: with it
@@ -693,7 +737,7 @@ void framegen_end_for_idle() {
     g_vk.swapchain = VK_NULL_HANDLE;
 }
 
-bool vk_create_swapchain() {
+bool vk_create_swapchain(bool request_exclusive = true) {
     VkSurfaceCapabilitiesKHR caps{};
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps);
     std::uint32_t nfmt = 0;
@@ -734,6 +778,7 @@ bool vk_create_swapchain() {
         return false;
     }
     g_feedback.stop();
+    release_exclusive();
     reset_display_pacing();
     g_vk.relative_timing = false;
     g_vk.extent = extent;
@@ -782,7 +827,8 @@ bool vk_create_swapchain() {
     const auto vsync = g_want_vsync.load();
     // Stay borderless's say on exclusive fullscreen, and the modes the
     // surface offers with it.
-    const ExclusivePolicy policy = exclusive_policy();
+    ExclusivePolicy policy;
+    exclusive_policy(policy, request_exclusive);
     const std::vector<VkPresentModeKHR> modes = surface_present_modes(policy);
     sci.presentMode = choose_present_mode(vsync, modes, why);
     sci.clipped = VK_TRUE;
@@ -861,6 +907,20 @@ bool vk_create_swapchain() {
             }
         }
 #endif
+#if defined(_WIN32)
+        if (policy.info.fullScreenExclusive == VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT) {
+            const auto result = created == VK_SUCCESS ? g_vk.acquire_exclusive(g_vk.device, g_vk.swapchain) : created;
+            if (result != VK_SUCCESS) {
+                host_log("present: Vulkan exclusive fullscreen failed (%d), falling back to Fullscreen", static_cast<int>(result));
+                if (old) vkDestroySwapchainKHR(g_vk.device, old, nullptr);
+                if (created == VK_SUCCESS) vkDestroySwapchainKHR(g_vk.device, g_vk.swapchain, nullptr);
+                g_vk.swapchain = VK_NULL_HANDLE;
+                return vk_create_swapchain(false);
+            }
+            g_vk.exclusive = true;
+            policy.text = ", Vulkan exclusive fullscreen acquired";
+        }
+#endif
         if (created != VK_SUCCESS) {
             if (old) vkDestroySwapchainKHR(g_vk.device, old, nullptr);
             g_vk.swapchain = VK_NULL_HANDLE;
@@ -895,7 +955,7 @@ bool vk_create_swapchain() {
         const std::string chosen = why.empty() ? std::string() : " (" + why + ")";
         host_log("present: mode %s%s (the surface has: %s), %s%s%s, %s, %u images, usage 0x%x%s", mode_name(sci.presentMode),
                  chosen.c_str(), have.c_str(),
-                 g_want_mode.load() == 2 ? "fullscreen" : g_want_mode.load() == 1 ? "borderless" : "windowed", policy.text,
+                 g_want_mode.load() >= 2 ? "fullscreen" : g_want_mode.load() == 1 ? "borderless" : "windowed", policy.text,
                  fg && policy.chained ? " - in AMD's frame generation swapchain's create info" : "",
                  sci.imageFormat == VK_FORMAT_R8G8B8A8_UNORM   ? "R8G8B8A8"
                  : sci.imageFormat == VK_FORMAT_B8G8R8A8_UNORM ? "B8G8R8A8"
@@ -969,6 +1029,10 @@ bool vk_start() {
     g_vk.full_screen_exclusive = h.full_screen_exclusive;
 #if defined(_WIN32)
     if (g_vk.full_screen_exclusive) {
+        g_vk.acquire_exclusive = reinterpret_cast<PFN_vkAcquireFullScreenExclusiveModeEXT>(
+            vkGetDeviceProcAddr(g_vk.device, "vkAcquireFullScreenExclusiveModeEXT"));
+        g_vk.release_exclusive = reinterpret_cast<PFN_vkReleaseFullScreenExclusiveModeEXT>(
+            vkGetDeviceProcAddr(g_vk.device, "vkReleaseFullScreenExclusiveModeEXT"));
         g_vk.present_modes2 = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModes2EXT>(
             vkGetInstanceProcAddr(g_vk.instance, "vkGetPhysicalDeviceSurfacePresentModes2EXT"));
     }
@@ -1409,6 +1473,7 @@ struct PresentStats {
     std::uint64_t one_pass = 0, blits = 0, clears = 0, overlay_passes = 0;
     std::uint64_t overlay_frames = 0, menu_frames = 0;
     std::uint64_t gpu_wait_us = 0, acquire_wait_us = 0;
+    unsigned draining = 0;
     std::uint64_t own_queue = 0;  // copies on the presenter's own queue (g_present_own_queue)
 };
 PresentStats g_pstats;
@@ -1452,7 +1517,11 @@ bool vk_present() {
     // swapchain is made again for what the surface is then.
     static bool hidden = false;
     if (surface_empty()) {
-        if (!hidden) host_log("present: the window shows nothing (minimized); no frames presented until it is back");
+        if (!hidden) {
+            g_feedback.stop();
+            release_exclusive();
+            host_log("present: the window shows nothing (minimized); no frames presented until it is back");
+        }
         hidden = true;
         return false;
     }
@@ -1497,6 +1566,7 @@ bool vk_present() {
     // waiting on its flips (two runs frozen 20 s into the title, "acquiring an
     // image (43.4 s)"). Past 100 ms this frame is not presented; the game goes
     // on and the next frame tries again.
+    const auto acquire_start = display_pacing::now();
     VkResult r;
     {
         slow_calls::Scope timed(kAcquireSite);
@@ -1538,6 +1608,7 @@ bool vk_present() {
         if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;  // ours all the same: not presenting it would keep it for ever
     }
     if (r != VK_SUCCESS) {
+        if (r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) exclusive_lost();
         return false;
     }
     if (by_fence) {
@@ -1549,6 +1620,7 @@ bool vk_present() {
         vkWaitForFences(g_vk.device, 1, &g_vk.acquire_fence, VK_TRUE, UINT64_MAX);
         g_pstats.acquire_wait_us += timed.end() / 1000;
     }
+    const auto acquire_us = display_pacing::now() - acquire_start;
     // The frame: the newest the game has flipped, taken now - after the waits
     // above, which last a GPU frame when the GPU is behind - not before them.
     // A frame taken first was copied a frame later, from a display buffer the
@@ -1875,7 +1947,8 @@ bool vk_present() {
     if (g_present_pace && fifo && g_window)
         vblank_watch_start(SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
     if (adaptive) {
-        const auto due = g_display.ready(ready ? display_pacing::now() : 0);
+        const auto due = g_display.ready(ready ? display_pacing::now() : 0, acquire_us);
+        g_pstats.draining += g_display.behind();
         const auto delay = due - display_pacing::now();
         if (delay > 400) host_sleep_us(static_cast<std::uint64_t>(delay - 400));
         while (due && display_pacing::now() < due) {
@@ -1907,7 +1980,7 @@ bool vk_present() {
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     const std::uint64_t id = g_vk.frames + 1;
     const VkPresentIdKHR tag{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &id};
-    const bool feedback = adaptive && ready && g_feedback.worker.joinable();
+    const bool feedback = adaptive && g_feedback.worker.joinable();
     if (feedback) pi.pNext = &tag;
 #if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
     // Schedule against the previous displayed frame, not the CPU wake-up.
@@ -1940,6 +2013,7 @@ bool vk_present() {
         host_gpu_unlock();
         locked = false;
     }
+    if (pr == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) exclusive_lost();
     if (feedback && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR))
         g_feedback.post({id, arrival, submitted});
     // The next frame rebuilds first when the present says the swapchain no
@@ -2048,10 +2122,10 @@ bool vk_present() {
                      static_cast<unsigned long long>(g_pacer.later), static_cast<unsigned long long>(g_pacer.earlier),
                      static_cast<unsigned long long>(g_pacer.locked), static_cast<double>(g_vblank_period_ns.load()) / 1e6);
         if (g_display.interval)
-            host_log("present: %s pacing, present_wait %s, GPU ready budget p95 %.2f ms, %d/%d on refresh cadence",
+            host_log("present: %s pacing, present_wait %s, GPU ready budget p95 %.2f ms, %d/%d on refresh cadence, %u frames draining",
                      g_display.scheduled ? "Vulkan scheduled" : g_display.locked ? "fixed" : "variable",
                      g_feedback.worker.joinable() ? "on" : "off",
-                     static_cast<double>(g_display.p95) / 1000, std::popcount(g_display.coherent), g_display.samples);
+                     static_cast<double>(g_display.p95) / 1000, std::popcount(g_display.coherent), g_display.samples, ps.draining);
         g_pacer.locked = 0;
         g_pacer.held = g_pacer.late_total = g_pacer.regrid = g_pacer.later = g_pacer.earlier = g_pacer.waited_us = 0;
         ps = PresentStats{};
@@ -2592,12 +2666,12 @@ bool host_test_keys_play(const char* path) {
 #if defined(BBHOST_HAVE_SDL3)
 namespace {
 // Borderless is SDL's fullscreen with no display mode of its own: the desktop's,
-// unchanged. Fullscreen is exclusive: the display set to the mode nearest the
+// unchanged. Fullscreen and Exclusive set the display to the mode nearest the
 // resolution, at the desktop's refresh rate - or the desktop's own mode when
 // the display has none that large (a resolution above the display's, drawn
 // and scaled down).
 void apply_window_mode(int mode) {
-    if (mode == 2) {
+    if (mode >= 2) {
         const SDL_DisplayID d = SDL_GetDisplayForWindow(g_window);
         const SDL_DisplayMode* desk = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
         SDL_DisplayMode m{};
@@ -2642,14 +2716,15 @@ void host_window_set_mode(int mode, int width, int height) {
         resized = (g_mode_h.exchange(height) != height) || resized;
     }
     const int was = g_want_mode.exchange(mode);
-    if (was == mode && !(mode == 2 && resized)) {
+    if (was != mode || resized) g_exclusive_lost.store(false);
+    if (was == mode && !(mode >= 2 && resized)) {
         return;
     }
     if (g_window) {
         apply_window_mode(mode);
 #if defined(_WIN32)
         // The exclusive policy can change even at the same window size.
-        if ((was == 2) != (mode == 2) || (g_want_stay_borderless.load() && (was == 1) != (mode == 1))) g_swap_dirty.store(true);
+        if (was >= 2 || mode >= 2 || g_want_stay_borderless.load()) g_swap_dirty.store(true);
 #endif
     }
 #else
@@ -3087,6 +3162,10 @@ bool host_window_pump() {
             // or more (presenter_in_call).
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
             case SDL_EVENT_WINDOW_FOCUS_LOST: {
+                if (g_want_mode.load() == 3 && e.window.windowID == SDL_GetWindowID(g_window)) {
+                    if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) g_exclusive_lost.store(false);
+                    g_swap_dirty.store(true);
+                }
                 host_log("window: keyboard focus %s%s", e.type == SDL_EVENT_WINDOW_FOCUS_GAINED ? "gained" : "lost",
                          presenter_in_call().c_str());
                 // SDL restarted text input with the focus, and the IME with it.
@@ -3714,6 +3793,7 @@ void host_window_stop() {
         host_gpu_queue_lock();
         vkDeviceWaitIdle(g_vk.device);
         host_gpu_queue_unlock();
+        release_exclusive();
         host_gpu_unlock();
     }
     {

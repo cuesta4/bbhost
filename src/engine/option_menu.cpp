@@ -519,9 +519,8 @@ struct Toggle {
     // is what host_opt_get reads as on.
     bool invert = false;
 };
-// PC Settings: toggles first, then the three pick lists.
+// PC Settings: toggles first, then the four pick lists.
 Toggle g_toggles[] = {
-    {"window_mode", 116001, 0, 0xff},
 #if defined(_WIN32)
     // Stay Borderless: Borderless never made exclusive by the driver
     // (host/window.cpp). It does nothing elsewhere, so it has a row on Windows
@@ -533,6 +532,13 @@ Toggle g_toggles[] = {
     {"fps_counter", 116007, 0, 0xff},
 };
 constexpr int kToggleCount = static_cast<int>(sizeof(g_toggles) / sizeof(g_toggles[0]));
+constexpr Choice kWindowModes[] = {{0, 116051}, {1, 116052}, {2, 116053},
+#if defined(_WIN32)
+                                   {3, 116054},
+#endif
+};
+static_assert(std::size(kWindowModes) == std::size(kHostWindowModes));
+std::int32_t g_window_mode = 0, g_window_mode_last = 0;
 constexpr Choice kVsyncModes[] = {{0, 116046}, {1, 116047}, {2, 116048}, {3, 116049}, {4, 116050}};
 static_assert(std::size(kVsyncModes) == std::size(kHostVsyncLabels));
 std::int32_t g_vsync = 1, g_vsync_last = 1;
@@ -915,7 +921,7 @@ constexpr int kGraphicsSlots = 7;
 // Texture Quality's list took the sixth): engine/menu_assets.h's
 // kPcSettingSlots, which the generator makes. PC Upscaling uses kPcUpscaleSlots.
 
-constexpr int kRowCount = kToggleCount + 3;
+constexpr int kRowCount = kToggleCount + 4;
 static_assert(kRowCount <= kPcSettingSlots && kGraphicsRows <= kGraphicsSlots && kControlsRows <= kSectionSlots &&
                   kCameraRows <= kSectionSlots && kDeckRows <= kSectionSlots && kEnhanceRows <= kSectionSlots &&
                   kEffectsRows <= kSectionSlots && kUpscaleRows <= kPcUpscaleSlots && 1 + kBindPerPage <= kKeysSlots,
@@ -972,6 +978,7 @@ GUEST_ABI void pc_section_handler(void* dialog, void* params) {
     g_last_frame_cap = g_frame_cap;
     g_texture_quality = g_texture_quality_last = std::max(0, host_opt_index("texture_quality"));
     g_vsync = g_vsync_last = host_opt_index("vsync");
+    g_window_mode = g_window_mode_last = host_opt_index("window_mode");
     // The toggles first and the pick list **last**. The engine's pick list is
     // translucent and opens directly under the row that owns it, so with the
     // list on row 0 its four entries sat over the five rows below and their
@@ -981,6 +988,8 @@ GUEST_ABI void pc_section_handler(void* dialog, void* params) {
     for (auto& t : g_toggles) {
         add_toggle_row(dialog, &t.value, t.id, default_of(t));
     }
+    add_list_row(dialog, &g_window_mode, 116001, kWindowModes, static_cast<int>(std::size(kWindowModes)),
+                 host_opt_default_index("window_mode"));
     add_list_row(dialog, &g_vsync, 116000, kVsyncModes, static_cast<int>(std::size(kVsyncModes)), host_opt_default_index("vsync"));
     add_list_row(dialog, &g_texture_quality, kRowTextureQuality, kTextureQualities,
                  static_cast<int>(sizeof(kTextureQualities) / sizeof(kTextureQualities[0])),
@@ -1441,6 +1450,7 @@ struct DefaultsView {
     std::uint8_t* pick = nullptr;  // the section's pick-list widget, or none
     std::uint8_t* pick2 = nullptr;  // a second one above it (PC Settings' Texture Quality), or none
     std::uint8_t* pick3 = nullptr;
+    std::uint8_t* pick4 = nullptr;
     bool hidden = false;
     char16_t first = 0;  // the caption's first character while it is emptied
 };
@@ -1477,7 +1487,8 @@ void keep_defaults_row(std::uint8_t* dialog, int pick_row) {
 void defaults_view_update(std::uint8_t* comp, bool focused) {
     DefaultsView& v = g_defaults_view;
     if (!v.dialog || !v.pick || !focused) return;
-    if ((comp == v.pick + kPickItems || (v.pick2 && comp == v.pick2 + kPickItems) || (v.pick3 && comp == v.pick3 + kPickItems)) && !v.hidden) {
+    if (!v.hidden && (comp == v.pick + kPickItems || (v.pick2 && comp == v.pick2 + kPickItems) ||
+                      (v.pick3 && comp == v.pick3 + kPickItems) || (v.pick4 && comp == v.pick4 + kPickItems))) {
         v.hidden = true;
         v.first = g_defaults_caption[0];
         g_defaults_caption[0] = 0;
@@ -1735,6 +1746,7 @@ GUEST_ABI std::int64_t pc_open_section(void* root, void* params) {
     if (g_defaults_view.dialog && g_defaults_view.pick) {
         g_defaults_view.pick2 = dialog_widget(g_defaults_view.dialog, kRowCount - 2);
         g_defaults_view.pick3 = dialog_widget(g_defaults_view.dialog, kRowCount - 3);
+        g_defaults_view.pick4 = dialog_widget(g_defaults_view.dialog, kRowCount - 4);
     }
     return dialog;
 }
@@ -2081,6 +2093,7 @@ void option_menu_poll() {
         g_last_frame_cap = g_frame_cap;
         g_texture_quality = g_texture_quality_last = std::max(0, host_opt_index("texture_quality"));
         g_vsync = g_vsync_last = host_opt_index("vsync");
+        g_window_mode = g_window_mode_last = host_opt_index("window_mode");
         return;
     }
     // A row's byte is written by the game's list update as the player moves
@@ -2111,6 +2124,7 @@ void option_menu_poll() {
         g_resolution_redraw.store(true);
     }
     pick("vsync", g_vsync, g_vsync_last);
+    pick("window_mode", g_window_mode, g_window_mode_last);
     pick("texture_quality", g_texture_quality, g_texture_quality_last);
     for (auto& t : g_graphics) push(t);
     for (auto& t : g_effects) push(t);

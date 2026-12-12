@@ -245,9 +245,9 @@ void host_mouse_describe(char* out, std::size_t n);
 // picks it up when it comes up. V-Sync off rebuilds the swapchain on the next
 // present with whichever no-wait mode the surface supports.
 // Window mode: 0 windowed, 1 borderless (fullscreen at the desktop's own
-// resolution, no mode switch), 2 fullscreen (exclusive: the display switched
+// resolution, no mode switch), 2 fullscreen, 3 Vulkan exclusive (Windows). Both switch
 // to the mode nearest width x height - the resolution - at the desktop's
-// refresh rate). A width and height of 0 keep the last ones.
+// refresh rate. A width and height of 0 keep the last ones.
 void host_window_set_mode(int mode, int width = 0, int height = 0);
 // Stay borderless (Windows) makes Borderless's swapchain tell the
 // driver it may not take the window as exclusive fullscreen; a change of it,

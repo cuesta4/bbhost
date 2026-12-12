@@ -49,7 +49,11 @@
 116048	Variable
 116049	Mailbox
 116050	FIFO Relaxed
-116001	Fullscreen	Fill the screen: Borderless, or Fullscreen where Window mode (F10) says so.
+116001	Window Mode	Exclusive requests control of the display. Falls back to Fullscreen if unavailable.
+116051	Windowed
+116052	Borderless
+116053	Fullscreen
+116054	Exclusive
 116009	Stay Borderless	Borderless never turns into exclusive fullscreen. AMD cards: may lower the frame rate.
 116002	Mouse in Menus	Move and click to select.
 116003	Draw the Pointer	Show the mouse pointer.

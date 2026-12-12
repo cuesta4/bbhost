@@ -81,7 +81,7 @@ struct Pacer {
     Time interval = 0, refresh = 0, grid = 0, first = 0, last = 0, shown = 0, p95 = 0, boost = 0;
     Time budget = 0;
     std::array<Time, 64> production{};
-    int count = 0, cursor = 0, samples = 0;
+    int count = 0, cursor = 0, samples = 0, drain = 0;
     std::uint32_t irregular = 0, coherent = 0, held = 0, backlog = 0;
     bool variable = false, locked = false, scheduled = false;
 
@@ -93,7 +93,7 @@ struct Pacer {
         return multiple && std::abs(interval - multiple * refresh) <= interval / 200;
     }
 
-    bool behind() const { return std::popcount(backlog & 15u) >= 2; }
+    bool behind() const { return drain || std::popcount(backlog & 15u) >= 2; }
 
     void arrive(Time at) {
         if (!first) {
@@ -108,8 +108,16 @@ struct Pacer {
         grid = !locked && ticks && std::abs(at - predicted) < interval / 4 ? predicted + (at - predicted) / 16 : at;
     }
 
-    Time ready(Time at) {
+    Time ready(Time at, Time acquire) {
         const Time limit = interval * 9 / 10;
+        // Let FIFO drain immediately, then require four timely frames before
+        // adding a relative target again. This also works without present_wait.
+        if (!at || at - grid >= limit || acquire >= interval / 2 || std::popcount(backlog & 15u) >= 2) {
+            drain = 4;
+            boost = 0;
+        } else if (drain) {
+            --drain;
+        }
         const Time cost = at ? std::clamp(at - grid, Time{0}, limit) : limit;
         const Time delay = p95 + 1000 + boost;
         production[cursor] = cost;
@@ -151,7 +159,7 @@ struct Pacer {
         }
         if (samples == 32 && (std::popcount(coherent) < 16 || std::popcount(held) < 4)) locked = false;
         const Time target = p95 + 1500;
-        if (!locked || target >= interval * 9 / 10 || std::popcount(irregular) > 4) return 0;
+        if (!locked || behind() || target >= interval * 9 / 10 || std::popcount(irregular) > 4) return 0;
         Time error = (shown - s.arrival - target) % refresh;
         if (error > refresh / 2) error -= refresh;
         if (error < -refresh / 2) error += refresh;

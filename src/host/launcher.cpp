@@ -1454,15 +1454,15 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             ui::card_begin("##display", ImVec2(std::round((w - gap) * 0.56f), cards_h), "DISPLAY");
             {
                 ui::row_label("Window", row_lw);
-                static const char* const kModes[] = {"Windowed", "Borderless", "Fullscreen"};
-                ui::segmented("##mode", &window_mode, kModes, 3, ImGui::GetContentRegionAvail().x);
+                ui::segmented("##mode", &window_mode, kHostWindowModes, static_cast<int>(std::size(kHostWindowModes)),
+                              ImGui::GetContentRegionAvail().x);
                 ui::tooltip_for_item("Window mode",
 #if defined(_WIN32)
                                      "Windowed is a window you can move and resize. Borderless fills the screen at the "
                                      "desktop's resolution and switches away at once; the graphics driver may still "
                                      "make it exclusive fullscreen (Stay borderless keeps it a window). Fullscreen "
                                      "takes the display over at the mode nearest the Resolution, which can change the "
-                                     "screen's resolution. AMD cards: use Borderless or Fullscreen - in a window the "
+                                     "screen's resolution. Exclusive requests Vulkan display ownership. AMD cards: use Borderless or Fullscreen - in a window the "
                                      "game has to draw hidden objects too and runs slower."
 #else
                                      "Borderless fills the screen at the desktop's resolution and switches away "
