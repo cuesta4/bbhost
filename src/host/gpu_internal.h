@@ -564,6 +564,7 @@ struct Gpu {
     VkPipelineCache run_cache = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     bool has_maint8 = false;
+    PFN_vkCmdBindIndexBuffer2KHR bind_index2 = nullptr;
     // VK_KHR_maintenance7's feature on: a render pass instance may hold inline
     // commands and secondary command buffers both (stage 4b.2's segments).
     bool has_maint7 = false;

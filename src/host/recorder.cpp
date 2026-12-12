@@ -584,6 +584,15 @@ std::uint64_t extent_word(const VkRect2D& r) { return static_cast<std::uint64_t>
 // in the packet is written: it may be replayed again.
 void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = nullptr, const std::uint32_t* dyn = nullptr,
                    const std::uint32_t* prev_dyn = nullptr);
+void bind_index_window(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
+    if (g.bind_index2 && buffer == sparse_mirror::buffer()) {
+        const VkDeviceSize remaining = sparse_mirror::guest_hi() - sparse_mirror::guest_lo() - offset;
+        g.bind_index2(cmd, buffer, offset, std::min<VkDeviceSize>(remaining, (1ull << 32) - 4), type);
+    } else {
+        vkCmdBindIndexBuffer(cmd, buffer, offset, type);
+    }
+}
+
 void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, const std::uint32_t* dyn, const std::uint32_t* prev_dyn) {
     const std::uint32_t* const p_dyn = dyn ? dyn : p.dynamic;
     const std::uint32_t* const q_dyn = prev ? (prev_dyn ? prev_dyn : prev->dynamic) : nullptr;
@@ -716,7 +725,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
     // takes its place in it from its call's first_index.
     const bool same_ib = prev && p.index && prev->index && prev->index_buffer == p.index_buffer && prev->index_offset == p.index_offset &&
                          prev->index_type == p.index_type;
-    if (p.index && !same_ib) vkCmdBindIndexBuffer(cmd, p.index_buffer, p.index_offset, p.index_type);
+    if (p.index && !same_ib) bind_index_window(cmd, p.index_buffer, p.index_offset, p.index_type);
     else if (p.index) ++skipped;
     const bool same_vb = prev && p.vertex_buffers && prev->vertex_buffers == p.vertex_buffers &&
                          std::memcmp(prev->vb, p.vb, sizeof(VkBuffer) * p.vertex_buffers) == 0 &&
@@ -2584,19 +2593,16 @@ void DrawCmds::blend_constants(const float c[4]) {
 // offset with first_index 0, as before.
 IndexWindow index_window(const Located& loc, std::uint64_t bytes, std::uint32_t elem_size) {
     IndexWindow w{loc.offset, 0};
-    if (!loc.buffer || !bytes || !elem_size || loc.offset % elem_size) return w;
+    if (!loc.buffer || !bytes || bytes > loc.avail || !elem_size || loc.offset % elem_size) return w;
     if (loc.offset + bytes < loc.offset) return w;  // the range wraps the buffer's address space
     if (loc.buffer == g.sink.buffer) return w;      // the stand-in page: not a real offset into it
     if (loc.buffer == sparse_mirror::buffer()) {
         // A window runs from four bytes past a 4 GiB multiple to the next one
         // (4 GiB - 4 bytes, aligned for both index types). Some drivers keep a
-        // binding's byte count in 32 bits, so without a sized bind (VK_KHR_
-        // maintenance5's vkCmdBindIndexBuffer2, not enabled here) the binding
+        // binding's byte count in 32 bits, so without a sized bind the binding
         // runs to the mirror's end and they see (-offset) mod 4 GiB bytes: from
         // the window's start that is the window's size, from a 4 GiB multiple
-        // none at all (every index reads 0). Indices starting in the first
-        // four bytes of a multiple, or running past the next one, keep their
-        // located offset: spec-correct, and only those drivers lose them.
+        // none at all. The caller uses the original buffer for boundary cases.
         constexpr std::uint64_t kWindow = 1ull << 32;
         const std::uint64_t into = loc.offset & (kWindow - 1);  // bytes past the multiple at or below the indices
         if (into >= 4 && bytes <= kWindow - into) {
@@ -2607,7 +2613,7 @@ IndexWindow index_window(const Located& loc, std::uint64_t bytes, std::uint32_t 
     }
     // An existing buffer (an import, a mirror, a copy): one window from its
     // start, while the element offset in it fits first_index's 32 bits.
-    if (loc.offset / elem_size <= 0xffffffffull) {
+    if ((loc.offset + bytes - 1) / elem_size <= 0xffffffffull) {
         w.offset = 0;
         w.first_index = static_cast<std::uint32_t>(loc.offset / elem_size);
     }
@@ -2616,7 +2622,7 @@ IndexWindow index_window(const Located& loc, std::uint64_t bytes, std::uint32_t 
 
 void DrawCmds::index_buffer(VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
     if (!packet_) {
-        vkCmdBindIndexBuffer(g_cmd(), buffer, offset, type);
+        bind_index_window(g_cmd(), buffer, offset, type);
         return;
     }
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);

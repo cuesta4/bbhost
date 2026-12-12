@@ -3753,6 +3753,7 @@ struct Candidate {
     std::uint32_t family = 0, queues = 0;
     bool sparse = false, maint8 = false, maint7 = false, swapchain = false, push = false, fault = false, checkpoints = false, buffer_marker = false;
     bool memory_fd = false, dma_buf = false;
+    bool maint5 = false;
     bool address_report = false;  // VK_EXT_device_address_binding_report (BBHOST_VA_TRACE=2)
     int type_rank = 0;
     VkDeviceSize local = 0;
@@ -3787,6 +3788,7 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             if (std::strcmp(e.extensionName, "VK_EXT_external_memory_host") == 0) host_import = true;
             if (std::strcmp(e.extensionName, "VK_EXT_memory_budget") == 0) memory_budget = true;
             if (std::strcmp(e.extensionName, "VK_KHR_maintenance8") == 0) c.maint8 = true;
+            if (std::strcmp(e.extensionName, "VK_KHR_maintenance5") == 0) c.maint5 = true;
             if (std::strcmp(e.extensionName, "VK_KHR_maintenance7") == 0) c.maint7 = true;
             if (std::strcmp(e.extensionName, "VK_KHR_push_descriptor") == 0) c.push = true;
             if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) c.swapchain = true;
@@ -4523,6 +4525,13 @@ bool init_locked() {
                                    : ", the presents on it too",
              one_queue && one_queue[0] == '1' ? " (BBHOST_VK_QUEUES=1)" : "");
     std::vector<const char*> dext = {"VK_EXT_external_memory_host"};
+    VkPhysicalDeviceMaintenance5FeaturesKHR fm5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    if (usable[static_cast<std::size_t>(chosen)].maint5 && ::sparse_mirror::wanted()) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        q.pNext = &fm5;
+        vkGetPhysicalDeviceFeatures2(g.phys, &q);
+        if (fm5.maintenance5) dext.push_back("VK_KHR_maintenance5");
+    }
     if (g.has_maint8) dext.push_back("VK_KHR_maintenance8");
     if (g.has_maint7 && !segments_secondary()) g.has_maint7 = false;  // (asked only for stage 4b.2's secondaries)
     if (g.has_maint7) dext.push_back("VK_KHR_maintenance7");
@@ -4588,6 +4597,10 @@ bool init_locked() {
     // sample's offset moves its coordinates instead
     // (gcn::set_runtime_sample_offsets, below).
     VkPhysicalDeviceMaintenance8FeaturesKHR fm8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR};
+    if (fm5.maintenance5) {
+        fm5.pNext = f13.pNext;
+        f13.pNext = &fm5;
+    }
     if (g.has_maint8) {
         VkPhysicalDeviceMaintenance8FeaturesKHR q8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR};
         VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -5007,6 +5020,8 @@ bool init_locked() {
         dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
     }
     if (dr == VK_SUCCESS) upscaler_attach(g.instance, g.phys, g.device, kSlots + 2);
+    if (dr == VK_SUCCESS && fm5.maintenance5)
+        g.bind_index2 = reinterpret_cast<PFN_vkCmdBindIndexBuffer2KHR>(vkGetDeviceProcAddr(g.device, "vkCmdBindIndexBuffer2KHR"));
     if (dr == VK_SUCCESS && g.has_push_descriptor) {
         g.cmd_push_descriptor_set =
             reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(g.device, "vkCmdPushDescriptorSetKHR"));

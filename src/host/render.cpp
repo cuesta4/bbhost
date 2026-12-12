@@ -27895,6 +27895,17 @@ static bool draw_impl(const GpuDraw& d) {
                 }
             }
         }
+        // An unsized index bind at or across a 4 GiB boundary can expose
+        // zero or too few bytes on drivers that truncate the binding size.
+        if (loc.buffer && loc.buffer == sparse_mirror::buffer()) {
+            constexpr std::uint64_t window = 1ull << 32;
+            const auto into = loc.offset % window;
+            if (index_bytes > window - 4 || (!g.bind_index2 && (into < 4 || index_bytes > window - into))) {
+                if (run_part_stop(kRunStopIndex)) return false;
+                loc = locate(d.index_va, index_bytes);
+                index_why = kLocNotAsked;
+            }
+        }
         if (part && run->stop >= 0) return false;  // its import made in order (BBHOST_RUN_COMMIT)
         if (!loc.buffer && !by_handle && version != kCopyVersionInside) {
             if (run_part_stop(kRunStopIndex)) return false;
