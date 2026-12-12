@@ -63,12 +63,24 @@ bool untile_gpu_available_locked() {
 }
 
 void untile_gpu_record_locked(const UntileGpuPass& pass) {
-    const Push push{pass.src,     pass.dst,  pass.src_slice_bytes, pass.dst_slice_bytes, pass.width_e, pass.height_e,
+    const Push base{pass.src,     pass.dst,  pass.src_slice_bytes, pass.dst_slice_bytes, pass.width_e, pass.height_e,
                     pass.pitch_e, pass.esize, pass.mode,           pass.bank_height,     pass.aspect,  pass.banks};
     VkCommandBuffer cmd = g_cmd();
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeline);
-    vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(cmd, (pass.width_e + 7) / 8, (pass.height_e + 7) / 8, pass.slices);
+    // One dispatch per 65535 slices: Vulkan's guaranteed minimum for
+    // maxComputeWorkGroupCount[2] (and [1]); x and y stay within the guaranteed
+    // 2^31-1 for any texture a T# can describe. Slices are contiguous at
+    // src_slice_bytes / dst_slice_bytes, so a chunk only advances the bases.
+    std::uint32_t done = 0;
+    while (done < pass.slices) {
+        Push push = base;
+        const std::uint32_t n = pass.slices - done > 65535u ? 65535u : pass.slices - done;
+        push.src = base.src + static_cast<std::uint64_t>(done) * pass.src_slice_bytes;
+        push.dst = base.dst + static_cast<std::uint64_t>(done) * pass.dst_slice_bytes;
+        vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        vkCmdDispatch(cmd, (pass.width_e + 7) / 8, (pass.height_e + 7) / 8, n);
+        done += n;
+    }
 }
 
 void untile_checks_run_locked(std::vector<UntileCheck>& checks) {
