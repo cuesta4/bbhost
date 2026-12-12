@@ -3080,6 +3080,7 @@ struct DrawCall {
     enum Kind { kDirect, kIndexed, kIndirect, kIndexedIndirect } kind = kDirect;
     std::uint32_t count = 0, instances = 0;
     std::int32_t vertex_offset = 0;
+    std::uint32_t first_index = 0;  // element offset from the bound index buffer (index_window); direct indexed only
     VkBuffer buffer = VK_NULL_HANDLE;  // indirect arguments
     VkDeviceSize offset = 0;
     // An occlusion query around the draw: its coverage (BBHOST_GLITCH=1) or
@@ -3093,6 +3094,15 @@ struct DrawCall {
     VkDeviceSize cond_offset = 0;
 };
 constexpr std::uint32_t kMaxVertexBindings = 16;
+// A direct indexed draw's index bind as a persistent window (recorder.cpp
+// index_window): bind byte `offset` of the buffer and draw from element
+// `first_index` of it. A window that does not apply keeps the located offset
+// with first_index 0.
+struct IndexWindow {
+    VkDeviceSize offset = 0;
+    std::uint32_t first_index = 0;
+};
+IndexWindow index_window(const Located& loc, std::uint64_t bytes, std::uint32_t elem_size);
 void record_library_state(VkCommandBuffer cmd, const DrawLibraryState& s, bool has_depth_bounds);
 void record_stencil_words(VkCommandBuffer cmd, const std::uint32_t words[6]);
 void record_draw_call(VkCommandBuffer cmd, const DrawCall& call);

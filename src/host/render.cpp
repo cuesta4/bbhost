@@ -27838,6 +27838,7 @@ static bool draw_impl(const GpuDraw& d) {
             host_log("render: draw %s base_vertex=%d (VGT_INDX_OFFSET) count=%u", pl.name.c_str(), vtx_off, d.index_count);
     }
     std::uint8_t index_why = kLocNotAsked;  // why the mirrors left the indices where they are (BBHOST_VB_RACE)
+    std::uint32_t index_first = 0;          // element offset from the bound window (index_window); direct indexed only
     if (d.index_va) {
         if (g_import_audit && d.indirect_va) audit_range(d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2), kUseIndex);
         const std::uint64_t index_bytes = static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2);
@@ -27914,14 +27915,23 @@ static bool draw_impl(const GpuDraw& d) {
         if (glitch_watching_draw()) glitch_watch_read_locked(d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2), 1);
         const VkIndexType itype = d.index_type == 1 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
         if (digest) {
+            // (The digest keeps the located offset: a window is a function of it, bytes and type.)
             t_run_digest.index_buffer = loc.buffer;
             t_run_digest.index_offset = loc.offset;
             t_run_digest.index_type = static_cast<std::uint32_t>(itype);
         }
-        if (rs.index_buffer != loc.buffer || rs.index_offset != loc.offset || rs.index_type != itype) {
-            cmds.index_buffer(loc.buffer, loc.offset, itype);
+        // A direct indexed draw binds a persistent window and draws from an element offset in it
+        // (recorder.cpp index_window), so consecutive draws in one window bind once - in the recording
+        // (rs here), in a packet replayed in place, and chained (recorder.cpp replay_packet). Indirect
+        // draws keep the located offset (their firstIndex is in the GPU-read arguments, not ours), and a
+        // GS-as-VS draw rebinds its own indices below. rs tracks the window bound, not the located offset.
+        const IndexWindow win =
+            !d.indirect_va && !pl.gs_as_vs ? index_window(loc, index_bytes, d.index_type == 1 ? 4 : 2) : IndexWindow{loc.offset, 0};
+        index_first = win.first_index;
+        if (rs.index_buffer != loc.buffer || rs.index_offset != win.offset || rs.index_type != itype) {
+            cmds.index_buffer(loc.buffer, win.offset, itype);
             rs.index_buffer = loc.buffer;
-            rs.index_offset = loc.offset;
+            rs.index_offset = win.offset;
             rs.index_type = itype;
         }
     }
@@ -28037,6 +28047,7 @@ static bool draw_impl(const GpuDraw& d) {
         call.count = d.index_count;
         call.instances = d.instance_count;
         call.vertex_offset = vtx_off;
+        call.first_index = index_first;
         if (t_elide_mutant_draw == 3 && call.count == 6) call.count = 3;  // BBHOST_COPY_ELIDE_MUTANT=3: a proven draw's first triangle
         glitch_draw_locked(call);
         occlusion_draw_locked(call);

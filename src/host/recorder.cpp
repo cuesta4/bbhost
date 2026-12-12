@@ -50,6 +50,7 @@
 #include "host/gxvk_lists.h"
 #include "host/list_resolve.h"
 #include "host/recorder_rest.h"
+#include "host/sparse_mirror.h"
 #include "host/stream_ops.h"
 
 #include <algorithm>
@@ -710,7 +711,9 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
         record_stencil_words(cmd, p.stencil_words);
     if (p.blend && !same_dyn(p.blend, prev && prev->blend, p.blend_const, prev ? prev->blend_const : nullptr, sizeof(p.blend_const)))
         vkCmdSetBlendConstants(cmd, p.blend_const);
-    // The indices and the vertex buffers are the command buffer's whatever the pipeline.
+    // The indices and the vertex buffers are the command buffer's whatever the pipeline. A packet's index
+    // offset is its bind window's (index_window): one already bound by `prev` is left bound, and the draw
+    // takes its place in it from its call's first_index.
     const bool same_ib = prev && p.index && prev->index && prev->index_buffer == p.index_buffer && prev->index_offset == p.index_offset &&
                          prev->index_type == p.index_type;
     if (p.index && !same_ib) vkCmdBindIndexBuffer(cmd, p.index_buffer, p.index_offset, p.index_type);
@@ -2570,6 +2573,47 @@ void DrawCmds::blend_constants(const float c[4]) {
     std::memcpy(p.blend_const, c, sizeof(p.blend_const));
 }
 
+// The located indices [loc.offset, loc.offset + bytes) of a direct indexed
+// draw as a persistent window bind. Binding the located offset every draw
+// costs a driver call per draw; binding a window both drivers and the
+// recorder's chained replay (replay_packet's `prev`) can leave in place
+// across draws costs one per window, the draw taking its place in it from
+// first_index. A window applies only where the byte the draw reads is the
+// byte bound at first_index * elem_size from the window's start: the offset
+// element-aligned, the range unwrapped. Anything else keeps the located
+// offset with first_index 0, as before.
+IndexWindow index_window(const Located& loc, std::uint64_t bytes, std::uint32_t elem_size) {
+    IndexWindow w{loc.offset, 0};
+    if (!loc.buffer || !bytes || !elem_size || loc.offset % elem_size) return w;
+    if (loc.offset + bytes < loc.offset) return w;  // the range wraps the buffer's address space
+    if (loc.buffer == g.sink.buffer) return w;      // the stand-in page: not a real offset into it
+    if (loc.buffer == sparse_mirror::buffer()) {
+        // A window runs from four bytes past a 4 GiB multiple to the next one
+        // (4 GiB - 4 bytes, aligned for both index types). Some drivers keep a
+        // binding's byte count in 32 bits, so without a sized bind (VK_KHR_
+        // maintenance5's vkCmdBindIndexBuffer2, not enabled here) the binding
+        // runs to the mirror's end and they see (-offset) mod 4 GiB bytes: from
+        // the window's start that is the window's size, from a 4 GiB multiple
+        // none at all (every index reads 0). Indices starting in the first
+        // four bytes of a multiple, or running past the next one, keep their
+        // located offset: spec-correct, and only those drivers lose them.
+        constexpr std::uint64_t kWindow = 1ull << 32;
+        const std::uint64_t into = loc.offset & (kWindow - 1);  // bytes past the multiple at or below the indices
+        if (into >= 4 && bytes <= kWindow - into) {
+            w.offset = (loc.offset & ~(kWindow - 1)) + 4;
+            w.first_index = static_cast<std::uint32_t>((loc.offset - w.offset) / elem_size);
+        }
+        return w;
+    }
+    // An existing buffer (an import, a mirror, a copy): one window from its
+    // start, while the element offset in it fits first_index's 32 bits.
+    if (loc.offset / elem_size <= 0xffffffffull) {
+        w.offset = 0;
+        w.first_index = static_cast<std::uint32_t>(loc.offset / elem_size);
+    }
+    return w;
+}
+
 void DrawCmds::index_buffer(VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
     if (!packet_) {
         vkCmdBindIndexBuffer(g_cmd(), buffer, offset, type);
@@ -2735,7 +2779,7 @@ void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
     switch (c.kind) {
     case DrawCall::kIndexedIndirect: vkCmdDrawIndexedIndirect(cmd, c.buffer, c.offset, 1, 20); break;
     case DrawCall::kIndirect: vkCmdDrawIndirect(cmd, c.buffer, c.offset, 1, 16); break;
-    case DrawCall::kIndexed: vkCmdDrawIndexed(cmd, c.count, c.instances, 0, c.vertex_offset, 0); break;
+    case DrawCall::kIndexed: vkCmdDrawIndexed(cmd, c.count, c.instances, c.first_index, c.vertex_offset, 0); break;
     case DrawCall::kDirect: vkCmdDraw(cmd, c.count, c.instances, static_cast<std::uint32_t>(c.vertex_offset), 0); break;
     }
     if (c.cond_buffer) occlusion_record_cond(cmd, c, false);
