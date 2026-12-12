@@ -142,6 +142,7 @@ void hash_options(KeyHasher& h, const gcn::TranslateOptions& o) {
     for (const std::string& s : o.cb_ssbo_exclude) h.str(s);
     h.flag(o.cb_no_fallback);
     h.flag(o.direct_mirror);
+    h.flag(gcn::user_push_eligible(o));
     h.flag(o.exec_known);
     h.u32(o.rsrc1);
     h.u32(o.rsrc2);

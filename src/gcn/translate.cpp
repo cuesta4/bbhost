@@ -4277,7 +4277,7 @@ struct Translator {
         if (user_push_eligible(opt)) {
             const Id t_push = m.type_struct({t_user_arr});
             m.decorate(t_push, spv::DecBlock);
-            m.member_decorate(t_push, 0, spv::DecOffset, {0});  // the stage's slot is its pipeline layout range's offset
+            m.member_decorate(t_push, 0, spv::DecOffset, {user_push_offset_of(opt)});
             push_var = m.global_variable(m.type_pointer(spv::ScPushConstant, t_push), spv::ScPushConstant);
             p_push_u32 = m.type_pointer(spv::ScPushConstant, t_u32);
             m.name(push_var, "user_push");
@@ -4484,7 +4484,7 @@ struct Translator {
             // BBHOST_USER_PUSH: from this stage's push-constant slot instead
             // of the params block (user_member 7 is a tessellation stage's,
             // which never pushes).
-            const Id p = push_var ? m.access_chain(p_push_u32, push_var, {cu(k / 4), cu(k % 4)})
+            const Id p = push_var ? m.access_chain(p_push_u32, push_var, {cu(0), cu(k / 4), cu(k % 4)})
                                   : m.access_chain(p_uni_u32, ubo_var, {cu(user_member), cu(k / 4), cu(k % 4)});
             m.store(sgpr_var(k), m.load(t_u32, p));
         }

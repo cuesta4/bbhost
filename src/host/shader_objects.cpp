@@ -104,6 +104,12 @@ VkShaderEXT shader_object(VkShaderStageFlagBits stage, VkShaderStageFlags next, 
                                           g.bindless ? g.bindless_layout : empty, extra};
     VkShaderCreateInfoEXT ci{VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT};
     ci.stage = stage;
+    const VkPushConstantRange ranges[] = {{VK_SHADER_STAGE_VERTEX_BIT, gcn::kUserPushOffsetVertex, gcn::kUserPushBytes},
+                                          {VK_SHADER_STAGE_FRAGMENT_BIT, gcn::kUserPushOffsetPixel, gcn::kUserPushBytes}};
+    if (g.user_push) {
+        ci.pushConstantRangeCount = 2;
+        ci.pPushConstantRanges = ranges;
+    }
     ci.nextStage = next;
     ci.pName = "main";
     ci.pNext = info.pNext;
@@ -113,7 +119,7 @@ VkShaderEXT shader_object(VkShaderStageFlagBits stage, VkShaderStageFlags next, 
     ci.setLayoutCount = extra ? 5 : g.bindless ? 4 : cb_push_on() ? 3 : 2;
     const auto* wave = static_cast<const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo*>(ci.pNext);
     const uint32_t spec[] = {uint32_t(stage), next, ci.flags, wave ? wave->requiredSubgroupSize : 0,
-                             ci.setLayoutCount, uint32_t(cb_push_on()), uint32_t(g.bindless)};
+                             ci.setLayoutCount, uint32_t(cb_push_on()), uint32_t(g.bindless), ci.pushConstantRangeCount};
     uint64_t key = fnv1a(words.data(), words.size() * 4, fnv1a(spec, sizeof(spec)));
     // Set 4 varies per program. Its handle only identifies the layout inside this device.
     if (extra) key = fnv1a(&extra, sizeof(extra), key);
