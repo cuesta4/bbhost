@@ -1937,23 +1937,23 @@ bool vk_present() {
     const bool fifo = g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     const auto arrival = static_cast<std::int64_t>(flip.arrived_ns / 1000);
     const bool adaptive = adaptive_pace(arrival, fifo);
-    // On VRR, pace the request from the flip and let the rendered semaphore
-    // handle GPU completion. Keep the driver's explicit fence wait if needed.
-    const bool wait_gpu = g_vk.gpu_wait || (adaptive && !g_display.variable);
-    bool ready = !wait_gpu;
-    if (wait_gpu) {
+    // A queued copy can still be several milliseconds from ready. Measure
+    // its fence for the pacer, leaving late copies to the render semaphore.
+    const bool draining_vrr = adaptive && g_display.variable && g_display.congested(acquire_us);
+    display_pacing::Time ready = 0;
+    if (g_vk.gpu_wait || (adaptive && !draining_vrr)) {
         present_step("waiting for the frame on the GPU");
         slow_calls::Scope timed(kCopyGpuSite);
         const auto left = g_display.grid + g_display.interval * 9 / 10 - display_pacing::now();
         const auto timeout = g_vk.gpu_wait ? 1000000000ull : static_cast<std::uint64_t>(std::max<std::int64_t>(0, left)) * 1000;
-        ready = vkWaitForFences(g_vk.device, 1, &g_vk.fence, VK_TRUE, timeout) == VK_SUCCESS;
+        if (vkWaitForFences(g_vk.device, 1, &g_vk.fence, VK_TRUE, timeout) == VK_SUCCESS) ready = display_pacing::now();
     }
     const auto t_gpu_done = std::chrono::steady_clock::now();
     present_step("pacing");
     if (g_present_pace && fifo && g_window)
         vblank_watch_start(SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
     if (adaptive) {
-        const auto due = g_display.ready(ready ? display_pacing::now() : 0, acquire_us);
+        const auto due = g_display.ready(ready, acquire_us);
         g_pstats.draining += g_display.behind();
         const auto delay = due - display_pacing::now();
         if (delay > 400) host_sleep_us(static_cast<std::uint64_t>(delay - 400));
@@ -2020,8 +2020,10 @@ bool vk_present() {
         locked = false;
     }
     if (pr == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) exclusive_lost();
-    if (feedback && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR))
-        g_feedback.post({id, arrival, submitted});
+    if (adaptive && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
+        g_display.submitted = submitted;
+        if (feedback) g_feedback.post({id, arrival, submitted});
+    }
     // The next frame rebuilds first when the present says the swapchain no
     // longer fits: out of date always, suboptimal only on a new size.
     if (pr == VK_ERROR_OUT_OF_DATE_KHR || (pr == VK_SUBOPTIMAL_KHR && surface_size_changed())) g_swap_dirty.store(true);
@@ -2128,9 +2130,9 @@ bool vk_present() {
                      static_cast<unsigned long long>(g_pacer.later), static_cast<unsigned long long>(g_pacer.earlier),
                      static_cast<unsigned long long>(g_pacer.locked), static_cast<double>(g_vblank_period_ns.load()) / 1e6);
         if (g_display.interval)
-            host_log("present: %s pacing, present_wait %s, %s ready budget p95 %.2f ms, %d/%d on refresh cadence, %u frames draining",
+            host_log("present: %s pacing, present_wait %s, GPU ready budget p95 %.2f ms, %d/%d on refresh cadence, %u frames draining",
                      g_display.variable ? "VRR" : g_display.scheduled ? "Vulkan scheduled" : g_display.locked ? "fixed" : "adaptive",
-                     g_feedback.worker.joinable() ? "on" : "off", wait_gpu ? "GPU" : "submit",
+                     g_feedback.worker.joinable() ? "on" : "off",
                      static_cast<double>(g_display.p95) / 1000, std::popcount(g_display.coherent), g_display.samples, ps.draining);
         g_pacer.locked = 0;
         g_pacer.held = g_pacer.late_total = g_pacer.regrid = g_pacer.later = g_pacer.earlier = g_pacer.waited_us = 0;

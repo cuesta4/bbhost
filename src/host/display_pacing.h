@@ -79,7 +79,7 @@ struct Feedback {
 // acquire, the final copy and the wait for the GPU.
 struct Pacer {
     Time interval = 0, refresh = 0, grid = 0, first = 0, last = 0, shown = 0, p95 = 0, boost = 0;
-    Time budget = 0;
+    Time budget = 0, submitted = 0;
     std::array<Time, 64> production{};
     int count = 0, cursor = 0, samples = 0, drain = 0;
     std::uint32_t irregular = 0, coherent = 0, held = 0, backlog = 0;
@@ -93,7 +93,9 @@ struct Pacer {
         return multiple && std::abs(interval - multiple * refresh) <= interval / 200;
     }
 
-    bool behind() const { return drain || std::popcount(backlog & 15u) >= 2; }
+    bool queued() const { return std::popcount(backlog & 15u) >= 2; }
+    bool behind() const { return drain || queued(); }
+    bool congested(Time acquire) const { return acquire >= interval / 2 || queued(); }
 
     void arrive(Time at) {
         if (!first) {
@@ -112,12 +114,14 @@ struct Pacer {
         const Time limit = interval * 9 / 10;
         // Let FIFO drain immediately, then require four timely frames before
         // adding a relative target again. This also works without present_wait.
-        if (!at || at - grid >= limit || acquire >= interval / 2 || std::popcount(backlog & 15u) >= 2) {
-            drain = 4;
+        if (!at || at - grid >= limit || congested(acquire)) {
+            drain = variable ? 1 : 4;
             boost = 0;
         } else if (drain) {
             --drain;
         }
+        // A skipped or timed-out wait gives VRR no completion sample.
+        if (variable && drain) return 0;
         const Time cost = at ? std::clamp(at - grid, Time{0}, limit) : limit;
         const Time delay = p95 + 1000 + boost;
         production[cursor] = cost;
@@ -127,6 +131,14 @@ struct Pacer {
         auto k = sorted.begin() + count * 95 / 100;
         std::nth_element(sorted.begin(), k, sorted.begin() + count);
         p95 = *k;
+        if (variable) {
+            // A late GPU frame goes straight through. On the next ready frame,
+            // recover phase gradually instead of repaying the delay in one gap.
+            if (!submitted) return 0;
+            const Time next = submitted + interval;
+            const Time step = interval / 64;
+            return std::min(grid + limit, std::clamp(grid + delay, next - step, next + step));
+        }
         if (delay >= limit) boost = 0;
         // Skip the optional hold when the display is already a frame behind.
         if (scheduled || locked || count <= 16 || delay >= limit || std::popcount(irregular) > 4 || behind())
