@@ -633,6 +633,12 @@ bool host_gpu_copy_image_region(const GpuImageCopy& c);
 // unmapped: its surfaces are retired once the command processor has retired
 // everything submitted up to `after_submitted` (hle_gnm_submitted_total()).
 void host_gpu_texture_retire(std::uint64_t base, std::size_t bytes, std::uint64_t after_submitted, std::uint64_t gen = 0);
+// The sparse mirror's copy of [va, va+bytes) is no longer trusted (the
+// mapping there was made, changed or unmapped): forget it under the
+// renderer's lock (host/mirror_upload.h, gpu::mirror_forget_locked). bytes
+// ~0ull clears the whole mirror. Callable from the kernel's map paths (no
+// lock held); a no-op while the mirror is inactive.
+void host_gpu_mirror_forget(std::uint64_t va, std::uint64_t bytes);
 // A resolution or render-size change's rebuild at the quiet point (engine/
 // live_resolution.cpp resize): between on and off the game lets go of its
 // targets and makes them at the new size. The targets and snapshots of the

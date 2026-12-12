@@ -268,11 +268,30 @@ struct ComputeLean {
     bool lifted = false;  // a lifted program's: the lift of the lean translation (gpu.cpp build_compute_lean)
 };
 
+// A compute shader translated with TranslateOptions::direct_mirror: guest
+// accesses go to the sparse mirror at base + guest_va (StageParams::l1_table
+// holds the mirror's adjusted base, set per dispatch in host_gpu_dispatch).
+// Built beside the walking pipeline (and beside ComputeLean: `buffers` is a
+// lean composition, the same cb_ssbo translation with direct_mirror on); a
+// dispatch runs it only when every read and store resolves, is bounded and
+// is resident in the mirror (gpu.cpp, direct_mirror_dispatch_ok), and walks
+// or pushes its buffers otherwise.
+struct ComputeDirect {
+    gcn::TranslateResult meta;
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    bool standin = false;  // unoptimized, the optimized one queued (ComputePipeline::standin)
+    std::uint64_t opt_seen = 0;
+    bool lifted = false;  // a lifted program's: the lift of the direct translation
+    bool buffers = false;  // the lean composition (cb_ssbo, no page-table fallback for its buffers)
+};
+
 struct ComputePipeline {
     VkShaderModule module = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     gcn::TranslateResult meta;
     std::shared_ptr<ComputeLean> lean;  // null: none (off, nothing to bind, or it failed)
+    std::shared_ptr<ComputeDirect> direct;  // null: none (mirror off, ineligible, or it failed)
     std::string name;
     bool failed = false;
     // Its pipeline is still in the driver's compiler on a worker, and was not
