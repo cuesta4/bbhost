@@ -834,13 +834,14 @@ bool vk_create_swapchain(bool request_exclusive = true) {
     sci.clipped = VK_TRUE;
     sci.oldSwapchain = old;
 #if defined(_WIN32)
+    const bool variable = vsync == VSyncMode::Variable || host_display_vrr_seen();
     if (policy.chained) sci.pNext = &policy.info;
 #if VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
     const auto domains = reinterpret_cast<PFN_vkGetSwapchainTimeDomainPropertiesEXT>(
         vkGetDeviceProcAddr(g_vk.device, "vkGetSwapchainTimeDomainPropertiesEXT"));
     const auto caps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
         vkGetInstanceProcAddr(g_vk.instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
-    if (domains && caps2 && !framegen_wanted() && !present_env_off("BBHOST_PRESENT_PACE") &&
+    if (!variable && domains && caps2 && !framegen_wanted() && !present_env_off("BBHOST_PRESENT_PACE") &&
         (sci.presentMode == VK_PRESENT_MODE_FIFO_KHR || sci.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
         VkPhysicalDeviceSurfaceInfo2KHR surface{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, sci.pNext, sci.surface};
         VkPresentTimingSurfaceCapabilitiesEXT timing{VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT};
@@ -965,7 +966,7 @@ bool vk_create_swapchain(bool request_exclusive = true) {
 #if defined(_WIN32)
         host_log("present: Windows' graphics modules: %s before the swapchain, %s after; VK_EXT_present_timing relative targets %s",
                  modules_before.empty() ? "none" : modules_before.c_str(), modules_after.empty() ? "none" : modules_after.c_str(),
-                 g_vk.relative_timing ? "available" : "unavailable");
+                 variable ? "disabled for VRR" : g_vk.relative_timing ? "available" : "unavailable");
 #endif
     }
     g_swap_w.store(g_vk.extent.width, std::memory_order_relaxed);
@@ -1448,7 +1449,9 @@ bool adaptive_pace(std::int64_t arrival, bool fifo) {
         p.interval = interval;
         p.refresh = refresh;
         p.variable = variable;
-        p.scheduled = g_vk.relative_timing && p.whole_refreshes();
+        // VRR can be detected after swapchain creation. Never rearm a
+        // whole-refresh target on it when the queue finishes draining.
+        p.scheduled = !variable && g_vk.relative_timing && p.whole_refreshes();
     }
     if (feedback) {
         const auto s = g_feedback.take();
@@ -1934,8 +1937,11 @@ bool vk_present() {
     const bool fifo = g_vk.mode == VK_PRESENT_MODE_FIFO_KHR || g_vk.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
     const auto arrival = static_cast<std::int64_t>(flip.arrived_ns / 1000);
     const bool adaptive = adaptive_pace(arrival, fifo);
-    bool ready = false;
-    if (g_vk.gpu_wait || adaptive) {
+    // On VRR, pace the request from the flip and let the rendered semaphore
+    // handle GPU completion. Keep the driver's explicit fence wait if needed.
+    const bool wait_gpu = g_vk.gpu_wait || (adaptive && !g_display.variable);
+    bool ready = !wait_gpu;
+    if (wait_gpu) {
         present_step("waiting for the frame on the GPU");
         slow_calls::Scope timed(kCopyGpuSite);
         const auto left = g_display.grid + g_display.interval * 9 / 10 - display_pacing::now();
@@ -2122,9 +2128,9 @@ bool vk_present() {
                      static_cast<unsigned long long>(g_pacer.later), static_cast<unsigned long long>(g_pacer.earlier),
                      static_cast<unsigned long long>(g_pacer.locked), static_cast<double>(g_vblank_period_ns.load()) / 1e6);
         if (g_display.interval)
-            host_log("present: %s pacing, present_wait %s, GPU ready budget p95 %.2f ms, %d/%d on refresh cadence, %u frames draining",
-                     g_display.scheduled ? "Vulkan scheduled" : g_display.locked ? "fixed" : "variable",
-                     g_feedback.worker.joinable() ? "on" : "off",
+            host_log("present: %s pacing, present_wait %s, %s ready budget p95 %.2f ms, %d/%d on refresh cadence, %u frames draining",
+                     g_display.variable ? "VRR" : g_display.scheduled ? "Vulkan scheduled" : g_display.locked ? "fixed" : "adaptive",
+                     g_feedback.worker.joinable() ? "on" : "off", wait_gpu ? "GPU" : "submit",
                      static_cast<double>(g_display.p95) / 1000, std::popcount(g_display.coherent), g_display.samples, ps.draining);
         g_pacer.locked = 0;
         g_pacer.held = g_pacer.late_total = g_pacer.regrid = g_pacer.later = g_pacer.earlier = g_pacer.waited_us = 0;
@@ -2819,9 +2825,13 @@ void host_window_recreate_swapchain() {
 
 void host_window_set_vsync(VSyncMode mode) {
 #if defined(BBHOST_HAVE_SDL3)
-    // On and Variable use the same FIFO swapchain. Pacing reads VRR live.
+    // On and Variable both use FIFO, but only On requests present timing.
+#if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
+    if (g_want_vsync.exchange(mode) != mode) g_swap_dirty.store(true);
+#else
     const auto swap_mode = [](VSyncMode m) { return m == VSyncMode::Variable ? VSyncMode::On : m; };
     if (swap_mode(g_want_vsync.exchange(mode)) != swap_mode(mode)) g_swap_dirty.store(true);
+#endif
 #else
     (void)mode;
 #endif
