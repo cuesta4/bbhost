@@ -4355,6 +4355,9 @@ bool init_locked() {
     bool mesh_supported = false;
     VkPhysicalDevicePresentIdFeaturesKHR present_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, nullptr, VK_FALSE};
     VkPhysicalDevicePresentWaitFeaturesKHR present_wait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, &present_id, VK_FALSE};
+#if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
+    VkPhysicalDevicePresentTimingFeaturesEXT timing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT, nullptr, 0, 0, 0};
+#endif
     {
         // Shader-level compile paths: D3D11 titles compile
         // each stage once when it is created and keep state separate; these are
@@ -4370,6 +4373,17 @@ bool init_locked() {
             return false;
         };
         const char* feedback = std::getenv("BBHOST_PRESENT_WAIT");
+#if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
+        const char* schedule = std::getenv("BBHOST_PRESENT_TIMING");
+        if (g_want_present && has_swapchain && surface_caps2 && (!schedule || *schedule != '0') &&
+            has(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && has(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
+            std::any_of(exts.begin(), exts.end(), [](const VkExtensionProperties& e) {
+                return e.specVersion >= 3 && std::strcmp(e.extensionName, VK_EXT_PRESENT_TIMING_EXTENSION_NAME) == 0;
+            })) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timing, {}};
+            vkGetPhysicalDeviceFeatures2(g.phys, &query);
+        }
+#endif
         if (g_want_present && has_swapchain && (!feedback || *feedback != '0') &&
             has(VK_KHR_PRESENT_ID_EXTENSION_NAME) && has(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
             VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &present_wait, {}};
@@ -4733,6 +4747,16 @@ bool init_locked() {
         present_id.pNext = f13.pNext;
         f13.pNext = &present_wait;
     }
+#if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
+    if (timing.presentAtRelativeTime) {
+        dext.push_back(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+        dext.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        dext.push_back(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+        timing.presentTiming = timing.presentAtAbsoluteTime = VK_FALSE;
+        timing.pNext = f13.pNext;
+        f13.pNext = &timing;
+    }
+#endif
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
     {

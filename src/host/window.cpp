@@ -387,6 +387,8 @@ struct Presenter {
     // swapchain can say whether the driver may make the window exclusive
     // fullscreen (exclusive_policy).
     bool full_screen_exclusive = false;
+    bool relative_timing = false;
+    std::uint64_t time_domain = 0;
 #if defined(_WIN32)
     PFN_vkGetPhysicalDeviceSurfacePresentModes2EXT present_modes2 = nullptr;  // that extension's mode query
 #endif
@@ -521,9 +523,8 @@ const char* present_mode_name(VkPresentModeKHR m) {
 // driver's DEFAULT, which on Windows lets NVIDIA's and AMD's drivers take a
 // window that covers the screen as exclusive fullscreen - with the switches
 // into and out of it that come with that. Stay borderless (the setting)
-// says DISALLOWED there: the window stays a window. Everything else says
-// nothing, as before the setting - Fullscreen, which sets the display's own
-// mode, among it. Off Windows there is no such extension and nothing to say.
+// says DISALLOWED there. Fullscreen explicitly allows the driver to use
+// exclusive access without requiring it for presentation.
 // On NVIDIA's driver (610.60, an RTX 3070 Ti laptop over Remote Desktop,
 // 2026-11-07) the first swapchain that disallows it loads d3d12.dll inside
 // vkCreateSwapchainKHR - the driver presents through DXGI from then on (the
@@ -544,6 +545,10 @@ ExclusivePolicy exclusive_policy() {
         p.info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
         p.chained = true;
         p.text = ", exclusive fullscreen disallowed (Stay borderless)";
+    } else if (g_vk.full_screen_exclusive && g_want_mode.load() == 2) {
+        p.info.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
+        p.chained = true;
+        p.text = ", exclusive fullscreen allowed";
     } else if (g_vk.full_screen_exclusive) {
         p.text = ", the driver decides on exclusive fullscreen";
     } else {
@@ -689,9 +694,6 @@ void framegen_end_for_idle() {
 }
 
 bool vk_create_swapchain() {
-    // Even passing oldSwapchain to vkCreateSwapchainKHR retires it.
-    g_feedback.stop();
-    reset_display_pacing();
     VkSurfaceCapabilitiesKHR caps{};
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps);
     std::uint32_t nfmt = 0;
@@ -731,6 +733,9 @@ bool vk_create_swapchain() {
     if (extent.width == 0 || extent.height == 0) {
         return false;
     }
+    g_feedback.stop();
+    reset_display_pacing();
+    g_vk.relative_timing = false;
     g_vk.extent = extent;
     {
         const std::uint64_t px = static_cast<std::uint64_t>(g_vk.extent.width) << 32 | g_vk.extent.height;
@@ -784,6 +789,20 @@ bool vk_create_swapchain() {
     sci.oldSwapchain = old;
 #if defined(_WIN32)
     if (policy.chained) sci.pNext = &policy.info;
+#if VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
+    const auto domains = reinterpret_cast<PFN_vkGetSwapchainTimeDomainPropertiesEXT>(
+        vkGetDeviceProcAddr(g_vk.device, "vkGetSwapchainTimeDomainPropertiesEXT"));
+    const auto caps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+        vkGetInstanceProcAddr(g_vk.instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+    if (domains && caps2 && !framegen_wanted() && !present_env_off("BBHOST_PRESENT_PACE") &&
+        (sci.presentMode == VK_PRESENT_MODE_FIFO_KHR || sci.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
+        VkPhysicalDeviceSurfaceInfo2KHR surface{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, sci.pNext, sci.surface};
+        VkPresentTimingSurfaceCapabilitiesEXT timing{VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT};
+        VkSurfaceCapabilities2KHR result{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, &timing};
+        if (caps2(g_vk.phys, &surface, &result) == VK_SUCCESS && timing.presentAtRelativeTimeSupported)
+            sci.flags |= VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+    }
+#endif
 #endif
     // Windows' graphics modules before and after: a driver that presents
     // through DXGI (a D3D12 queue of its own copying our images into a DXGI
@@ -822,9 +841,32 @@ bool vk_create_swapchain() {
     const bool fg = framegen_wanted() &&
                     framegen_create_swapchain(g_vk.phys, g_vk.device, sci, g_vk.present_queue ? g_vk.present_queue : g_vk.queue,
                                               g_vk.family, g_vk.fg_queues, &g_vk.swapchain);
-    if (!fg && vkCreateSwapchainKHR(g_vk.device, &sci, nullptr, &g_vk.swapchain) != VK_SUCCESS) {
-        host_log("vulkan: swapchain creation failed%s", policy.text);
-        return false;
+    if (!fg) {
+        VkResult created = vkCreateSwapchainKHR(g_vk.device, &sci, nullptr, &g_vk.swapchain);
+#if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
+        if (sci.flags & VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT) {
+            if (created == VK_ERROR_INITIALIZATION_FAILED) {
+                // Even a failed create retires oldSwapchain. Never submit it twice.
+                if (old) vkDestroySwapchainKHR(g_vk.device, old, nullptr);
+                sci.oldSwapchain = old = VK_NULL_HANDLE;
+                sci.flags &= ~VkSwapchainCreateFlagsKHR(VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT);
+                created = vkCreateSwapchainKHR(g_vk.device, &sci, nullptr, &g_vk.swapchain);
+            } else if (created == VK_SUCCESS) {
+                // Relative targets still require a valid swapchain time domain.
+                VkTimeDomainKHR domain{};
+                VkSwapchainTimeDomainPropertiesEXT props{VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT,
+                                                         nullptr, 1, &domain, &g_vk.time_domain};
+                const auto r = domains(g_vk.device, g_vk.swapchain, &props, nullptr);
+                g_vk.relative_timing = (r == VK_SUCCESS || r == VK_INCOMPLETE) && props.timeDomainCount == 1;
+            }
+        }
+#endif
+        if (created != VK_SUCCESS) {
+            if (old) vkDestroySwapchainKHR(g_vk.device, old, nullptr);
+            g_vk.swapchain = VK_NULL_HANDLE;
+            host_log("vulkan: swapchain creation failed (%d)%s", int(created), policy.text);
+            return false;
+        }
     }
     [[maybe_unused]] const std::string modules_after = host_graphics_modules();
     g_vk.mode = sci.presentMode;
@@ -861,10 +903,9 @@ bool vk_create_swapchain() {
                  sci.minImageCount, static_cast<unsigned>(sci.imageUsage),
                  g_vk.storage ? " (storage: FSR writes the images; BBHOST_FSR_DIRECT=0 not)" : "");
 #if defined(_WIN32)
-        const bool via_dxgi = modules_after.find("d3d12.dll") != std::string::npos && modules_before.find("d3d12.dll") == std::string::npos;
-        host_log("present: Windows' graphics modules: %s before the swapchain, %s after%s",
+        host_log("present: Windows' graphics modules: %s before the swapchain, %s after; VK_EXT_present_timing relative targets %s",
                  modules_before.empty() ? "none" : modules_before.c_str(), modules_after.empty() ? "none" : modules_after.c_str(),
-                 via_dxgi ? " - the driver presents through DXGI" : "");
+                 g_vk.relative_timing ? "available" : "unavailable");
 #endif
     }
     g_swap_w.store(g_vk.extent.width, std::memory_order_relaxed);
@@ -1331,7 +1372,7 @@ bool adaptive_pace(std::int64_t arrival, bool fifo) {
     const auto interval = frame_rate_present_interval_us();
     const bool variable = host_settings_ref().vrr || g_vrr_seen.load(std::memory_order_relaxed);
     const bool feedback = g_feedback.worker.joinable();
-    if (!arrival || !fifo || !g_present_pace || framegen_active() || interval <= 0 || (!feedback && !variable)) {
+    if (!arrival || !fifo || !g_present_pace || framegen_active() || interval <= 0 || (!feedback && !variable && !g_vk.relative_timing)) {
         if (g_display.interval) reset_display_pacing();
         return false;
     }
@@ -1343,6 +1384,7 @@ bool adaptive_pace(std::int64_t arrival, bool fifo) {
         p.interval = interval;
         p.refresh = refresh;
         p.variable = variable;
+        p.scheduled = g_vk.relative_timing && p.whole_refreshes();
     }
     if (feedback) {
         const auto s = g_feedback.take();
@@ -1431,8 +1473,12 @@ bool vk_present() {
             vkDeviceWaitIdle(g_vk.device);
         }
         host_gpu_queue_unlock();
-        vk_create_swapchain();
+        const bool remade = vk_create_swapchain();
         host_gpu_unlock();
+        if (!remade) {
+            g_swap_dirty.store(true);
+            return false;
+        }
     }
     present_step("acquiring an image");
     // The image is ours once the acquire's fence signals (or, the old way, once
@@ -1482,6 +1528,7 @@ bool vk_present() {
         const bool remade = vk_create_swapchain();
         host_gpu_unlock();
         if (!remade) {
+            g_swap_dirty.store(true);
             return false;
         }
         if (by_fence) vkResetFences(g_vk.device, 1, &g_vk.acquire_fence);
@@ -1860,7 +1907,22 @@ bool vk_present() {
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     const std::uint64_t id = g_vk.frames + 1;
     const VkPresentIdKHR tag{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 1, &id};
-    if (adaptive && ready && g_feedback.worker.joinable()) pi.pNext = &tag;
+    const bool feedback = adaptive && ready && g_feedback.worker.joinable();
+    if (feedback) pi.pNext = &tag;
+#if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
+    // Schedule against the previous displayed frame, not the CPU wake-up.
+    // Let late frames through immediately when the queue needs to drain.
+    VkPresentTimingInfoEXT timing{VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT};
+    VkPresentTimingsInfoEXT timings{VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT, pi.pNext, 1, &timing};
+    if (adaptive && g_display.scheduled && !g_display.behind()) {
+        timing.flags = VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT |
+                       VK_PRESENT_TIMING_INFO_PRESENT_AT_NEAREST_REFRESH_CYCLE_BIT_EXT;
+        timing.targetTime = static_cast<std::uint64_t>(g_display.interval) * 1000;
+        timing.timeDomainId = g_vk.time_domain;
+        timing.targetTimeDomainPresentStage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
+        pi.pNext = &timings;
+    }
+#endif
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &rendered;
     pi.swapchainCount = 1;
@@ -1878,7 +1940,7 @@ bool vk_present() {
         host_gpu_unlock();
         locked = false;
     }
-    if (pi.pNext && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR))
+    if (feedback && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR))
         g_feedback.post({id, arrival, submitted});
     // The next frame rebuilds first when the present says the swapchain no
     // longer fits: out of date always, suboptimal only on a new size.
@@ -1987,7 +2049,8 @@ bool vk_present() {
                      static_cast<unsigned long long>(g_pacer.locked), static_cast<double>(g_vblank_period_ns.load()) / 1e6);
         if (g_display.interval)
             host_log("present: %s pacing, present_wait %s, GPU ready budget p95 %.2f ms, %d/%d on refresh cadence",
-                     g_display.locked ? "fixed" : "variable", g_feedback.worker.joinable() ? "on" : "off",
+                     g_display.scheduled ? "Vulkan scheduled" : g_display.locked ? "fixed" : "variable",
+                     g_feedback.worker.joinable() ? "on" : "off",
                      static_cast<double>(g_display.p95) / 1000, std::popcount(g_display.coherent), g_display.samples);
         g_pacer.locked = 0;
         g_pacer.held = g_pacer.late_total = g_pacer.regrid = g_pacer.later = g_pacer.earlier = g_pacer.waited_us = 0;
@@ -2585,10 +2648,8 @@ void host_window_set_mode(int mode, int width, int height) {
     if (g_window) {
         apply_window_mode(mode);
 #if defined(_WIN32)
-        // With Stay borderless on, the swapchain says something in Borderless alone
-        // (exclusive_policy): made again when the mode goes to or from it,
-        // whether or not the window's size changes with it.
-        if (g_want_stay_borderless.load() && (was == 1) != (mode == 1)) g_swap_dirty.store(true);
+        // The exclusive policy can change even at the same window size.
+        if ((was == 2) != (mode == 2) || (g_want_stay_borderless.load() && (was == 1) != (mode == 1))) g_swap_dirty.store(true);
 #endif
     }
 #else

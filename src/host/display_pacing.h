@@ -83,7 +83,17 @@ struct Pacer {
     std::array<Time, 64> production{};
     int count = 0, cursor = 0, samples = 0;
     std::uint32_t irregular = 0, coherent = 0, held = 0, backlog = 0;
-    bool variable = false, locked = false;
+    bool variable = false, locked = false, scheduled = false;
+
+    // A relative target is a minimum duration. Applying it at a fractional
+    // refresh ratio can round every frame up and permanently lower the cap.
+    bool whole_refreshes() const {
+        if (!refresh) return false;
+        const Time multiple = (interval + refresh / 2) / refresh;
+        return multiple && std::abs(interval - multiple * refresh) <= interval / 200;
+    }
+
+    bool behind() const { return std::popcount(backlog & 15u) >= 2; }
 
     void arrive(Time at) {
         if (!first) {
@@ -111,7 +121,7 @@ struct Pacer {
         p95 = *k;
         if (delay >= limit) boost = 0;
         // Skip the optional hold when the display is already a frame behind.
-        if (locked || count <= 16 || delay >= limit || std::popcount(irregular) > 4 || std::popcount(backlog & 15u) >= 2)
+        if (scheduled || locked || count <= 16 || delay >= limit || std::popcount(irregular) > 4 || behind())
             return 0;
         boost = cost > delay ? std::min<Time>(boost + 500, 3000) : std::max<Time>(0, boost - 10);
         return at ? grid + delay : 0;
@@ -134,8 +144,7 @@ struct Pacer {
         coherent = (coherent << 1) | (ticks && std::abs(gap - ticks * refresh) < std::max<Time>(300, refresh / 25));
         held = (held << 1) | (shown - s.submitted > 1000);
         samples = std::min(32, samples + 1);
-        const Time multiple = (interval + refresh / 2) / refresh;
-        if (variable || !multiple || std::abs(interval - multiple * refresh) > interval / 200) return 0;
+        if (variable || !whole_refreshes()) return 0;
         if (!locked && samples >= 16 && std::popcount(coherent) * 4 >= 3 * samples && std::popcount(held) * 3 >= samples) {
             locked = true;
             budget = refresh / 2;
