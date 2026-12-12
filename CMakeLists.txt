@@ -376,7 +376,7 @@ if(Vulkan_FOUND)
   add_library(replay_common STATIC src/replay/json.cpp src/replay/compare.cpp)
   target_include_directories(replay_common PUBLIC src)
   target_link_libraries(replay_common PUBLIC Vulkan::Headers)
-  target_sources(bbhost PRIVATE src/host/gpu.cpp src/host/gpu_busy.cpp src/host/gpu_memtrack.cpp src/host/gpu_mutex.cpp src/host/buffer_shadow.cpp src/host/gxvk_vk.cpp src/host/gxvk_homes_vk.cpp src/host/recorder.cpp src/host/shader_objects.cpp src/host/bindless.cpp src/host/render.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp src/host/textures.cpp src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp src/host/upscale_pass.cpp src/host/glitch.cpp src/host/occlusion.cpp src/host/draw_capture.cpp src/host/stream_selftest.cpp
+  target_sources(bbhost PRIVATE src/host/gpu.cpp src/host/gpu_busy.cpp src/host/gpu_memtrack.cpp src/host/gpu_mutex.cpp src/host/buffer_shadow.cpp src/host/gxvk_vk.cpp src/host/gxvk_homes_vk.cpp src/host/recorder.cpp src/host/shader_objects.cpp src/host/bindless.cpp src/host/render.cpp src/host/vertex_snap.cpp src/host/vertex_cutaway.cpp src/host/pixel_cutaway.cpp src/host/textures.cpp src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/upscaler.cpp src/host/dlss.cpp src/host/upscaler_ffx.cpp src/host/upscale_pass.cpp src/host/glitch.cpp src/host/occlusion.cpp src/host/draw_capture.cpp src/host/stream_selftest.cpp
                                 src/host/copy_census.cpp src/host/copy_compare.cpp
                                 src/host/shader_patch.cpp src/host/translation_cache.cpp src/host/dxc.cpp src/host/shader_bundles.cpp)
   target_link_libraries(bbhost PRIVATE Vulkan::Vulkan gcn replay_common)
@@ -482,51 +482,6 @@ if(SDL3_FOUND AND Vulkan_FOUND)
   set_source_files_properties(src/host/gpu_untile.cpp src/host/depth_copy.cpp src/host/copy_compare.cpp src/host/indirect_clamp.cpp src/host/fsr.cpp src/host/glitch.cpp src/host/occlusion.cpp PROPERTIES COMPILE_OPTIONS "-Wno-missing-field-initializers")
 else()
   message(STATUS "bbhost: SDL3/Vulkan not found; headless only")
-endif()
-
-# NVIDIA DLSS on Linux: bbhost's NGX bridge (src/ngx_bridge, MIT, not GPL: it
-# links NVIDIA's NGX SDK), libbbhost_ngx_bridge.so beside bbhost, which bbhost
-# loads at run time (host/upscaler.cpp) as the Windows build loads
-# Numity1504's upscaler_bridge.dll - bbhost itself never links NVIDIA's code.
-# NVIDIA's headers and static library come from its DLSS repository at a
-# pinned tag, each checked by SHA-256 (tools/fetch_ngx.sh, kept in NGX_CACHE,
-# build/ngx by default); never in the repository. BBHOST_NGX=OFF, or the files
-# not fetched (offline): no bridge, and DLSS stays off on Linux. The DLSS
-# runtime it needs at run time (libnvidia-ngx-dlss.so.<version>) the package
-# fetches; for a build here, tools/fetch_ngx.sh runtime build.
-if(UNIX AND NOT APPLE AND Vulkan_FOUND)
-  option(BBHOST_NGX "build the NGX bridge (DLSS on Linux) with NVIDIA's NGX SDK, fetched pinned by tools/fetch_ngx.sh" ON)
-  if(BBHOST_NGX)
-    set(BBHOST_NGX_SDK ${CMAKE_BINARY_DIR}/ngx-sdk)
-    execute_process(COMMAND ${CMAKE_SOURCE_DIR}/tools/fetch_ngx.sh sdk ${BBHOST_NGX_SDK}
-      RESULT_VARIABLE ngx_rc OUTPUT_VARIABLE ngx_out ERROR_VARIABLE ngx_err TIMEOUT 600)
-    execute_process(COMMAND ${CMAKE_SOURCE_DIR}/tools/fetch_ngx.sh --tag OUTPUT_VARIABLE ngx_tag OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(ngx_rc EQUAL 0 AND EXISTS ${BBHOST_NGX_SDK}/lib/libnvsdk_ngx.a)
-      find_package(Threads REQUIRED)
-      add_library(bbhost_ngx_bridge MODULE src/ngx_bridge/ngx_bridge.cpp src/ngx_bridge/bridge_core.cpp)
-      target_include_directories(bbhost_ngx_bridge PRIVATE third_party/upscaler_bridge ${BBHOST_NGX_SDK}/include)
-      string(REGEX REPLACE "^v" "" ngx_version "${ngx_tag}")
-      target_compile_definitions(bbhost_ngx_bridge PRIVATE NGX_BRIDGE_SDK="${ngx_version}")
-      target_compile_features(bbhost_ngx_bridge PRIVATE cxx_std_17)
-      # NVIDIA's headers' own initialisers.
-      target_compile_options(bbhost_ngx_bridge PRIVATE -Wno-missing-field-initializers -Wno-missing-braces)
-      target_link_libraries(bbhost_ngx_bridge PRIVATE Vulkan::Headers ${BBHOST_NGX_SDK}/lib/libnvsdk_ngx.a ${CMAKE_DL_LIBS} Threads::Threads m)
-      # One symbol out (ub_get_api), NVIDIA's library's kept in, and nothing left unresolved.
-      target_link_options(bbhost_ngx_bridge PRIVATE -Wl,--exclude-libs,ALL
-        -Wl,--version-script=${CMAKE_SOURCE_DIR}/src/ngx_bridge/exports.map -Wl,-z,defs)
-      set_target_properties(bbhost_ngx_bridge PROPERTIES OUTPUT_NAME bbhost_ngx_bridge PREFIX lib
-        CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
-        LINK_DEPENDS ${CMAKE_SOURCE_DIR}/src/ngx_bridge/exports.map)
-      add_dependencies(bbhost bbhost_ngx_bridge)
-      message(STATUS "bbhost: NVIDIA's NGX SDK ${ngx_version}; building the NGX bridge (DLSS on Linux), ${CMAKE_BINARY_DIR}/libbbhost_ngx_bridge.so")
-    else()
-      string(STRIP "${ngx_err}" ngx_err)
-      string(REPLACE "\n" "; " ngx_err "${ngx_err}")
-      message(STATUS "bbhost: NVIDIA's NGX SDK not fetched (${ngx_err}); no NGX bridge: DLSS stays off on Linux")
-    endif()
-  else()
-    message(STATUS "bbhost: BBHOST_NGX=OFF; no NGX bridge: DLSS stays off on Linux")
-  endif()
 endif()
 
 # AMD FSR 3 on Linux: bbhost's build of AMD's FidelityFX library (src/ffx_vk,
@@ -836,41 +791,22 @@ if(UNIX)
   target_link_libraries(shader_tint_test PRIVATE ${CMAKE_DL_LIBS})
   add_dependencies(shader_tint_test shader_tint_probe)
   add_test(NAME shader_tint_test COMMAND shader_tint_test $<TARGET_FILE:shader_tint_probe>)
-  # The NGX bridge (src/ngx_bridge): its parts without NVIDIA's code always;
-  # with the bridge built, the library itself through bbhost's call order, and
-  # host/upscaler.cpp's Linux loader with it, under Numity1504's name, under
-  # all three names (the first found loads) and with none. A pretend Vulkan (tests/fake_vulkan.h) stands in for the loader, so no
-  # driver or GPU is touched.
   if(Vulkan_FOUND)
     add_executable(ngx_bridge_test tests/ngx_bridge_test.cpp src/ngx_bridge/bridge_core.cpp)
     target_include_directories(ngx_bridge_test PRIVATE src third_party/upscaler_bridge)
     target_link_libraries(ngx_bridge_test PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
-    add_executable(upscaler_load_test tests/upscaler_load_test.cpp src/host/upscaler.cpp src/host/upscaler_ffx.cpp)
+    add_executable(upscaler_load_test tests/upscaler_load_test.cpp src/host/upscaler.cpp src/host/dlss.cpp src/host/upscaler_ffx.cpp)
     target_include_directories(upscaler_load_test PRIVATE src third_party/upscaler_bridge third_party/fidelityfx ${CMAKE_BINARY_DIR}/gen)
     target_link_libraries(upscaler_load_test PRIVATE Vulkan::Headers ${CMAKE_DL_LIBS})
     add_dependencies(upscaler_load_test bbhost_version)
     add_test(NAME upscaler_load_none COMMAND upscaler_load_test none)
     add_test(NAME upscaler_load_layer COMMAND upscaler_load_test none)
     set_tests_properties(upscaler_load_layer PROPERTIES ENVIRONMENT BBHOST_UPSCALE_LAYER=1)
-    if(TARGET bbhost_ngx_bridge)
-      add_dependencies(ngx_bridge_test bbhost_ngx_bridge)
-      add_dependencies(upscaler_load_test bbhost_ngx_bridge)
-      add_test(NAME ngx_bridge_test COMMAND ngx_bridge_test $<TARGET_FILE:bbhost_ngx_bridge>)
-      add_test(NAME upscaler_load_bridge COMMAND upscaler_load_test bridge $<TARGET_FILE:bbhost_ngx_bridge>)
-      add_test(NAME upscaler_load_numity COMMAND upscaler_load_test numity $<TARGET_FILE:bbhost_ngx_bridge>)
-      add_test(NAME upscaler_load_order COMMAND upscaler_load_test order $<TARGET_FILE:bbhost_ngx_bridge>)
-    else()
-      add_test(NAME ngx_bridge_test COMMAND ngx_bridge_test)
-    endif()
-    # host/upscaler.cpp's FSR on Linux: bbhost's FidelityFX library beside
-    # bbhost, alone and with the NGX bridge, and on a device it cannot run on.
+    add_test(NAME ngx_bridge_test COMMAND ngx_bridge_test)
     if(TARGET bbhost_fidelityfx_vk)
       add_dependencies(upscaler_load_test bbhost_fidelityfx_vk)
       add_test(NAME upscaler_load_fsr COMMAND upscaler_load_test fsr $<TARGET_FILE:bbhost_fidelityfx_vk>)
       add_test(NAME upscaler_load_fsr_noquad COMMAND upscaler_load_test fsr-noquad $<TARGET_FILE:bbhost_fidelityfx_vk>)
-      if(TARGET bbhost_ngx_bridge)
-        add_test(NAME upscaler_load_fsr_bridge COMMAND upscaler_load_test fsr $<TARGET_FILE:bbhost_fidelityfx_vk> $<TARGET_FILE:bbhost_ngx_bridge>)
-      endif()
     endif()
     # bbhost's FidelityFX library (src/ffx_vk) on a real device - lavapipe in
     # the tests: FSR 3 upscales a jittered synthetic picture, accumulated and

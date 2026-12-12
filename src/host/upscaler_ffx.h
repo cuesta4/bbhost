@@ -1,13 +1,6 @@
 #pragma once
-// AMD FSR 3 on Linux: bbhost's build of AMD's FidelityFX library
-// (src/ffx_vk, libbbhost_fidelityfx_vk.so beside the executable) behind the
-// upscaler bridge's C API (third_party/upscaler_bridge/upscaler_bridge.h), in
-// bbhost itself rather than a bridge library: on Windows the bridge DLL calls
-// AMD's signed FidelityFX DLLs, here host/upscaler.cpp calls this table for
-// FSR and the NGX bridge, where there is one, for DLSS. The library is MIT
-// (AMD's source with bbhost's portability files), loaded at run time like the
-// Windows DLLs, so a build or a package without it simply has no FSR.
-//
+// Native FSR 3 for Linux and NVIDIA devices on Windows, where an external
+// bridge would initialize a second NGX context.
 // The table follows the bridge's rules and Numity1504's Windows bridge's FSR
 // path, so FSR 3 gets what it gets on Windows: a context per render size,
 // output size and depth direction (HDR colour with FSR's own auto exposure,
@@ -28,10 +21,14 @@
 
 #include <cstdint>
 
-// The table, or nullptr where there is none (off Linux).
+// The table, or nullptr where there is none (outside Linux and Windows).
 const ub_api* upscaler_ffx_api();
 // The library's file name, beside the executable.
+#ifdef _WIN32
+constexpr const char* kFfxLibrary = "amd_fidelityfx_loader_vk.dll";
+#else
 constexpr const char* kFfxLibrary = "libbbhost_fidelityfx_vk.so";
+#endif
 
 namespace upscaler_ffx {
 // The render size of an output size at a quality (UB_QUALITY_*): the Windows

@@ -513,14 +513,14 @@ Setting g_set[kSettingCount] = {
     {"upscaler", "Upscaling", {"Off", "TAA", "FSR 3", "FSR 4", "DLSS"}, 0,
 #if defined(_WIN32)
      "TAA (bbhost's own temporal anti-aliasing, any GPU), FSR 4 (AMD's newest, where the GPU and driver offer it), FSR 3 "
-     "(any GPU) or DLSS (NVIDIA RTX) in place of the game's own anti-aliasing. FSR and DLSS need upscaler_bridge.dll and "
-     "AMD's FidelityFX files beside bbhost.exe, and for DLSS nvngx_dlss.dll; without them they stay off. FSR 4 runs as "
+     "(any GPU) or DLSS (NVIDIA RTX) in place of the game's own anti-aliasing. DLSS uses the NVIDIA driver and "
+     "nvngx_dlss.dll beside bbhost.exe. FSR needs FidelityFX and FSR 4 also needs upscaler_bridge.dll. FSR 4 runs as "
      "FSR 3 where it cannot run. Changes at once.",
 #else
      // (host/upscaler.h upscaler_offered: FSR 3 and DLSS where they run, never FSR 4.)
      "TAA (bbhost's own temporal anti-aliasing, any GPU), FSR 3 (AMD's, any GPU: the same FSR 3.1.6 as on Windows) or "
      "DLSS (an NVIDIA RTX card with NVIDIA's driver) in place of the game's own anti-aliasing. FSR 3 needs "
-     "libbbhost_fidelityfx_vk.so beside bbhost, DLSS libbbhost_ngx_bridge.so and NVIDIA's libnvidia-ngx-dlss.so, as the "
+     "libbbhost_fidelityfx_vk.so beside bbhost, DLSS needs NVIDIA's libnvidia-ngx-dlss.so, as the "
      "packages have them. FSR 4 and frame generation run on Windows only. Changes at once.",
 #endif
      false},
@@ -544,7 +544,7 @@ Setting g_set[kSettingCount] = {
      "The menus, the HUD and the post effects stay at the Resolution. Changes at once.",
      false},
     // DLSS's render preset (NGX's DLSS_Hint_Render_Preset for every quality;
-    // needs upscaler_bridge 1.1.0 and nvngx_dlss 310 or newer): K the
+    // needs nvngx_dlss 310 or newer): K the
     // transformer model and NVIDIA's own for DLAA, Quality and Balanced, J
     // like it with less ghosting and more flicker, L made for Ultra
     // Performance, M for Performance.
@@ -2637,42 +2637,20 @@ const char* upscaler_note() {
     // is bbhost's own: it always runs.)
     if (u <= 1 || g_setup_page) return g_set[kUpscaler].note;
     const UpscalerCaps caps = upscaler_caps();
-    const bool dlss = u == 4;
-#if !defined(_WIN32)
-    // Linux: FSR 3 through bbhost's FidelityFX library, DLSS through the NGX bridge, no FSR 4 (a Windows choice kept
-    // runs FSR 3).
-    if (!dlss && !caps.fsr_loaded) {
-        note = "Not running: libbbhost_fidelityfx_vk.so did not load (it belongs beside bbhost, as the packages have it). The game's "
-               "own anti-aliasing runs instead.";
-    } else if (!dlss && !caps.fsr) {
-        note = "FSR 3 is not available here" + (caps.fsr_reason.empty() ? std::string() : " (" + caps.fsr_reason + ")") +
-               ": the game's own anti-aliasing runs instead.";
-    } else if (!dlss && u == 3) {
-        note = "FSR 4 runs on Windows only: FSR 3 runs here instead.";
-    } else if (!dlss) {
-        return g_set[kUpscaler].note;
-    } else if (!caps.loaded) {
-        note = "Not running: libbbhost_ngx_bridge.so did not load (it and NVIDIA's libnvidia-ngx-dlss.so belong beside "
-               "bbhost, as the Linux package has them). The game's own anti-aliasing runs instead.";
-    } else if (!caps.dlss) {
-        note = "DLSS is not available here" + (caps.dlss_reason.empty() ? std::string() : " (" + caps.dlss_reason + ")") +
-               ": the game's own anti-aliasing runs instead.";
+    if (u == 4) {
+        if (caps.dlss) return g_set[kUpscaler].note;
+        note = "DLSS unavailable";
+        if (!caps.dlss_reason.empty()) note += " (" + caps.dlss_reason + ")";
+        note += ". The game's anti-aliasing runs instead.";
+    } else if (!caps.fsr) {
+        note = "FSR unavailable";
+        if (!caps.fsr_reason.empty()) note += " (" + caps.fsr_reason + ")";
+        note += ". The game's anti-aliasing runs instead.";
+    } else if (u == 3 && !caps.fsr4) {
+        note = "FSR 4 is unavailable on this device. FSR 3 runs instead.";
     } else {
         return g_set[kUpscaler].note;
     }
-#else
-    if (!caps.loaded) {
-        note = "Not running: upscaler_bridge.dll did not load (it and AMD's FidelityFX files belong beside bbhost.exe). The "
-               "game's own anti-aliasing runs instead; Frame generation works without it.";
-    } else if (dlss ? !caps.dlss : !caps.fsr) {
-        const std::string why = dlss ? caps.dlss_reason : caps.fsr_reason;
-        note = std::string(dlss ? "DLSS" : "FSR") + " is not available here" + (why.empty() ? "" : " (" + why + ")") +
-               ": the game's own anti-aliasing runs instead. Frame generation works without it." +
-               (dlss ? " On an AMD or Intel GPU choose FSR 4 or FSR 3." : "");
-    } else {
-        return g_set[kUpscaler].note;
-    }
-#endif
     return note.c_str();
 }
 

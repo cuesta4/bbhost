@@ -4092,8 +4092,7 @@ bool init_locked() {
     ici.ppEnabledExtensionNames = iext.data();
     ici.enabledLayerCount = static_cast<std::uint32_t>(layers.size());
     ici.ppEnabledLayerNames = layers.data();
-    // The upscaler bridge (host/upscaler.h) adds what DLSS needs to the
-    // instance and the device; without it, or when that fails, ours as asked.
+    // NGX uses the regular Vulkan instance. Device extensions are negotiated below.
     upscaler_open();
     const VkInstanceCreateInfo* ici_use = upscaler_prepare_instance(&ici);
     VkResult ir = vkCreateInstance(ici_use, nullptr, &g.instance);

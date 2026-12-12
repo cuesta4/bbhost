@@ -73,6 +73,7 @@
 #include "host/shaders/upscale_rcas.spv.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
+#include "host/render_api.h"
 #include "host/scene_look.h"
 #include "host/settings.h"
 #include "host/upscaler.h"
@@ -159,13 +160,25 @@ void barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, VkImage
 
 // The camera as the motion pass wants it (camera_motion.comp's Params), this
 // frame's and the last's.
-struct Camera {
-    float tan_x = 0, tan_y = 0, a = 0, r2w = 0;
-    float rows[12] = {};  // view to world: rotation | eye
-};
+using Camera = render_api::ViewTerms;
 Camera g_cam_now, g_cam_prev;
 std::atomic<bool> g_cam_noted{false};  // this frame's taken (render.cpp, the first camera draw)
 bool g_cam_prev_ok = false;
+
+bool camera_cut(const Camera& now, const Camera& prev) {
+    BbFrameCamera a{}, b{};
+    bool reversed;
+    render_api::frame_camera(now, &a, &reversed);
+    render_api::frame_camera(prev, &b, &reversed);
+    if (render_api::frame_cut(a.camera, b.camera)) return true;
+    // Project the new optical axis into the previous view. A jump of half
+    // the screen loses the centre even below the fixed angular cut threshold.
+    const auto axis = [&](int j) {
+        return now.rows[2] * prev.rows[j] + now.rows[6] * prev.rows[4 + j] + now.rows[10] * prev.rows[8 + j];
+    };
+    const float z = axis(2);
+    return z <= 0 || std::abs(axis(0)) > z * prev.tan_x || std::abs(axis(1)) > z * prev.tan_y;
+}
 
 // What draws note for the upscale - the camera's view block, the G-buffer's
 // viewport, the velocity map's scales, the meshes its velocity pass moves -
@@ -349,9 +362,21 @@ void motion_params(float (&p)[40], std::uint32_t w, std::uint32_t h, bool prev_o
 
 void record_motion(VkCommandBuffer cb, VkImageView depth_view, VkImageLayout depth_layout, VkImage motion, VkImageView motion_view,
                    std::uint32_t w, std::uint32_t h, bool prev_ok, VkImageView velo, std::uint32_t velo_w, std::uint32_t velo_h,
-                   int velo_mode, bool whole) {
+                   int velo_mode, bool whole, float jx = 0, float jy = 0) {
     float p[40];
     motion_params(p, w, h, prev_ok, velo, velo_w, velo_h, velo_mode, whole);
+    // Compose previous view * current inverse view once, in camera-relative
+    // coordinates. The unused current matrix slots carry the viewport shift.
+    const auto& a = g_cam_now.rows;
+    const auto& b = g_cam_prev.rows;
+    for (int j = 0; j < 3; ++j) {
+        for (int k = 0; k < 4; ++k) {
+            const auto column = [&](int i) { return a[i + k] - (k == 3 ? b[i + 3] : 0.f); };
+            p[20 + 4 * j + k] = b[j] * column(0) + b[j + 4] * column(4) + b[j + 8] * column(8);
+        }
+    }
+    p[4] = jx;
+    p[5] = jy;
     const VkDescriptorSet set = alloc_set_locked(g_motion_set_layout);
     if (!set) return;
     const VkDescriptorImageInfo depth_info{VK_NULL_HANDLE, depth_view, depth_layout};
@@ -1967,7 +1992,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     }
     if (!depth_view_locked(depth)) return false;
 
-    // The method as the bridge runs it: FSR 4 and FSR 3 are one method with
+    // Method identity: FSR 4 and FSR 3 are one method with
     // a flag (upscaler_fsr3_override), and a change between them is a change
     // of upscaler like any other.
     const int method_key = method == 2 && upscaler_fsr3_override() ? 2 | 0x100 : method;
@@ -2033,6 +2058,13 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     const int velo_mode = !velo_env ? 0 : host_opt_motion_rebuilt_bits() ? 3 : velo_env;
     VkImageView velo = VK_NULL_HANDLE;
     std::uint32_t velo_w = 0, velo_h = 0;
+    if (method == 1) {
+        static std::chrono::steady_clock::time_point last;
+        const auto now = std::chrono::steady_clock::now();
+        if (g_reset || !g_cam_noted || now - last > std::chrono::milliseconds(250) ||
+            (g_cam_prev_ok && camera_cut(g_cam_now, g_cam_prev))) g_cam_prev_ok = false;
+        last = now;
+    }
     if (velo_mode && g_velo_cam_seen && (g_velo_mesh_known || velo_mode == 3) && g_cam_prev_ok) {
         if (g_velo_copied == g_velo_frame && g_velo_copy.view) {
             velo = g_velo_copy.view;
@@ -2080,14 +2112,14 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
                               velo_mode, whole);
         } else {
             record_motion(cb, g_depth_view, depth_layout, g_motion.image, g_motion.view, g_w, g_h, g_cam_prev_ok, velo, velo_w, velo_h,
-                          velo_mode, whole);
+                          velo_mode, whole, method == 1 ? jitter_x : 0.f, method == 1 ? jitter_y : 0.f);
         }
         profile_end_locked();
         g_check_whole = velo_seen_env() == 2 ? velo_seen_test() : whole;
         g_velo_cam[0] = g_velo_cam[1] = 0.0f;
-        if (!g_cam_prev_ok) g_reset = true;
+        if (!g_cam_prev_ok || (method == 1 && !g_depth_r32_fresh)) g_reset = true;
         g_cam_prev = g_cam_now;
-        g_cam_prev_ok = true;
+        g_cam_prev_ok = method != 1 || g_depth_r32_fresh;
     } else {
         g_no_camera.fetch_add(1, std::memory_order_relaxed);
         barrier(cb, g_motion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
@@ -2247,6 +2279,11 @@ bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, flo
             hf.images.picture = nullptr;
             call_hooks_locked(BB_RENDER_AFTER_UPSCALE, g_cmd(), hf.images);
         }
+    }
+    if (!ran && upscaler_method() == 1) {
+        g_reset = true;
+        g_cam_prev_ok = false;
+        g_cam_noted = false;
     }
     return ran;
 }

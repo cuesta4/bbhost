@@ -1,4 +1,5 @@
 #include "host/upscaler.h"
+#include "host/dlss.h"
 
 #include "bbhost_version.h"
 #include "core/config.h"
@@ -50,17 +51,12 @@ constexpr float kTaaMipBias = 0.0f;
 #if defined(_WIN32) || defined(__linux__)
 #if defined(_WIN32)
 #include <windows.h>
-#else
-#include <dlfcn.h>
 #endif
 
 #include "host/upscaler_ffx.h"
 #include "upscaler_bridge.h"
 
 #include <algorithm>
-#include <cmath>
-#include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
@@ -71,30 +67,10 @@ constexpr float kTaaMipBias = 0.0f;
 
 namespace {
 
-// The upscaler bridge: DLSS and FSR on Windows (Numity1504's upscaler_bridge.dll), DLSS on Linux (bbhost's NGX bridge).
+// FSR 4 uses the vendor bridge on AMD. Never let it initialize NGX on NVIDIA.
 const ub_api* g_ub = nullptr;
 ub_context* g_ctx = nullptr;
-bool g_attached = false;
-#if !defined(_WIN32)
-// FSR on Linux: bbhost's FidelityFX library behind the same API, in bbhost itself (host/upscaler_ffx.h).
-const ub_api* g_fsr = nullptr;
-ub_context* g_fsr_ctx = nullptr;
-bool g_fsr_attached = false;
-#endif
-// The table, context and attachment a method goes through (1 DLSS, 2 FSR).
-struct Route {
-    const ub_api* api;
-    ub_context* ctx;
-    bool attached;
-};
-Route route(int method) {
-#if !defined(_WIN32)
-    if (method == 2) return {g_fsr, g_fsr_ctx, g_fsr_attached};
-#else
-    (void)method;
-#endif
-    return {g_ub, g_ctx, g_attached};
-}
+bool g_attached = false, g_enabled = false;
 std::mutex g_caps_mu;
 UpscalerCaps g_caps;  // under g_caps_mu
 // Its two methods' availability, read at every draw (upscaler_method) without
@@ -108,26 +84,6 @@ void UB_CALL bridge_log(void*, int32_t level, const char* line) {
 
 // upscaler_open has run: from then on the device's caps say what can run.
 std::atomic<bool> g_tried{false};
-
-#if !defined(_WIN32)
-// The bridges bbhost loads on Linux, beside the executable, the first found:
-// the upscaler bridge's own source built for Linux under the Windows DLL's
-// name (upscaler_bridge.so), Numity1504's own under a library's name, should
-// he make one, else bbhost's NGX bridge (src/ngx_bridge: DLSS through NVIDIA's
-// NGX). The same API, so each takes the place of those after it.
-constexpr const char* kNgxBridge = "libbbhost_ngx_bridge.so";
-constexpr const char* kLinuxBridges[] = {"upscaler_bridge.so", "libupscaler_bridge.so", kNgxBridge};
-
-bool bridge_beside_exe() {
-    static const bool beside = [] {
-        for (const char* name : kLinuxBridges) {
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(std::filesystem::path(config_exe_dir()) / name, ec)) return true;
-        }
-        return false;
-    }();
-    return beside;
-}
 
 // bbhost's FidelityFX library beside the executable (FSR 3, host/upscaler_ffx.h).
 bool ffx_beside_exe() {
@@ -150,28 +106,19 @@ bool open_fsr(const std::string& dir) {
     od.vendor_folder = dir.c_str();
     od.engine_version = BBHOST_VERSION;
     od.log = &bridge_log;
-    if (!api || api->open_context(&od, &g_fsr_ctx) != UB_OK) {
+    if (!api || api->open_context(&od, &g_ctx) != UB_OK) {
         host_log("upscaler: FSR 3 is not available: %s", api ? api->last_error(nullptr) : "no FidelityFX path in this build");
         return false;
     }
-    g_fsr = api;
+    g_ub = api;
     return true;
 }
-#endif
-
-}  // namespace
-
-bool upscaler_open() {
-    g_tried.store(true, std::memory_order_release);
-    if (const char* e = std::getenv("BBHOST_UPSCALER"); e && e[0] == '0') {
-        host_log("upscaler: off (BBHOST_UPSCALER=0)");
-        return false;
-    }
-#if defined(_WIN32)
+#ifdef _WIN32
+bool open_amd_bridge() {
     const std::filesystem::path dll = std::filesystem::path(config_exe_dir()) / "upscaler_bridge.dll";
     std::error_code ec;
     if (!std::filesystem::is_regular_file(dll, ec)) {
-        host_log("upscaler: no upscaler_bridge.dll beside bbhost.exe: DLSS and FSR 3/4 are not available");
+        host_log("upscaler: no upscaler_bridge.dll beside bbhost.exe: FSR 4 is not available");
         return false;
     }
     // Its own folder first for what it loads (the vendors' files beside it).
@@ -199,76 +146,50 @@ bool upscaler_open() {
     g_ub = api;
     host_log("upscaler: %s loaded", dll.string().c_str());
     return true;
+}
+#endif
+}  // namespace
+
+bool upscaler_open() {
+    g_tried.store(true, std::memory_order_release);
+    const char* e = std::getenv("BBHOST_UPSCALER");
+    g_enabled = !(e && *e == '0');
+    if (!g_enabled) return false;
+#ifdef _WIN32
+    return true;  // choose the FSR implementation once the GPU is known
 #else
-    // From the executable's own folder (/proc/self/exe's, never a library
-    // path), RTLD_LOCAL: nothing of the bridge's reaches anything else.
-    const std::string dir = config_exe_dir();
-    void* h = nullptr;
-    std::string path;
-    bool seen = false;
-    for (const char* name : kLinuxBridges) {
-        const std::string p = dir + "/" + name;
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(p, ec)) continue;
-        seen = true;
-        if ((h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL))) {
-            path = p;
-            break;
-        }
-        host_log("upscaler: %s did not load: %s", p.c_str(), dlerror());
-    }
-    // FSR 3 whatever the bridge: bbhost's FidelityFX library.
-    const bool fsr = open_fsr(dir);
-    if (!h) {
-        if (!seen) host_log("upscaler: no %s beside bbhost (%s): DLSS is not available", kNgxBridge, dir.c_str());
-        return fsr;
-    }
-    auto get_api = reinterpret_cast<PFN_ub_get_api>(dlsym(h, "ub_get_api"));
-    const ub_api* api = get_api ? get_api(UB_API_VERSION) : nullptr;
-    if (!api) {
-        host_log("upscaler: %s is not a bridge of API %u", path.c_str(), UB_API_VERSION);
-        return fsr;
-    }
-    // NGX's data folder (its logs, when it logs) under the run's own settings
-    // folder: BBHOST_CONFIG_DIR's in a test, never the player's then.
-    const std::string data = config_user_dir() + "/ngx";
-    ub_open_desc od{};
-    od.struct_size = sizeof(od);
-    od.vendor_folder = dir.c_str();
-    od.data_folder = data.c_str();
-    od.engine_version = BBHOST_VERSION;
-    od.log = &bridge_log;
-    if (api->open_context(&od, &g_ctx) != UB_OK) {
-        host_log("upscaler: the bridge did not open: %s", api->last_error(nullptr));
-        return fsr;
-    }
-    g_ub = api;
-    host_log("upscaler: %s loaded", path.c_str());
-    return true;
+    return open_fsr(config_exe_dir()) || dlss::installed();
 #endif
 }
 
 const VkInstanceCreateInfo* upscaler_prepare_instance(const VkInstanceCreateInfo* in) {
-    if (!g_ub) return in;
     const VkInstanceCreateInfo* out = in;
-    g_ub->prepare_instance(g_ctx, vkGetInstanceProcAddr, in, &out);
+    if (g_ub) g_ub->prepare_instance(g_ctx, vkGetInstanceProcAddr, in, &out);
     return out ? out : in;
 }
-
-void upscaler_instance_done(VkResult r) {
-    if (g_ub) g_ub->instance_done(g_ctx, r);
+void upscaler_instance_done(VkResult result) {
+    if (g_ub) g_ub->instance_done(g_ctx, result);
 }
-
-bool upscaler_instance_retry(const VkInstanceCreateInfo* in, const VkInstanceCreateInfo* used) { return g_ub && used != in; }
+bool upscaler_instance_retry(const VkInstanceCreateInfo* in, const VkInstanceCreateInfo* used) { return used != in; }
 
 const VkDeviceCreateInfo* upscaler_prepare_device(VkInstance instance, VkPhysicalDevice phys, const VkDeviceCreateInfo* in) {
-    if (!g_ub) return in;
-    const VkDeviceCreateInfo* out = in;
-    g_ub->prepare_device(g_ctx, instance, phys, in, &out);
-    return out ? out : in;
+    if (!g_enabled) return in;
+    VkPhysicalDeviceProperties props{};
+    auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties"));
+    if (properties) properties(phys, &props);
+#ifdef _WIN32
+    if (props.vendorID == 0x1002 && open_amd_bridge()) {
+        const VkDeviceCreateInfo* out = in;
+        g_ub->prepare_device(g_ctx, instance, phys, in, &out);
+        return out ? out : in;
+    }
+    if (ffx_beside_exe()) open_fsr(config_exe_dir());
+#endif
+    return props.vendorID == 0x10de ? dlss::prepare(instance, phys, in) : in;
 }
 
 void upscaler_device_done(VkResult r) {
+    dlss::device_done(r);
     if (g_ub) g_ub->device_done(g_ctx, r);
 }
 
@@ -282,56 +203,26 @@ void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device
     dd.get_instance_proc_addr = vkGetInstanceProcAddr;
     dd.get_device_proc_addr = vkGetDeviceProcAddr;
     UpscalerCaps c;
+    if (g_enabled) dlss::attach(instance, phys, device, frames_in_flight, c);
+    else c.dlss_reason = "disabled by BBHOST_UPSCALER";
+    host_log("upscaler: native DLSS %s", c.dlss ? "available" : c.dlss_reason.c_str());
+    c.fsr_reason = "no " + std::string(kFfxLibrary) + " beside bbhost";
     if (g_ub && g_ub->attach_device(g_ctx, &dd) != UB_OK) {
-        host_log("upscaler: attach failed: %s", g_ub->last_error(g_ctx));
+        c.fsr_reason = g_ub->last_error(g_ctx);
     } else if (g_ub) {
         g_attached = true;
         ub_caps caps{};
         caps.struct_size = sizeof(caps);
         if (g_ub->get_caps(g_ctx, &caps) == UB_OK) {
-            c.loaded = true;
-            c.dlss = caps.dlss_available != 0;
-            c.fsr = caps.fsr_available != 0;
-            c.fsr4 = caps.fsr4_available != 0;
-            c.dlss_version = caps.dlss_version;
-            c.fsr_versions = caps.fsr_versions;
-            c.dlss_reason = caps.dlss_reason;
-            c.fsr_reason = caps.fsr_reason;
-#if defined(_WIN32)
-            host_log("upscaler: bridge %s; DLSS %s%s%s; FSR %s%s%s%s", caps.bridge_version, c.dlss ? "available " : "not available",
-                     c.dlss ? caps.dlss_version : "", c.dlss || !caps.dlss_reason[0] ? "" : (std::string(" (") + caps.dlss_reason + ")").c_str(),
-                     c.fsr ? "available: " : "not available", c.fsr ? caps.fsr_versions : "", c.fsr4 ? " (FSR 4 here)" : "",
-                     c.fsr || !caps.fsr_reason[0] ? "" : (std::string(" (") + caps.fsr_reason + ")").c_str());
-#else
-            host_log("upscaler: bridge %s; DLSS %s%s%s", caps.bridge_version, c.dlss ? "available " : "not available",
-                     c.dlss ? caps.dlss_version : "", c.dlss || !caps.dlss_reason[0] ? "" : (std::string(" (") + caps.dlss_reason + ")").c_str());
-#endif
-        }
-    }
-#if !defined(_WIN32)
-    // FSR on Linux: bbhost's FidelityFX library, whatever the bridge says of FSR (its own FSR, should a bridge have one,
-    // is not used: one FSR, the same everywhere on Linux).
-    c.fsr = c.fsr4 = false;
-    c.fsr_versions.clear();
-    c.fsr_reason = "no " + std::string(kFfxLibrary) + " beside bbhost";
-    if (g_fsr && g_fsr->attach_device(g_fsr_ctx, &dd) != UB_OK) {
-        c.fsr_reason = g_fsr->last_error(g_fsr_ctx);
-        host_log("upscaler: FSR 3's attach failed: %s", c.fsr_reason.c_str());
-    } else if (g_fsr) {
-        g_fsr_attached = true;
-        ub_caps caps{};
-        caps.struct_size = sizeof(caps);
-        if (g_fsr->get_caps(g_fsr_ctx, &caps) == UB_OK) {
             c.fsr_loaded = true;
             c.fsr = caps.fsr_available != 0;
+            c.fsr4 = caps.fsr4_available != 0;
             c.fsr_versions = caps.fsr_versions;
             c.fsr_reason = caps.fsr_reason;
         }
-        host_log("upscaler: FSR %s%s%s", c.fsr ? "available: " : "not available", c.fsr ? c.fsr_versions.c_str() : "",
-                 c.fsr || c.fsr_reason.empty() ? "" : (" (" + c.fsr_reason + ")").c_str());
     }
-    host_log("upscaler: the Upscaling list offers Off, TAA%s%s", c.fsr ? ", FSR 3" : "", c.dlss ? ", DLSS" : "");
-#endif
+    c.loaded = c.dlss;
+    host_log("upscaler: FSR %s", c.fsr ? c.fsr_versions.c_str() : c.fsr_reason.c_str());
     std::lock_guard<std::mutex> lk(g_caps_mu);
     g_caps = c;
     g_caps_dlss.store(c.dlss, std::memory_order_relaxed);
@@ -345,9 +236,9 @@ UpscalerCaps upscaler_caps() {
 
 bool upscaler_wants_compute_derivatives() {
 #if defined(_WIN32)
-    return false;
+    return g_enabled && ffx_beside_exe();
 #else
-    return g_fsr != nullptr;
+    return g_ub != nullptr;
 #endif
 }
 
@@ -423,8 +314,8 @@ bool upscaler_offered(int index) {
     // FSR 3: the device's answer, or before there is one (the setup window) bbhost's FidelityFX library beside bbhost.
     if (index == 2) return tried ? g_caps_fsr.load(std::memory_order_relaxed) : ffx_beside_exe();
     if (index != 4) return false;  // FSR 4: AMD's Windows library's alone
-    // DLSS: the device's answer, or before there is one a bridge beside bbhost.
-    return tried ? g_caps_dlss.load(std::memory_order_relaxed) : bridge_beside_exe();
+    // DLSS: the device's answer, or before there is one the runtime beside bbhost.
+    return tried ? g_caps_dlss.load(std::memory_order_relaxed) : dlss::installed();
 #endif
 }
 
@@ -446,7 +337,7 @@ int upscaler_method() {
             host_log("upscaler: a plugin leaves the anti-aliasing to bbhost: TAA runs beside the Vulkan layer");
         return kUpscaleTaa;
     }
-    if (!asked || !route(asked).attached || g_failed.load(std::memory_order_relaxed)) return 0;
+    if (!asked || (asked == 2 && (!g_attached || g_failed.load(std::memory_order_relaxed)))) return 0;
     return (asked == 1 && g_caps_dlss.load(std::memory_order_relaxed)) || (asked == 2 && g_caps_fsr.load(std::memory_order_relaxed)) ? asked : 0;
 }
 
@@ -454,42 +345,28 @@ void upscaler_jitter(int method, std::uint32_t quality, std::uint32_t output_w, 
                      float* y) {
     *x = *y = 0.0f;
     if (method == kUpscaleTaa) return taa_jitter(frame, x, y);
-    const Route r = route(method);
-    if (!r.api || !method) return;
-    ub_render_info ri{};
-    ri.struct_size = sizeof(ri);
-    if (r.api->get_render_info(r.ctx, method == 1 ? UB_METHOD_DLSS : UB_METHOD_FSR, quality, output_w, output_h, &ri) != UB_OK ||
-        !ri.jitter_phases)
-        return;
-    r.api->get_jitter(frame % ri.jitter_phases, ri.jitter_phases, x, y);
+    if (!method || !output_w || !output_h) return;
+    uint32_t w, h;
+    upscaler_ffx::render_size(quality, output_w, output_h, &w, &h);
+    upscaler_jitter_sized(method, w, output_w, frame, x, y);
 }
 
-float upscaler_mip_bias(int method, std::uint32_t quality, std::uint32_t output_w, std::uint32_t output_h) {
-    if (method == kUpscaleTaa) return kTaaMipBias;
-    const Route r = route(method);
-    if (!r.api || !method) return 0.0f;
-    ub_render_info ri{};
-    ri.struct_size = sizeof(ri);
-    if (r.api->get_render_info(r.ctx, method == 1 ? UB_METHOD_DLSS : UB_METHOD_FSR, quality, output_w, output_h, &ri) != UB_OK) return 0.0f;
-    return ri.mip_bias;
+float upscaler_mip_bias(int method, uint32_t quality, uint32_t output_w, uint32_t output_h) {
+    uint32_t w, h;
+    upscaler_ffx::render_size(quality, output_w, output_h, &w, &h);
+    return upscaler_mip_bias_sized(method, w, output_w);
 }
 
-void upscaler_jitter_sized(int method, std::uint32_t render_w, std::uint32_t output_w, std::uint32_t frame, float* x, float* y) {
-    *x = *y = 0.0f;
+void upscaler_jitter_sized(int method, uint32_t render_w, uint32_t output_w, uint32_t frame, float* x, float* y) {
+    *x = *y = 0;
     if (method == kUpscaleTaa) return taa_jitter(frame, x, y);
-    const Route rt = route(method);
-    if (!rt.api || !method || !render_w || !output_w) return;
-    const double r = static_cast<double>(output_w) / render_w;
-    const auto phases = static_cast<std::uint32_t>(std::max(8.0, std::ceil(8.0 * r * r)));
-    rt.api->get_jitter(frame % phases, phases, x, y);
+    if (!method || !render_w || !output_w) return;
+    upscaler_ffx::jitter(frame, upscaler_ffx::jitter_phases(render_w, output_w), x, y);
 }
 
-float upscaler_mip_bias_sized(int method, std::uint32_t render_w, std::uint32_t output_w) {
-    // TAA's own, and as the others below the output: by the ratio.
-    if (method == kUpscaleTaa)
-        return kTaaMipBias + (render_w && output_w ? static_cast<float>(std::log2(static_cast<double>(render_w) / output_w)) : 0.0f);
-    if (!route(method).api || !method || !render_w || !output_w) return 0.0f;
-    return static_cast<float>(std::log2(static_cast<double>(render_w) / output_w) - 1.0);
+float upscaler_mip_bias_sized(int method, uint32_t render_w, uint32_t output_w) {
+    if (!method || !render_w || !output_w) return 0.f;
+    return float(std::log2(double(render_w) / output_w)) + (method == kUpscaleTaa ? kTaaMipBias : -1.f);
 }
 
 bool upscaler_fsr3_override() {
@@ -499,8 +376,16 @@ bool upscaler_fsr3_override() {
 }
 
 bool upscaler_evaluate(VkCommandBuffer cb, const UpscaleCall& c) {
-    const Route r = route(c.method);
-    if (!r.api || !r.attached || g_failed.load(std::memory_order_relaxed)) return false;
+    if (c.method == 1) {
+        if (!g_caps_dlss.load(std::memory_order_relaxed)) return false;
+        if (dlss::evaluate(cb, c)) return true;
+        g_caps_dlss.store(false, std::memory_order_relaxed);
+        std::lock_guard lock(g_caps_mu);
+        g_caps.dlss = false;
+        g_caps.dlss_reason = "NGX dispatch failed";
+        return false;
+    }
+    if (c.method != 2 || !g_attached || g_failed.load(std::memory_order_relaxed)) return false;
     auto img = [](const UpscaleImage& i) {
         ub_image u{};
         u.image = i.image;
@@ -511,7 +396,7 @@ bool upscaler_evaluate(VkCommandBuffer cb, const UpscaleCall& c) {
     };
     ub_evaluate_desc d{};
     d.struct_size = sizeof(d);
-    d.method = c.method == 1 ? UB_METHOD_DLSS : UB_METHOD_FSR;
+    d.method = UB_METHOD_FSR;
     d.quality = c.quality;
     d.flags = (c.reset ? UB_EVAL_RESET : 0u) | (c.method == 2 && upscaler_fsr3_override() ? UB_EVAL_FSR3 : 0u) |
               (c.depth_inverted ? UB_EVAL_DEPTH_INVERTED : 0u);
@@ -530,10 +415,9 @@ bool upscaler_evaluate(VkCommandBuffer cb, const UpscaleCall& c) {
     d.camera_near = c.near_m;
     d.camera_far = c.far_m;
     d.camera_fov_y = c.fov_y;
-    d.dlss_preset = c.dlss_preset;  // a 1.0.0 bridge (no such field) reads its struct only as far as its own
-    if (r.api->evaluate(r.ctx, cb, &d) == UB_OK) return true;
+    if (g_ub->evaluate(g_ctx, cb, &d) == UB_OK) return true;
     g_failed.store(true, std::memory_order_relaxed);
-    host_log("upscaler: evaluate failed, the plain picture from now on: %s", r.api->last_error(r.ctx));
+    host_log("upscaler: evaluate failed, the plain picture from now on: %s", g_ub->last_error(g_ctx));
     return false;
 }
 
