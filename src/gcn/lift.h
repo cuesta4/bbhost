@@ -56,6 +56,13 @@ struct LiftResult {
     std::vector<std::string> proof;       // what the lift relied on
     std::string listing;                  // the program with the typed value each write produced
     WaveOps wave;                         // on success
+    // A compute lift made with TranslateOptions::direct_mirror (matching its
+    // reference): its guest memory is reached at the adjusted device base in
+    // StageParams::l1_table, loaded once, as the reference reaches it. False
+    // in every other lift - a pixel, vertex, tessellation or geometry lift
+    // declares no guest addressing, so a direct_mirror reference for one
+    // changes nothing in the lifted module beyond the bindings it shares.
+    bool direct_mirror = false;
     // The engine's identities for the module's bindings and attributes, from
     // the shader container's reflection (name_lift); empty without one.
     ShaderNames names;
@@ -87,7 +94,11 @@ LiftResult lift_vertex_shader(const Program& program, const TranslateOptions& op
 // same options - the dispatch's, which binds no buffer: every buffer is read
 // and written through the page table, as the lift then reads and writes it,
 // so the lifted module runs with the descriptor set written for the
-// reference. One invocation is a lane of GCN's wave: its workgroup id and
+// reference. With TranslateOptions::direct_mirror (the reference's setting
+// must match - StageParams::l1_table means a different thing under it, and a
+// mismatch is rejected) that page-table walk is the direct sparse mirror in
+// both, and a run of dwords is one vector load where it is dword-aligned.
+// One invocation is a lane of GCN's wave: its workgroup id and
 // local id as the reference places them in SGPRs and VGPRs, memory accesses
 // as the reference makes them (stores, atomics and image writes where the
 // invocation's EXEC bit is set), loops on EXEC (s_and_b64 exec + an

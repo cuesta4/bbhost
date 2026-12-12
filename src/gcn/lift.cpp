@@ -313,6 +313,7 @@ public:
     LoopPhis more_nonuniform;  // ... or because a VGPR came back to a loop header holding values lanes may not hold alike
 
     LiftResult run() {
+        res.direct_mirror = opt.direct_mirror && compute();
         check_program();
         if (res.rejections.empty()) emit();
         if (res.rejections.empty() && !more_nonuniform.empty()) {
@@ -386,11 +387,16 @@ private:
     // Types and interface
     Id t_void = 0, t_bool = 0, t_u32 = 0, t_i32 = 0, t_u64 = 0, t_f32 = 0, t_v2f = 0, t_v3f = 0, t_v4f = 0, t_v2i = 0, t_v3i = 0;
     Id p_uni_u32 = 0, p_in_v4f = 0, p_in_bool = 0, p_out_v4f = 0, p_ssbo_u32 = 0, p_in_u32 = 0, p_in_v4u = 0, t_v4u = 0;
+    Id t_v2u = 0, t_v3u = 0;  // direct_mirror vector runs (created on use)
     Id ubo_var = 0, fn_main = 0;
     // compute(): guest memory through the page table at StageParams::l1_table,
     // as the reference's xlate() walks it - physical storage buffer pointers to
     // a dword, and the helper function.
     Id p_psb_u32 = 0, p_psb_block = 0, p_psb_block64 = 0, p_psb_u64 = 0, p_uni_u64 = 0, fn_xlate = 0;
+    Id p_psb_v2u = 0, p_psb_v3u = 0, p_psb_v4u = 0;  // direct_mirror vector runs (created on use)
+    // TranslateOptions::direct_mirror (compute): the adjusted device base
+    // from StageParams::l1_table, loaded once at the entry; 0 otherwise.
+    Id mirror_base64 = 0;
     Id in_local_id = 0, in_workgroup_id = 0, in_subgroup_lane = 0;
     // StageParams::gds_counter's member (0: the program counts nothing in GDS).
     std::uint32_t gds_member = 0;
@@ -574,6 +580,12 @@ private:
             // their storage buffers and walks the rest, and so does the lift.
             if (opt.cb_ssbo && !opt.cb_no_fallback) {
                 reject("a compute reference with constant buffers bound and a page-table fallback (cb_ssbo without cb_no_fallback) is not lifted");
+            }
+            // StageParams::l1_table is the L1 table's address or the mirror's
+            // adjusted base: the lift reads guest memory as its reference
+            // does, so the two must agree on which it is.
+            if (opt.direct_mirror != ref.direct_mirror) {
+                reject("the reference was translated with a different direct_mirror setting (StageParams::l1_table differs)");
             }
             if (opt.fetch || !opt.vertex_input.empty()) reject("a compute stage with vertex inputs");
             if (!ref.ok()) reject("the reference translation failed");
@@ -2641,12 +2653,14 @@ private:
     // ---- guest memory (compute) ------------------------------------------------------
     // A dispatch's translation binds no buffer: every load, store and atomic
     // walks the page table at StageParams::l1_table (translate.cpp xlate,
-    // guest_ptr), V#s and pointers read as data. The lift reads and writes the
-    // same guest memory the same way, each access as the reference makes it:
-    // the address from the same words, the same dwords loaded (a run of them
-    // in one page with one walk), the same format conversions, and stores,
-    // atomics and partial-dword writes made only where the invocation's EXEC
-    // bit is set, as GCN performs them only for the lanes EXEC holds.
+    // guest_ptr), V#s and pointers read as data. With direct_mirror that
+    // member is the mirror's adjusted device base in both, loaded once, and
+    // a run of dwords is one vector load with no page split. The lift reads
+    // and writes the same guest memory the same way, each access as the
+    // reference makes it: the address from the same words, the same dwords
+    // loaded, the same format conversions, and stores, atomics and
+    // partial-dword writes made only where the invocation's EXEC bit is set,
+    // as GCN performs them only for the lanes EXEC holds.
     std::size_t guest_loads = 0, guest_stores = 0, guest_atomics = 0, image_stores = 0;
     void declare_guest_memory() {
         p_uni_u64 = m.type_pointer(spv::ScUniform, t_u64);
@@ -2662,6 +2676,9 @@ private:
         p_psb_u64 = m.type_pointer(spv::ScPhysicalStorageBuffer, t_u64);
         // xlate(va): l1[va >> 32] -> the L2 table; l2[(va >> 16) & 0xffff] ->
         // the 64 KiB page's device address (translate.h StageParams).
+        // direct_mirror needs no helper: guest_ptr adds the adjusted base
+        // loaded once at the entry, as the reference does.
+        if (opt.direct_mirror) return;
         fn_xlate = m.begin_function(t_u64, m.type_function(t_u64, {t_u64}));
         const Id va = m.emit(spv::OpFunctionParameter, t_u64, {});
         m.label();
@@ -2684,9 +2701,63 @@ private:
     Id addr_add(Id base64, Id off32) { return m.emit(spv::OpIAdd, t_u64, {base64, m.emit(spv::OpUConvert, t_u64, {off32})}); }
     Id addr_addc(Id base64, std::uint32_t off) { return off ? m.emit(spv::OpIAdd, t_u64, {base64, m.const_u64(off)}) : base64; }
     Id host_dword(Id host) { return m.access_chain(p_psb_u32, m.emit(spv::OpConvertUToPtr, p_psb_block, {host}), {cu(0)}); }
-    Id guest_ptr(Id va) { return host_dword(m.emit(spv::OpFunctionCall, t_u64, {fn_xlate, va})); }
+    // A dword of guest memory: through the walk (xlate), or - direct_mirror -
+    // at the adjusted device base loaded once at the entry, with no walk.
+    Id guest_ptr(Id va) {
+        return host_dword(opt.direct_mirror ? m.emit(spv::OpIAdd, t_u64, {mirror_base64, va})
+                                            : m.emit(spv::OpFunctionCall, t_u64, {fn_xlate, va}));
+    }
     Id load_u32_at(Id va) { return m.emit(spv::OpLoad, t_u32, {guest_ptr(va), 2u /* Aligned */, 4u}); }
     void store_u32_at(Id va, Id v) { m.emit_void(spv::OpStore, {guest_ptr(va), v, 2u, 4u}); }
+    // Physical-storage-buffer pointers to vectors, for direct_mirror runs
+    // (created on use, so a walked lift declares none).
+    Id vec_type(int n) {
+        if (n == 2) return t_v2u ? t_v2u : t_v2u = m.type_vector(t_u32, 2);
+        if (n == 3) return t_v3u ? t_v3u : t_v3u = m.type_vector(t_u32, 3);
+        return t_v4u;
+    }
+    Id psb_vec_ptr(int n) {
+        Id& slot = n == 2 ? p_psb_v2u : n == 3 ? p_psb_v3u : p_psb_v4u;
+        if (!slot) slot = m.type_pointer(spv::ScPhysicalStorageBuffer, vec_type(n));
+        return slot;
+    }
+    // `n` dwords (1..4) at a device address as one vector load, Aligned 4 as
+    // the dword loads are: legal where the address is dword-aligned, which
+    // load_u32_run's callers promise (load_u32_any's aligned branch lands
+    // here). The mirror is contiguous, so no run crosses into another import.
+    std::vector<Id> load_vec_at(Id host, int n) {
+        if (n == 1) return {m.emit(spv::OpLoad, t_u32, {host_dword(host), 2u /* Aligned */, 4u})};
+        const Id vec = m.emit(spv::OpLoad, vec_type(n), {m.emit(spv::OpConvertUToPtr, psb_vec_ptr(n), {host}), 2u /* Aligned */, 4u});
+        std::vector<Id> out;
+        for (int k = 0; k < n; ++k) out.push_back(m.emit(spv::OpCompositeExtract, t_u32, {vec, cu(static_cast<std::uint32_t>(k))}));
+        return out;
+    }
+    void store_vec_at(Id host, const std::vector<Id>& vals, int base, int n) {
+        if (n == 1) {
+            m.emit_void(spv::OpStore, {host_dword(host), vals[static_cast<std::size_t>(base)], 2u /* Aligned */, 4u});
+            return;
+        }
+        std::vector<Id> comps;
+        for (int k = 0; k < n; ++k) comps.push_back(vals[static_cast<std::size_t>(base + k)]);
+        const Id vec = m.emit(spv::OpCompositeConstruct, vec_type(n), comps);
+        m.emit_void(spv::OpStore, {m.emit(spv::OpConvertUToPtr, psb_vec_ptr(n), {host}), vec, 2u /* Aligned */, 4u});
+    }
+    // `vals` at a guest address: direct_mirror stores them in vector runs of
+    // at most four dwords (the whole run where the caller writes it all, as
+    // a dword store does); the walked form stores dword by dword, as before.
+    void store_u32_run(Id va, const std::vector<Id>& vals) {
+        const int n = static_cast<int>(vals.size());
+        if (!opt.direct_mirror) {
+            for (int k = 0; k < n; ++k) store_u32_at(addr_addc(va, static_cast<std::uint32_t>(k) * 4), vals[static_cast<std::size_t>(k)]);
+            return;
+        }
+        const Id host = m.emit(spv::OpIAdd, t_u64, {mirror_base64, va});
+        for (int base = 0; base < n;) {
+            const int chunk = std::min(4, n - base);
+            store_vec_at(base ? m.emit(spv::OpIAdd, t_u64, {host, m.const_u64(static_cast<std::uint64_t>(base) * 4)}) : host, vals, base, chunk);
+            base += chunk;
+        }
+    }
     // A selection on `cond` whose arms compute `n` words each; their values
     // joined at the merge (cur_label follows the blocks emitted).
     std::vector<Id> select_words(Id cond, std::size_t n, const std::function<std::vector<Id>()>& then_arm,
@@ -2710,6 +2781,21 @@ private:
     // translate.cpp load_u32_run: n dwords with one walk when they sit in one page.
     std::vector<Id> load_u32_run(Id va, int n) {
         ++guest_loads;
+        if (opt.direct_mirror) {
+            // One walk-free run: vector loads of at most four dwords at
+            // base+va, with no page-split select - the mirror's pages are
+            // contiguous, unlike the walked form's imports beside it.
+            const Id host = m.emit(spv::OpIAdd, t_u64, {mirror_base64, va});
+            std::vector<Id> out;
+            for (int base = 0; base < n;) {
+                const int chunk = std::min(4, n - base);
+                const Id at = base ? m.emit(spv::OpIAdd, t_u64, {host, m.const_u64(static_cast<std::uint64_t>(base) * 4)}) : host;
+                const std::vector<Id> w = load_vec_at(at, chunk);
+                out.insert(out.end(), w.begin(), w.end());
+                base += chunk;
+            }
+            return out;
+        }
         if (n == 1) return {load_u32_at(va)};
         const Id within = m.emit(spv::OpBitwiseAnd, t_u64, {va, m.const_u64((1ull << kPageShift) - 1)});
         const Id end = m.emit(spv::OpIAdd, t_u64, {within, m.const_u64(static_cast<std::uint64_t>(n) * 4)});
@@ -3050,9 +3136,7 @@ private:
             const int n = op == 28 ? 1 : op == 29 ? 2 : op == 30 ? 4 : 3;
             std::vector<Id> vals;
             for (int k = 0; k < n; ++k) vals.push_back(as_u(value(256 + in.vdata + k)));
-            where_exec(e, [&] {
-                for (int k = 0; k < n; ++k) store_u32_at(addr_addc(ga.addr, static_cast<std::uint32_t>(k) * 4), vals[static_cast<std::size_t>(k)]);
-            });
+            where_exec(e, [&] { store_u32_run(ga.addr, vals); });
         } else {  // buffer_atomic_add: the value before the add where GLC is set
             const Id v = as_u(value(256 + in.vdata));
             const Id r = where_exec_value(e, [&] {
@@ -3105,7 +3189,8 @@ private:
         const Val e = exec_lane();
         where_exec(e, [&] {
             if (bits[0] == 32) {
-                for (int k = 0; k < n && k < count; ++k) store_u32_at(addr_addc(ga.addr, static_cast<std::uint32_t>(k) * 4), vals[static_cast<std::size_t>(k)]);
+                const int keep = std::min(n, count);
+                store_u32_run(ga.addr, std::vector<Id>(vals.begin(), vals.begin() + keep));
             } else if (bits[0] == 16) {
                 for (int k = 0; k < n && k < count; k += 2) {
                     const Id a = as_f(word(vals[static_cast<std::size_t>(k)]));
@@ -8314,6 +8399,10 @@ private:
         cur_label = m.label();
         if (oob_counting()) oob_base64 = m.load(t_u64, m.access_chain(p_uni_u64, ubo_var, {cu(1)}));  // StageParams::lds_address
         if (capturing()) capture_base64 = m.load(t_u64, m.access_chain(p_uni_u64, ubo_var, {cu(1)}));  // StageParams::lds_address
+        // TranslateOptions::direct_mirror (compute): StageParams::l1_table is
+        // the mirror's adjusted device base, loaded once here for every
+        // guest access this invocation makes.
+        if (opt.direct_mirror && compute()) mirror_base64 = m.load(t_u64, m.access_chain(p_uni_u64, ubo_var, {cu(0)}));
         if (opt.stage == Stage::Pixel && opt.ps_clip_discard) clip_discard_prologue();
         if (gs_geom()) gs_ring_model();
         lanes[kKeyExec] = lane_const(true);   // every running pixel starts with its bit set
@@ -8630,8 +8719,9 @@ private:
                            where + ", of a value the quad's helper lanes computed as on GCN, and no kill region where pixels may differ before it");
         }
         if (descriptor_loads) {
-            head.push_back(std::to_string(descriptor_loads) + " scalar loads the reference walks the page table for hold descriptors only: "
-                           "no word of them is read as data, and the reference binds by resource path, not by the words");
+            head.push_back(std::to_string(descriptor_loads) + " scalar loads the reference " +
+                           (opt.direct_mirror ? "reads through the direct sparse mirror" : "walks the page table for") +
+                           " hold descriptors only: no word of them is read as data, and the reference binds by resource path, not by the words");
         }
         if (cell_reads) {
             head.push_back(std::to_string(cell_reads) + " v_readlane_b32 of spilled scalars, each from the spill cell the reference reads "
@@ -8652,9 +8742,11 @@ private:
                                " elements at a VGPR index or offset (typed loads and stores, format loads, atomic adds) in their binding, an index "
                                "past num_records or a dword past the range read as 0 and not written");
             }
-            head.push_back("guest memory through the page table at StageParams::l1_table, as the reference reaches it: " +
+            head.push_back((opt.direct_mirror
+                                ? "guest memory through the direct sparse mirror at StageParams::l1_table (the adjusted device base, loaded once), as the reference reaches it: "
+                                : "guest memory through the page table at StageParams::l1_table, as the reference reaches it: ") +
                            std::to_string(buffer_loads - cs_bound_loads) + " scalar loads, " + std::to_string(guest_loads) +
-                           " buffer loads (dwords in one page with one walk), " +
+                           " buffer loads (" + (opt.direct_mirror ? "vector loads where a run is dword-aligned, no page split" : "dwords in one page with one walk") + "), " +
                            std::to_string(guest_stores) + " buffer stores and " + std::to_string(guest_atomics) + " atomics and " +
                            std::to_string(image_stores) +
                            " image stores where the invocation's EXEC bit is set; a load every lane makes at one address is one value for "

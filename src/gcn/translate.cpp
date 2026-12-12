@@ -164,6 +164,10 @@ struct Translator {
     Id p_psb_u32;  // PhysicalStorageBuffer pointer to u32
     Id t_psb_block, p_psb_block;  // Block { u32 } reached through a physical address
     Id t_psb_block64, p_psb_block64, p_psb_u64;  // Block { u64 } for page-table entries
+    Id p_psb_v2u = 0, p_psb_v3u = 0, p_psb_v4u = 0;  // direct_mirror vector runs (created on use)
+    // TranslateOptions::direct_mirror: the adjusted device base from
+    // StageParams::l1_table, loaded once at the entry; 0 in the walked form.
+    Id mirror_base64 = 0;
     Id p_wg_u32, t_lds_array, p_wg_lds;
     // TranslateOptions::tess_role: LDS is the buffer at StageParams::lds_address.
     bool lds_in_buffer = false;
@@ -360,7 +364,7 @@ struct Translator {
     bool block_terminated = false;
     std::set<std::string> reported;
 
-    Translator(const Program& p, const TranslateOptions& o) : prog(p), opt(o), subgroups(subgroup_ops_in(o)) {}
+    Translator(const Program& p, const TranslateOptions& o) : prog(p), opt(o), subgroups(subgroup_ops_in(o)) { res.direct_mirror = o.direct_mirror; }
     // The stage may run subgroup operations (gcn::subgroup_ops_in); without
     // them each invocation is a wave of its own.
     const bool subgroups;
@@ -845,10 +849,63 @@ struct Translator {
             oob_note(oob_sampled(larger, key), kOobViewLarger);
         }
     }
+    // A dword of guest memory: through the walk (xlate), or - direct_mirror -
+    // at the adjusted device base loaded once at the entry, with no walk.
     Id guest_ptr(Id guest_u64) {
-        const Id host = m.emit(spv::OpFunctionCall, t_u64, {fn_xlate, guest_u64});
+        const Id host = opt.direct_mirror ? m.emit(spv::OpIAdd, t_u64, {mirror_base64, guest_u64})
+                                          : m.emit(spv::OpFunctionCall, t_u64, {fn_xlate, guest_u64});
         const Id block = m.emit(spv::OpConvertUToPtr, p_psb_block, {host});
         return m.access_chain(p_psb_u32, block, {c_zero_u});
+    }
+    // Physical-storage-buffer pointers to vectors, for direct_mirror runs
+    // (created on use, so a walked translation declares none).
+    Id psb_vec_ptr(int n) {
+        Id& slot = n == 2 ? p_psb_v2u : n == 3 ? p_psb_v3u : p_psb_v4u;
+        if (!slot) slot = m.type_pointer(spv::ScPhysicalStorageBuffer, n == 2 ? t_v2u : n == 3 ? t_v3u : t_v4u);
+        return slot;
+    }
+    Id vec_type(int n) { return n == 2 ? t_v2u : n == 3 ? t_v3u : t_v4u; }
+    // `n` dwords (1..4) at a device address as one vector load, Aligned 4 as
+    // the dword loads are: legal where the address is dword-aligned, which
+    // load_u32_run's callers promise (a byte address of any alignment takes
+    // load_u32_any, whose aligned branch lands here). The mirror is
+    // contiguous, so no run crosses into another import.
+    std::vector<Id> load_vec_at(Id host, int n) {
+        if (n == 1) {
+            const Id block = m.emit(spv::OpConvertUToPtr, p_psb_block, {host});
+            return {m.emit(spv::OpLoad, t_u32, {m.access_chain(p_psb_u32, block, {c_zero_u}), 2u /* Aligned */, 4u})};
+        }
+        const Id vec = m.emit(spv::OpLoad, vec_type(n), {m.emit(spv::OpConvertUToPtr, psb_vec_ptr(n), {host}), 2u /* Aligned */, 4u});
+        std::vector<Id> out;
+        for (int k = 0; k < n; ++k) out.push_back(m.emit(spv::OpCompositeExtract, t_u32, {vec, static_cast<std::uint32_t>(k)}));
+        return out;
+    }
+    void store_vec_at(Id host, const std::vector<Id>& vals, int base, int n) {
+        if (n == 1) {
+            const Id block = m.emit(spv::OpConvertUToPtr, p_psb_block, {host});
+            m.emit_void(spv::OpStore, {m.access_chain(p_psb_u32, block, {c_zero_u}), vals[static_cast<std::size_t>(base)], 2u /* Aligned */, 4u});
+            return;
+        }
+        std::vector<Id> comps;
+        for (int k = 0; k < n; ++k) comps.push_back(vals[static_cast<std::size_t>(base + k)]);
+        const Id vec = m.emit(spv::OpCompositeConstruct, vec_type(n), comps);
+        m.emit_void(spv::OpStore, {m.emit(spv::OpConvertUToPtr, psb_vec_ptr(n), {host}), vec, 2u /* Aligned */, 4u});
+    }
+    // `vals` at a guest address: direct_mirror stores them in vector runs of
+    // at most four dwords (the whole run where the caller writes it all, as
+    // a dword store does); the walked form stores dword by dword, as before.
+    void store_u32_run(Id guest_u64, const std::vector<Id>& vals) {
+        const int n = static_cast<int>(vals.size());
+        if (!opt.direct_mirror) {
+            for (int k = 0; k < n; ++k) store_u32_at(addr_addc(guest_u64, static_cast<std::uint32_t>(k) * 4), vals[static_cast<std::size_t>(k)]);
+            return;
+        }
+        const Id host = m.emit(spv::OpIAdd, t_u64, {mirror_base64, guest_u64});
+        for (int base = 0; base < n;) {
+            const int chunk = std::min(4, n - base);
+            store_vec_at(base ? m.emit(spv::OpIAdd, t_u64, {host, m.const_u64(static_cast<std::uint64_t>(base) * 4)}) : host, vals, base, chunk);
+            base += chunk;
+        }
     }
     Id load_u32_at(Id guest_u64) {
         const Id p = guest_ptr(guest_u64);
@@ -864,6 +921,21 @@ struct Translator {
     // for 24 load instructions). Across a page boundary the next page may be a
     // different import, so that case still walks per dword.
     std::vector<Id> load_u32_run(Id guest_u64, int n) {
+        if (opt.direct_mirror) {
+            // One walk-free run: vector loads of at most four dwords at
+            // base+guest_va, with no page-split check - the mirror's pages
+            // are contiguous, unlike the walked form's imports beside it.
+            const Id host = m.emit(spv::OpIAdd, t_u64, {mirror_base64, guest_u64});
+            std::vector<Id> out;
+            for (int base = 0; base < n;) {
+                const int chunk = std::min(4, n - base);
+                const Id at = base ? m.emit(spv::OpIAdd, t_u64, {host, m.const_u64(static_cast<std::uint64_t>(base) * 4)}) : host;
+                const std::vector<Id> w = load_vec_at(at, chunk);
+                out.insert(out.end(), w.begin(), w.end());
+                base += chunk;
+            }
+            return out;
+        }
         if (n == 1) return {load_u32_at(guest_u64)};
         std::vector<Id> vars(static_cast<std::size_t>(n));
         for (Id& v : vars) v = m.local_variable(p_fn_u32, c_zero_u);
@@ -950,8 +1022,21 @@ struct Translator {
             });
         }
     }
-    // A page-table walk the shader keeps (TranslateResult::walks).
-    void note_walk(const std::string& reason) { ++res.walks[reason]; }
+    // A page-table walk the shader keeps (TranslateResult::walks). Under
+    // direct_mirror the site is a mirror access, counted by mirror_*_site
+    // where it is emitted, and no walk is kept.
+    void note_walk(const std::string& reason) {
+        if (!opt.direct_mirror) ++res.walks[reason];
+    }
+    void mirror_load_site() {
+        if (opt.direct_mirror) ++res.mirror_loads;
+    }
+    void mirror_store_site() {
+        if (opt.direct_mirror) ++res.mirror_stores;
+    }
+    void mirror_atomic_site() {
+        if (opt.direct_mirror) ++res.mirror_atomics;
+    }
     // How a buffer element load or store reaches its V# and addresses it, for
     // TranslateResult::walks.
     std::string buffer_walk_form(const Inst& in) {
@@ -2486,6 +2571,10 @@ struct Translator {
             note_walk(std::string(pointer ? "s_load" : "s_buffer_load") + why);
             note_read(in.src0, pointer, known ? known_off + static_cast<std::uint32_t>(count) : 0);
         }
+        // direct_mirror: a mirror site unless the host binds this buffer and
+        // forbids the fallback, where no mirror load is emitted at all. A
+        // bound buffer's fallback arm (cb_valid clear) is a mirror load.
+        if (!((as_buffer || ranged) && opt.cb_no_fallback)) mirror_load_site();
         const std::vector<Id> loaded = ranged      ? load_buffer_ranged(in, cb_path, cb_key, offset, count, base)
                                        : as_buffer ? load_buffer_run(cb_path, cb_key, pointer, in.src0, known_off, count, addr)
                                                    : load_u32_run(addr, count);
@@ -2555,21 +2644,22 @@ struct Translator {
         if ((op >= 4 && op <= 7) || (op >= 24 && op <= 31) || (op >= 48 && op < 112)) note_store(in);
         if (op <= 3 || (op >= 8 && op <= 15) || (op >= 48 && op < 112)) note_read(in.srsrc, false, 0);
         auto load_n = [&](int n) {
+            mirror_load_site();
             const BufferAddr ba = buffer_address(in);
             const std::vector<Id> vals = load_u32_run(ba.addr, n);
             for (int k = 0; k < n; ++k) write_v(in.vdata + k, vals[k]);
         };
         auto store_n = [&](int n) {
             if (store_bound(in, n)) return;
+            mirror_store_site();
             const BufferAddr ba = buffer_address(in);
             std::vector<Id> vals;
             for (int k = 0; k < n; ++k) vals.push_back(ld(vgpr_var(in.vdata + k)));
-            exec_guard([&] {
-                for (int k = 0; k < n; ++k) store_u32_at(addr_addc(ba.addr, k * 4), vals[k]);
-            });
+            exec_guard([&] { store_u32_run(ba.addr, vals); });
         };
         switch (op) {
         case 0: case 1: case 2: case 3: {  // buffer_load_format_*: format from V#
+            mirror_load_site();
             const BufferAddr ba = buffer_address(in);
             const Id w3 = read_s(in.srsrc + 3, in);
             const Id dfmt = ubfe(w3, 15, 4), nfmt = ubfe(w3, 12, 3);
@@ -2579,6 +2669,7 @@ struct Translator {
             break;
         }
         case 4: case 5: case 6: case 7: {  // buffer_store_format_*: format from V#
+            mirror_store_site();
             const BufferAddr ba = buffer_address(in);
             const Id w3 = read_s(in.srsrc + 3, in);
             const Id dfmt = ubfe(w3, 15, 4), nfmt = ubfe(w3, 12, 3);
@@ -2590,6 +2681,7 @@ struct Translator {
             break;
         }
         case 8: case 9: case 10: case 11: {  // ubyte/sbyte/ushort/sshort
+            mirror_load_site();
             const BufferAddr ba = buffer_address(in);
             const Id aligned = m.emit(spv::OpBitwiseAnd, t_u64, {ba.addr, m.const_u64(~3ull)});
             const Id shift = shl(m.emit(spv::OpUConvert, t_u32, {m.emit(spv::OpBitwiseAnd, t_u64, {ba.addr, m.const_u64(3)})}), cu(3));
@@ -2607,6 +2699,7 @@ struct Translator {
         case 14: load_n(4); break;
         case 15: load_n(3); break;
         case 24: case 26: {  // byte/short store: only its bytes, atomically (a neighbour's survive)
+            mirror_store_site();
             const BufferAddr ba = buffer_address(in);
             const Id mask = cu(op == 24 ? 0xffu : 0xffffu);
             const Id val = iand(ld(vgpr_var(in.vdata)), mask);
@@ -2636,6 +2729,7 @@ struct Translator {
         case 30: store_n(4); break;
         case 31: store_n(3); break;
         case 50: {  // buffer_atomic_add (returns pre-op value when glc)
+            mirror_atomic_site();
             const BufferAddr ba = buffer_address(in);
             const Id val = ld(vgpr_var(in.vdata));
             Id result_var = m.local_variable(p_fn_u32, c_zero_u);
@@ -3232,9 +3326,12 @@ struct Translator {
             // applies the V#'s select instead, as before.
             std::vector<Id> comps;
             if (!indexed_buffer_load(in, comps)) {
+                mirror_load_site();
                 note_walk(mnemonic(in) + buffer_walk_form(in) + indexed_reject);
                 note_read(in.srsrc, false, 0);
                 comps = format_load(buffer_address(in).addr, in.dfmt, in.nfmt, 4);
+            } else if (!opt.cb_no_fallback) {
+                mirror_load_site();  // the binding's fallback arm reads through the mirror
             }
             if (tbuffer_dst_sel()) {
                 write_swizzled(in.vdata, n, comps, read_s(in.srsrc + 3, in), m.const_bool(in.nfmt == 4 || in.nfmt == 5));
@@ -3244,6 +3341,7 @@ struct Translator {
                 for (int k = 0; k < n; ++k) write_v(in.vdata + k, k < count ? comps[static_cast<std::size_t>(k)] : c_zero_u);
             }
         } else {
+            mirror_store_site();
             note_walk(mnemonic(in) + buffer_walk_form(in));
             note_store(in);
             const BufferAddr ba = buffer_address(in);
@@ -3256,7 +3354,8 @@ struct Translator {
             for (int k = 0; k < n; ++k) vals.push_back(ld(vgpr_var(in.vdata + k)));
             exec_guard([&] {
                 if (bits[0] == 32) {
-                    for (int k = 0; k < n && k < count; ++k) store_u32_at(addr_addc(ba.addr, k * 4), vals[k]);
+                    const int keep = std::min(n, count);
+                    store_u32_run(ba.addr, std::vector<Id>(vals.begin(), vals.begin() + keep));
                 } else if (bits[0] == 16 && in.nfmt == 7) {
                     for (int k = 0; k < n && k < count; k += 2) {
                         const Id a = f(vals[k]);
@@ -4255,8 +4354,9 @@ struct Translator {
             in_workgroup_id = builtin_in(p_in_v3u, spv::BiWorkgroupId, "workgroup_id");
         }
 
-        // Helper: xlate(va) walks the two-level page table.
-        {
+        // Helper: xlate(va) walks the two-level page table. direct_mirror
+        // needs no helper: guest_ptr adds the base loaded once at the entry.
+        if (!opt.direct_mirror) {
             const Id fn_type = m.type_function(t_u64, {t_u64});
             fn_xlate = m.begin_function(t_u64, fn_type);
             const Id param = m.emit(spv::OpFunctionParameter, t_u64, {});
@@ -4364,6 +4464,10 @@ struct Translator {
             m.store(sgpr_var(k), m.load(t_u32, p));
         }
         sym_user_data();
+        // TranslateOptions::direct_mirror: StageParams::l1_table is the
+        // mirror's adjusted device base, loaded once here for every guest
+        // access the shader makes (guest_ptr, load_u32_run, store_u32_run).
+        if (opt.direct_mirror) mirror_base64 = m.load(t_u64, m.access_chain(p_uni_u64, ubo_var, {c_zero_u}));
         Id lds_bytes = 0;
         // gcn::set_oob_count: a vertex, pixel or compute stage with no LDS in a
         // buffer finds the counters where a tessellation stage finds its LDS.
@@ -5155,13 +5259,17 @@ TranslateResult translate(const Program& program, const TranslateOptions& option
     // from the program alone, the same for either translation below.
     const std::uint32_t wave64_needs = options.stage == Stage::Pixel ? pixel_wave64_needs(program, t.spill.reads) : kWave64NotPixel;
     if (again.cb_ssbo_exclude.size() == options.cb_ssbo_exclude.size()) {
-        for (const auto& [why, n] : exclusions) t.res.walks[why] += n;
+        // Under direct_mirror an excluded buffer's loads are mirror sites
+        // (counted in mirror_loads), not walks: walks stays empty of them.
+        if (!options.direct_mirror)
+            for (const auto& [why, n] : exclusions) t.res.walks[why] += n;
         t.res.wave64_needs = wave64_needs;
         return std::move(t.res);
     }
     Translator t2(program, again);
     t2.run();
-    for (const auto& [why, n] : exclusions) t2.res.walks[why] += n;
+    if (!options.direct_mirror)
+        for (const auto& [why, n] : exclusions) t2.res.walks[why] += n;
     t2.res.wave64_needs = wave64_needs;
     return std::move(t2.res);
 }

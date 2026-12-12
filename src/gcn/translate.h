@@ -224,6 +224,22 @@ struct TranslateOptions {
     // storage-buffer reads alone, without the page-table fallback (the walks
     // and the V# loads that only fed them become dead code).
     bool cb_no_fallback = false;
+    // Direct sparse-mirror guest addressing. StageParams::l1_table then holds
+    // the adjusted device base - device_address = l1_table + guest_va (mod
+    // 2^64) - instead of the L1 table's address (same block, same member: the
+    // ABI does not move). The shader loads that base once at entry and reaches
+    // every byte of guest memory at base + guest_va: no two-level walk, no
+    // page-split check, and a run of dwords in one vector load (where the run
+    // is dword-aligned, as every caller already promises leaving loads
+    // Aligned 4). The host proves eligibility before setting this: its sparse
+    // mirror must cover every guest address this shader can touch (the ranges
+    // in TranslateResult::read_buffers / store_buffers, and whatever an
+    // untraced access in untraced_reads / untraced_stores can reach), with the
+    // unmapped guest pages reading as the legacy sink page does. Constant
+    // buffers the host binds (cb_ssbo) keep their bindings and their fallback
+    // rules; only the walks and their fallback arms become mirror accesses.
+    // Off: the page-table walk, exactly as before.
+    bool direct_mirror = false;
     // Track where the running lane's EXEC bit is provably set (it is at entry;
     // mov, and/or, whole-quad mode and save/restore can keep it) and emit plain
     // register writes, unguarded memory writes and no final kill there.
@@ -560,13 +576,16 @@ struct TranslateResult {
     // trace to user data.
     std::vector<ResourcePath> store_buffers;
     std::uint32_t untraced_stores = 0;
-    // The bases the program reads through the page table (the walked loads:
-    // vector memory loads through a V#, typed loads no binding serves, scalar
-    // loads through a V# or a 64-bit pointer): each path once, so the host can
-    // make what they reach GPU-visible before the program runs (window imports,
-    // gpu.cpp host_gpu_dispatch). A pointer's max_dw is the highest dword a
-    // load at a known offset reads past it (0: not known). untraced_reads
-    // counts walked load sites whose base does not trace to user data.
+    // The bases the program reads through the page table (the walked loads -
+    // under direct_mirror, the mirrored ones: vector memory loads through a
+    // V#, typed loads no binding serves, scalar loads through a V# or a
+    // 64-bit pointer): each path once, so the host can make what they reach
+    // GPU-visible before the program runs (window imports, gpu.cpp
+    // host_gpu_dispatch; under direct_mirror, resident in the sparse mirror).
+    // A pointer's max_dw is the highest dword a load at a known offset reads
+    // past it (0: not known). untraced_reads counts those load sites whose
+    // base does not trace to user data, so the host knows what bound it has
+    // on the addresses they can reach.
     struct BufferRead {
         ResourcePath path;
         bool pointer = false;
@@ -577,8 +596,20 @@ struct TranslateResult {
     std::uint32_t untraced_reads = 0;
     std::uint32_t unnormalized_samples = 0;  // MIMG unorm=1: texel coordinates
     // Page-table walks the shader keeps, by reason (a load's instruction and
-    // why it is not a storage-buffer read): sites in the program.
+    // why it is not a storage-buffer read): sites in the program. With
+    // TranslateOptions::direct_mirror no site walks - a converted site is
+    // counted in mirror_loads / mirror_stores / mirror_atomics instead - so
+    // this stays empty, which is part of what the host proves before it may
+    // set direct_mirror (with read_buffers / store_buffers above and
+    // untraced_reads / untraced_stores bounding what the mirror must cover).
     std::map<std::string, std::uint32_t> walks;
+    // TranslateOptions::direct_mirror: this translation was made with it, and
+    // the guest-memory sites it emits through the mirror - scalar and buffer
+    // loads and stores through the page-table path (a constant buffer's SSBO
+    // fallback arm included, its bound arm never), and buffer atomics. Sites
+    // in a program where the option is off stay 0, as does `direct_mirror`.
+    bool direct_mirror = false;
+    std::uint32_t mirror_loads = 0, mirror_stores = 0, mirror_atomics = 0;
     // Vertex-shader interface, for the rect-list geometry shader.
     std::vector<std::uint32_t> vs_params;  // output locations the params are written at
     std::vector<std::uint32_t> ps_inputs;  // pixel stage: the inputs the shader reads (input k at location k without ps_input_map)
@@ -621,9 +652,12 @@ std::vector<PredictedImage> predict_image_dims(const Program& program, const Tra
 // Layout of the per-stage uniform block at binding 0 (std140). Guest virtual
 // addresses translate through a two-level page table in device memory:
 // l1[va >> 32] -> l2 table device address; l2[(va >> 16) & 0xffff] -> device
-// address of that 64 KiB page (unmapped pages point at a sink page).
+// address of that 64 KiB page (unmapped pages point at a sink page). With
+// TranslateOptions::direct_mirror this member instead holds the adjusted
+// device base of the host's sparse mirror (device = l1_table + guest_va) and
+// the shader loads it once; the block's layout is the same either way.
 struct StageParams {
-    std::uint64_t l1_table;       // device address of the 256-entry L1 table
+    std::uint64_t l1_table;       // L1 table device address, or (direct_mirror) the mirror's adjusted base
     std::uint64_t lds_address;    // TranslateOptions::tess_role: the device address of the buffer standing in for LDS
     std::uint32_t user_sgpr[16];  // SPI_SHADER_USER_DATA_*
     std::uint32_t cb_valid;       // bit n: buffers[n] is bound; otherwise the shader walks the page table
