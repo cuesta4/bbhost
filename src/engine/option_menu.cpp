@@ -232,11 +232,9 @@ constexpr std::uint32_t kSystemEnhanceRowId = 110013;
 constexpr std::uint32_t kSystemUpscaleRowId = 110014;
 // PC Upscaling, 125000: frame generation, sharpness, TAA strength (125005),
 // reflection quality (its two entries 125030 Quarter, 125031 Half), character
-// motion (125006; 125041 Precise, 125042 Off), then the two pick
-// lists - Upscaling (125032..125035, TAA 125040) and its quality
-// (125036..125039).
+// motion, then the upscaler, quality and DLSS model lists.
 constexpr std::uint32_t kUpFrameGen = 125000, kUpSharpness = 125001, kUpReflection = 125002, kUpScaler = 125003,
-                        kUpQuality = 125004, kUpTaaStrength = 125005, kUpCharMotion = 125006;
+                        kUpQuality = 125004, kUpTaaStrength = 125005, kUpCharMotion = 125006, kUpDlssPreset = 125007;
 // PC Enhancements, 124000: six toggles, each for the next start (124000
 // was The Old Hunters, part of bbhost since: engine/patch_manifest.cpp).
 constexpr std::uint32_t kEnhMirror = 124001, kEnhRebirth = 124002, kEnhFivePlayers = 124003, kEnhSkillIssue = 124004;
@@ -780,14 +778,16 @@ std::uint8_t g_up_char_motion = 0, g_up_char_motion_last = 0xff;
 // Off, TAA, FSR 3, FSR 4, DLSS: the option's own order (host/options.cpp), TAA's message after the list's.
 const Choice kUpscalers[] = {{0, 125032}, {1, 125040}, {2, 125033}, {3, 125034}, {4, 125035}};
 const Choice kUpscaleQualities[] = {{0, 125036}, {1, 125037}, {2, 125038}, {3, 125039}};  // Performance .. Native AA
+const Choice kDlssPresets[] = {{0, 125043}, {1, 125044}, {2, 125045}, {3, 125046}, {4, 125047}};
+std::int32_t g_up_preset = 0, g_up_preset_last = -1;
 std::int32_t g_up_scaler = 0, g_up_scaler_last = -1;
 std::int32_t g_up_quality = 2, g_up_quality_last = -1;
 // The rows pc_upscale_handler builds: as many as the section's slots
 // (engine/menu_assets.h kPcUpscaleSlots), which the generator makes.
 #if defined(_WIN32)
-constexpr int kUpscaleRows = 7;
+constexpr int kUpscaleRows = 8;
 #else
-constexpr int kUpscaleRows = 6;  // no Frame generation
+constexpr int kUpscaleRows = 7;  // no Frame generation
 #endif
 // Six rows in five slots (Windows, until the section had six) drew Upscaling
 // Quality in the Defaults label's place, with no value and no list to open,
@@ -852,6 +852,7 @@ void seed_upscale() {
     g_up_char_motion = g_up_char_motion_last = static_cast<std::uint8_t>(host_opt_index("char_motion") == 1 ? 1 : 0);
     g_up_scaler = g_up_scaler_last = std::max(0, host_opt_index("upscaler"));
     g_up_quality = g_up_quality_last = std::max(0, host_opt_index("upscale_quality"));
+    g_up_preset = g_up_preset_last = std::max(0, host_opt_index("dlss_preset"));
 }
 
 // PC Upscaling's rows that are not toggles or sliders: a change here goes to
@@ -881,6 +882,7 @@ void push_upscale() {
     g_up_char_motion_last = static_cast<std::uint8_t>(char_motion_last);
     pick("upscaler", g_up_scaler, g_up_scaler_last);
     pick("upscale_quality", g_up_quality, g_up_quality_last);
+    pick("dlss_preset", g_up_preset, g_up_preset_last);
 }
 
 void seed_controls() {
@@ -911,8 +913,7 @@ constexpr int kSectionSlots = 6, kKeysSlots = 8;
 constexpr int kGraphicsSlots = 7;
 // PC Settings has one more too on Windows (Stay Borderless's, after
 // Texture Quality's list took the sixth): engine/menu_assets.h's
-// kPcSettingSlots, which the generator makes; and PC Upscaling (Character
-// Motion's, its seventh on Windows): kPcUpscaleSlots.
+// kPcSettingSlots, which the generator makes. PC Upscaling uses kPcUpscaleSlots.
 
 // The port's rows: its toggles plus the Texture Quality and frame-cap pick
 // lists, and in the graphics section its toggles plus the resolution list.
@@ -1043,9 +1044,7 @@ GUEST_ABI void pc_effects_handler(void* dialog, void* params) {
 }
 
 // PC Upscaling: a toggle (Windows: Frame generation), two sliders and two
-// pairs, then Upscaling and its quality as the two pick lists last (the
-// quality's list opens over the Defaults caption, Upscaling's over the
-// quality's row - as PC Settings' two).
+// pairs, then the three pick lists that can cover the Defaults caption.
 GUEST_ABI void pc_upscale_handler(void* dialog, void* params) {
     host_log("pc-options: PCUpscale opened, dialog=%p params=%p", dialog, params);
     alignas(16) std::uint8_t scratch[0x100]{};
@@ -1069,6 +1068,8 @@ GUEST_ABI void pc_upscale_handler(void* dialog, void* params) {
     add_list_row(dialog, &g_up_quality, kUpQuality, kUpscaleQualities,
                  static_cast<int>(sizeof(kUpscaleQualities) / sizeof(kUpscaleQualities[0])),
                  std::max(0, host_opt_default_index("upscale_quality")));
+    add_list_row(dialog, &g_up_preset, kUpDlssPreset, kDlssPresets, static_cast<int>(std::size(kDlssPresets)),
+                 std::max(0, host_opt_default_index("dlss_preset")));
     log_rows("PCUpscale", dialog, kUpscaleRows, kPcUpscaleSlots);
 }
 
@@ -1441,6 +1442,7 @@ struct DefaultsView {
     std::uint8_t* dialog = nullptr;
     std::uint8_t* pick = nullptr;  // the section's pick-list widget, or none
     std::uint8_t* pick2 = nullptr;  // a second one above it (PC Settings' Texture Quality), or none
+    std::uint8_t* pick3 = nullptr;
     bool hidden = false;
     char16_t first = 0;  // the caption's first character while it is emptied
 };
@@ -1477,7 +1479,7 @@ void keep_defaults_row(std::uint8_t* dialog, int pick_row) {
 void defaults_view_update(std::uint8_t* comp, bool focused) {
     DefaultsView& v = g_defaults_view;
     if (!v.dialog || !v.pick || !focused) return;
-    if ((comp == v.pick + kPickItems || (v.pick2 && comp == v.pick2 + kPickItems)) && !v.hidden) {
+    if ((comp == v.pick + kPickItems || (v.pick2 && comp == v.pick2 + kPickItems) || (v.pick3 && comp == v.pick3 + kPickItems)) && !v.hidden) {
         v.hidden = true;
         v.first = g_defaults_caption[0];
         g_defaults_caption[0] = 0;
@@ -1746,9 +1748,11 @@ GUEST_ABI std::int64_t pc_open_effects(void* root, void* params) {
 }
 GUEST_ABI std::int64_t pc_open_upscale(void* root, void* params) {
     static void* handler = hle_wrap_fn(reinterpret_cast<void*>(&pc_upscale_handler));
-    const std::int64_t dialog = open_named(root, params, kOurUpscaleName, handler, kUpscaleRows - 1);  // the quality
-    // Upscaling's list opens over the Defaults caption too.
-    if (g_defaults_view.dialog && g_defaults_view.pick) g_defaults_view.pick2 = dialog_widget(g_defaults_view.dialog, kUpscaleRows - 2);
+    const std::int64_t dialog = open_named(root, params, kOurUpscaleName, handler, kUpscaleRows - 1);
+    if (g_defaults_view.dialog && g_defaults_view.pick) {
+        g_defaults_view.pick2 = dialog_widget(g_defaults_view.dialog, kUpscaleRows - 2);
+        g_defaults_view.pick3 = dialog_widget(g_defaults_view.dialog, kUpscaleRows - 3);
+    }
     return dialog;
 }
 GUEST_ABI std::int64_t pc_open_controls(void* root, void* params) {

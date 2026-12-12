@@ -964,7 +964,7 @@ bool toggle_row(const char* label, const char* sub, bool* v, const char* tip) {
     return pressed;
 }
 
-bool segmented(const char* id, int* v, const char* const* labels, int n, float width, const char* const* tips, const char* note) {
+bool segmented(const char* id, int* v, const char* const* labels, int n, float width, const char* const* tips, const char* note, bool navigation) {
     const float s = g_scale, h = ImGui::GetFrameHeight();
     if (width <= 0) width = ImGui::GetContentRegionAvail().x;
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -977,21 +977,23 @@ bool segmented(const char* id, int* v, const char* const* labels, int n, float w
     float* at = ImGui::GetStateStorage()->GetFloatRef(ImGui::GetID("##at"), static_cast<float>(*v));
     *at += g_animations ? (static_cast<float>(*v) - *at) * std::min(1.0f, ImGui::GetIO().DeltaTime * 14.0f) : static_cast<float>(*v) - *at;
     const ImVec2 la(p.x + *at * seg + 3 * s, p.y + 3 * s);
-    gradient_rect(dl, la, ImVec2(la.x + seg - 6 * s, p.y + h - 3 * s), kBlue, kViolet, std::max(0.0f, r - 2 * s));
+    if (*v >= 0 && *v < n)
+        gradient_rect(dl, la, ImVec2(la.x + seg - 6 * s, p.y + h - 3 * s), kBlue, kViolet, std::max(0.0f, r - 2 * s));
     bool changed = false;
     for (int i = 0; i < n; ++i) {
         ImGui::SetCursorScreenPos(ImVec2(p.x + static_cast<float>(i) * seg, p.y));
         ImGui::PushID(i);
-        if (ImGui::InvisibleButton("##seg", ImVec2(seg, h)) && *v != i) {
+        if (ImGui::InvisibleButton("##seg", ImVec2(seg, h), navigation ? ImGuiButtonFlags_EnableNav : 0) && *v != i) {
             *v = i;
             changed = true;
         }
         const bool hov = ImGui::IsItemHovered();
+        const bool foc = navigation && ImGui::IsItemFocused();
         if (tips && tips[i]) tooltip_for_item(labels[i], tips[i], note ? note : "");
         ImGui::PopID();
         const ImVec2 ts = ImGui::CalcTextSize(labels[i]);
         dl->AddText(ImVec2(p.x + static_cast<float>(i) * seg + (seg - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f),
-                    c(i == *v || hov ? kText : kTextDim), labels[i]);
+                    c(i == *v || hov || foc ? kText : kTextDim), labels[i]);
     }
     ImGui::PopID();
     ImGui::SetCursorScreenPos(p);

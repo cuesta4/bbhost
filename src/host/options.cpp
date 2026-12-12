@@ -547,10 +547,14 @@ Setting g_set[kSettingCount] = {
     // needs nvngx_dlss 310 or newer): K the
     // transformer model and NVIDIA's own for DLAA, Quality and Balanced, J
     // like it with less ghosting and more flicker, L made for Ultra
-    // Performance, M for Performance.
-    {"dlss_preset", "DLSS preset", {"K", "J", "L", "M"}, 0,
-     "Which of DLSS's models runs. K (recommended): the transformer model, the sharpest. J: like K, a little less "
-     "ghosting, a little more flicker. L: made for the lowest render sizes. M: made for Performance. DLSS only.",
+    // Performance, M for Performance, Automatic NGX's own default per
+    // quality (preset 0). Appended last so a saved K, J, L or M keeps its
+    // meaning and the default stays K.
+    {"dlss_preset", "DLSS model preset", {"K", "J", "L", "M", "Automatic"}, 0,
+     "Which of DLSS's models bbhost asks NGX for, at every DLSS quality. K (recommended): the transformer model, the "
+     "sharpest. J: like K, a little less ghosting, a little more flicker. L: made for the lowest render sizes. M: made "
+     "for Performance. Automatic: NGX picks its default for the render size. It is a hint - a runtime older than "
+     "nvngx_dlss 310 may ignore it. DLSS only. Changes at once.",
      false},
     // RCAS over the upscaler's picture (host/upscale_pass.cpp): FSR 3 and 4
     // through the bridge and DLSS do no sharpening of their own. 0% none, the
@@ -784,10 +788,13 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kResolution},
     {Row::Option, nullptr, kUpscaler},
     {Row::Option, nullptr, kTaaStrength},  // (shown with TAA only: row_hidden)
-    // The preset row (preset_row): for FSR its preset - the Upscaling quality
-    // setting, which has no row of its own - for DLSS that quality and DLSS's
-    // preset, greyed with Upscaling off. The Resolution the upscaler brings the
-    // 3D back to above them, Sharpness over the upscaler's picture below.
+    // The upscaler's quality row (quality_row): FSR's preset (the Upscaling
+    // quality setting) or DLSS's quality, hidden with Upscaling off or on
+    // TAA (row_hidden). DLSS's model preset has its own row right below it,
+    // shown with DLSS only, so the two are never one control. The Resolution
+    // the upscaler brings the 3D back to above them, Sharpness over the
+    // upscaler's picture below.
+    {Row::Option, nullptr, kUpscaleQuality},
     {Row::Option, nullptr, kDlssPreset},
     {Row::Option, nullptr, kSharpness},
     {Row::Option, nullptr, kCharMotion},  // (shown while an upscaler or frame generation takes the motion: row_hidden)
@@ -1585,8 +1592,8 @@ void rebuild_settings() {
         const int u = index_of(kUpscaler);
         h.upscaler = u == 1 ? 4 : u == 2 ? 3 : u == 3 ? 2 : u == 4 ? 1 : 0;  // the menu's TAA, FSR 3, FSR 4, DLSS
         h.upscale_quality = 3 - std::clamp(index_of(kUpscaleQuality), 0, 3);  // the menu runs Performance to Native AA
-        static constexpr int kPresets[] = {11, 10, 12, 13};  // the menu's K, J, L, M
-        h.dlss_preset = kPresets[std::clamp(index_of(kDlssPreset), 0, 3)];
+        static constexpr int kPresets[] = {11, 10, 12, 13, 0};  // the menu's K, J, L, M, Automatic (NGX's default)
+        h.dlss_preset = kPresets[std::clamp(index_of(kDlssPreset), 0, 4)];
         h.sharpness = static_cast<float>(std::clamp(index_of(kSharpness), 0, 100)) / 100.0f;
         h.taa_strength = static_cast<float>(std::clamp(index_of(kTaaStrength), 0, 100)) / 100.0f;
         h.frame_generation = on_of(kFrameGeneration);
@@ -2103,7 +2110,7 @@ void change(int id, int index) {
 // starts says so under its label (the resolution only when it cannot change
 // now).
 // `label` and `note`, when given, stand for the setting's own: one row can
-// show another face (the upscaler's preset row, preset_row).
+// show another face (the upscaler's quality row, quality_row).
 // `names`, when given, are what the choices show in place of the setting's
 // own values (n of them; what is saved stays the value).
 // Each choice's own tooltip, for the rows whose choices need saying apart:
@@ -2139,6 +2146,7 @@ const char* const* value_tips(int id, bool dlss) {
         "J: like K, with a little less ghosting and a little more flicker.",
         "L: made for the lowest render sizes (Ultra Performance).",
         "M: made for Performance.",
+        "Automatic: NGX's default preset for this render size - the driver picks. bbhost only asks (a hint).",
     };
     static const char* const kHdBlurTips[] = {
         "Low: a quarter of the render size each way. The cheapest, the coarsest blur.",
@@ -2375,16 +2383,18 @@ void setting_row(int id, const char* label = nullptr, const char* note = nullptr
     } else if (id == kResolution || id == kMenuTextSize || id == kTextScale) {
         ImGui::SetNextItemWidth(cw);
         ui::combo("##v", &want, id == kResolution ? resolution_labels(s).data() : s.values.data(), n);
-    } else if (n <= 4 || id == kShadowResolution || id == kUpscaler || id == kAnisotropicFiltering) {
-        // Shadow resolution's six sizes and Upscaling's five (Off, TAA, FSR 3,
-        // FSR 4, DLSS - a slider once TAA made five) as buttons too, as wide as
-        // a slider so their names fit.
+    } else if (id == kDlssPreset && !g_setup_page) {
+        static const char* const presets[] = {"Preset K", "Preset J", "Preset L", "Preset M", "Automatic"};
+        ImGui::SetNextItemWidth(cw);
+        ui::combo("##v", &want, presets, n, value_tips(id, true));
+    } else if (n <= 4 || id == kShadowResolution || id == kUpscaler || id == kDlssPreset || id == kAnisotropicFiltering) {
         const char* const* tips = id == kShaders ? kHostShaderModeTips : value_tips(id, names != nullptr);
         const char* const* labels = names ? names : s.values.data();
         // Upscaling: the choices this platform offers, and the one made (host/upscaler.h upscaler_offered).
         const char* up_labels[5];
         const char* up_tips[5];
         int up_of[5], m = n, pick = want;
+        if (id == kDlssPreset) m = 4;  // The setup window keeps its original K/J/L/M buttons.
         if (id == kUpscaler) {
             m = 0;
             for (int v = 0; v < n && m < 5; ++v) {
@@ -2402,7 +2412,8 @@ void setting_row(int id, const char* label = nullptr, const char* note = nullptr
             bw = std::min(std::round(520 * sc), w * 0.62f);
             ImGui::SetCursorScreenPos(ImVec2(p.x + w - bw, p.y));
         }
-        ui::segmented("##v", &pick, labels, m, bw, tips, id == kShaders ? "Applies at the next start." : nullptr);
+        const bool navigation = !g_setup_page && (id == kUpscaler || id == kUpscaleQuality);
+        ui::segmented("##v", &pick, labels, m, bw, tips, id == kShaders ? "Applies at the next start." : nullptr, navigation);
         want = id == kUpscaler ? up_of[std::clamp(pick, 0, m - 1)] : pick;
     } else {
         // A scale: the slider shows the step's own name (+10%, x1.4, 5).
@@ -2574,13 +2585,14 @@ const char* host_options_page_blurb(int page) {
     return page >= 0 && page < host_options_page_count() ? pages()[static_cast<std::size_t>(page)].blurb : "";
 }
 
-// The upscaler's preset row, which shows what the chosen upscaler takes:
-// for FSR 4 and FSR 3 the render size against the Resolution (Native AA,
-// Quality, Balanced, Performance - Upscaling quality, upscale_quality), for
-// DLSS that render size and then DLSS's model (K, J, L, M); with Upscaling
-// off, DLSS's model, greyed. A change of the render size rebuilds the scene at
-// once (engine/render_scale.cpp).
-void preset_row() {
+// The upscaler's quality row, which shows what the chosen upscaler takes for
+// its render size against the Resolution (Native AA, Quality, Balanced,
+// Performance - Upscaling quality, upscale_quality): "FSR preset" for FSR 4
+// and FSR 3, "DLSS quality" for DLSS. DLSS's model preset is its own row
+// below (kDlssPreset, DLSS only), never a second half of this one. A change
+// of the render size rebuilds the scene at once
+// (engine/render_scale.cpp).
+void quality_row() {
     const int u = shown_index(kUpscaler);  // the menu's Off, TAA, FSR 3, FSR 4, DLSS
     // DLSS at the full size is DLAA: its last choice says so.
     static const char* const kDlssQualityNames[4] = {"Performance", "Balanced", "Quality", "DLAA"};
@@ -2599,11 +2611,7 @@ void preset_row() {
         setting_row(kUpscaleQuality, "FSR preset", quality_note("FSR"));
         return;
     }
-    if (u == 4) {
-        setting_row(kUpscaleQuality, "DLSS quality", quality_note("DLSS"), kDlssQualityNames);
-        row_rule();
-    }
-    setting_row(kDlssPreset);
+    if (u == 4) setting_row(kUpscaleQuality, "DLSS quality", quality_note("DLSS"), kDlssQualityNames);
 }
 
 // The plugin that does the anti-aliasing itself (plugin API 27,
@@ -2670,12 +2678,14 @@ const char* anti_alias_note() {
 }
 
 // Rows that only mean something under another setting, left out while it is
-// off: the upscaler's preset with Upscaling off, the motion vectors and
-// Character motion with Upscaling and Frame generation both off, HD motion
-// blur quality with HD motion blur off.
+// off: the upscaler's quality with Upscaling off or on TAA, DLSS's model
+// preset without DLSS, the motion vectors and Character motion with
+// Upscaling and Frame generation both off, HD motion blur quality with HD
+// motion blur off.
 bool row_hidden(int id) {
     if (id == kHdMotionBlurRes) return !reads_on(g_set[kHdMotionBlur], shown_index(kHdMotionBlur));
-    if (id == kDlssPreset) return shown_index(kUpscaler) <= 1;  // (Off, TAA: no preset)
+    if (id == kUpscaleQuality) return shown_index(kUpscaler) <= 1;  // (Off, TAA: no preset or quality)
+    if (id == kDlssPreset) return shown_index(kUpscaler) != 4;      // (DLSS's model: DLSS only)
     if (id == kTaaStrength) return shown_index(kUpscaler) != 1;  // (TAA's alone)
     if (id == kMotionVectors || id == kCharMotion)
         return shown_index(kUpscaler) == 0 && !reads_on(g_set[kFrameGeneration], shown_index(kFrameGeneration));
@@ -2701,7 +2711,9 @@ void host_options_draw_page(int page) {
         first = false;
         const bool greyed = row_greyed(g_rows[r].setting);
         if (greyed) ImGui::BeginDisabled();
-        if (g_rows[r].setting == kDlssPreset) preset_row();
+        if (g_rows[r].setting == kUpscaleQuality) quality_row();
+        else if (g_setup_page && g_rows[r].setting == kDlssPreset)
+            setting_row(kDlssPreset, shown_index(kDlssPreset) == 4 ? "DLSS preset (Automatic)" : "DLSS preset");
         else if (g_rows[r].setting == kUpscaler) setting_row(kUpscaler, nullptr, upscaler_note());
         else if (g_rows[r].setting == kAntiAlias) setting_row(kAntiAlias, nullptr, anti_alias_note());
         else setting_row(g_rows[r].setting);

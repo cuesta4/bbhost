@@ -251,7 +251,11 @@ bool evaluate(VkCommandBuffer cb, const UpscaleCall& c) {
     constexpr int hdr = 1, low_res_mv = 2, inverted = 8, auto_exposure = 64;
     const unsigned flags = hdr | low_res_mv | auto_exposure | (c.depth_inverted ? inverted : 0);
     constexpr int quality[] = {5, 2, 1, 0};  // DLAA, quality, balanced, performance
-    const unsigned preset = c.dlss_preset ? c.dlss_preset : 11;
+    // The preset hint as asked: NGX's number (10 J, 11 K, 12 L, 13 M), or 0
+    // NGX's default (Automatic) passed through as NGX defines it. It stays
+    // part of the key, so any change - DLAA included - makes a new feature
+    // and retires the old one once the GPU is done with it (above).
+    const unsigned preset = c.dlss_preset;
     const std::array<unsigned, 7> key{c.render_w, c.render_h, c.output_w, c.output_h, c.quality, preset, flags};
     const bool create = !n.active.handle || key != n.key;
     if (create) {
@@ -279,7 +283,12 @@ bool evaluate(VkCommandBuffer cb, const UpscaleCall& c) {
         if (n.active.handle) n.retired.push_back(n.active);
         n.active = fresh;
         n.key = key;
-        host_log("dlss: %ux%u -> %ux%u, preset %c", c.render_w, c.render_h, c.output_w, c.output_h, int('A' + preset - 1));
+        // Asked for, not claimed: the hints are NGX's to honor or ignore.
+        if (preset == 0)
+            host_log("dlss: %ux%u -> %ux%u, preset hint: automatic (NGX default)", c.render_w, c.render_h, c.output_w, c.output_h);
+        else
+            host_log("dlss: %ux%u -> %ux%u, preset hint %c", c.render_w, c.render_h, c.output_w, c.output_h,
+                     preset >= 1 && preset <= 26 ? int('A' + preset - 1) : '?');
     }
     n.active.last = n.frame;
     const UpscaleImage* images[]{&c.color, &c.depth, &c.motion, &c.output};

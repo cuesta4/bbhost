@@ -36,13 +36,11 @@ constexpr int kPcSettingSlots = 6;
 
 // System > PC Upscaling's slots (engine/option_menu.cpp's pc_upscale_handler):
 // the movie's PCUpscale section has this many rows, one for each row the
-// handler builds, and the Defaults label below them. On Windows seven - the
-// donor's six and one added, Frame generation's among them; elsewhere six,
-// Frame generation having no row there.
+// handler builds, and the Defaults label below them.
 #if defined(_WIN32)
-constexpr int kPcUpscaleSlots = 7;
+constexpr int kPcUpscaleSlots = 8;
 #else
-constexpr int kPcUpscaleSlots = 6;
+constexpr int kPcUpscaleSlots = 7;
 #endif
 
 // The room the generated bundle leaves in the message the host fills in
