@@ -10,6 +10,7 @@
 #include "engine/menu_pointer.h"
 #include "engine/mouse_camera_step.h"
 #include "engine/option_menu.h"
+#include "engine/pc_menu.h"
 #include "hle/modules.h"
 #include "host/bindings.h"
 #include "host/framegen.h"
@@ -195,6 +196,7 @@ int g_text_result = 0;
 std::atomic<int> g_text_end_key{-1};
 // The same for a controller's button (an SDL_GamepadButton), when one ended it.
 std::atomic<int> g_text_end_button{-1};
+int g_capture_trigger = -1;  // window thread, until the trigger that rebound an action is released
 TextEntry g_entry;  // the text and what the box takes (host/text_entry.h)
 std::string g_text_label = "Enter name";  // what the box over the game asks for
 
@@ -2323,7 +2325,13 @@ void update_pad() {
     static bool was_menu_modal = false;
     const bool menu_closed_now = was_menu_modal && !menu_modal;
     was_menu_modal = menu_modal;
-    if (host_options_open() || ingame_menu_open() || binding || typing || menu_modal) {
+    if (g_capture_trigger >= 0) {
+        const auto axis = static_cast<SDL_GamepadAxis>(g_capture_trigger);
+        bool held = false;
+        for (SDL_Gamepad* pad : g_pads) held |= SDL_GetGamepadAxis(pad, axis) > 8000;
+        if (!held) g_capture_trigger = -1;
+    }
+    if (host_options_open() || ingame_menu_open() || binding || host_pad_capturing() >= 0 || g_capture_trigger >= 0 || typing || menu_modal) {
         p.connected = true;
         g_key_strong.store(false, std::memory_order_relaxed);
         {
@@ -2365,7 +2373,7 @@ void update_pad() {
     const bool native_centred = plugin_panel_native_centred();
     // The buttons the game's dialog moves by reach the game whatever a plugin
     // takes (photo mode takes them all while its camera flies).
-    const std::uint32_t dialog_buttons = plugin_panel_dialog_buttons();
+    const std::uint32_t dialog_buttons = pc_menu::active() ? kPanelPadButtons : plugin_panel_dialog_buttons();
     // A button or key the panel had stays its own until let go: the Circle or
     // Escape that closes it must not then press anything (end photo mode,
     // open the game's menu).
@@ -3005,6 +3013,21 @@ bool host_window_pump() {
     while (SDL_PollEvent(&e)) {
         // F9 and F10 open the menus over the game; while one is open it takes
         // the keys, the mouse and the typing (host/ingame_menu.h).
+        if (pc_menu::active() && host_pad_capturing() >= 0) {
+            if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_ESCAPE) {
+                host_pad_capture_cancel();
+                g_text_end_key.store(SDL_SCANCODE_ESCAPE);
+                continue;
+            }
+            if (const int input = host_pad_input_of_event(e); input >= 0) {
+                if (host_pad_capture_input(input) && host_pad_capturing() < 0) {
+                    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) g_text_end_button.store(e.gbutton.button);
+                    else g_capture_trigger = e.gaxis.axis;
+                    host_options_save_now();
+                }
+                continue;
+            }
+        }
         if (ingame_menu_event(e, pixel_ratio)) continue;
         switch (e.type) {
             case SDL_EVENT_QUIT:

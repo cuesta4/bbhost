@@ -844,7 +844,7 @@ bool g_dirty = false;  // something changed since the last save
 // when it was read, or it was set since (set_index); the rest keep their
 // defaults, the table's or bbhost.toml's. For host_opt_saved, and save's
 // Effect timing.
-std::array<bool, kSettingCount> g_saved{};
+std::array<std::atomic<bool>, kSettingCount> g_saved{};
 
 // What every setting starts with: the table's own indices, taken before
 // anything is loaded over them, then whatever bbhost.toml sets for it - the
@@ -1512,7 +1512,10 @@ HostSettingsStore& settings_store() {
 bool on_of(int id) { return reads_on(g_set[id], g_set[id].index); }
 int index_of(int id) { return g_set[id].index; }
 
+// The game's menu reads on the game thread. Only the window pump writes settings.
+std::array<std::atomic<int>, kSettingCount> g_native_indices{};
 void rebuild_settings() {
+    for (int id = 0; id < kSettingCount; ++id) g_native_indices[id].store(g_set[id].index, std::memory_order_relaxed);
     HostSettings h;
     h.fullscreen = index_of(kWindowMode) != 0;  // Borderless or Fullscreen
     h.stay_borderless = on_of(kStayBorderless);
@@ -2297,12 +2300,13 @@ const char* const kResolutionAspects[] = {
 const std::vector<const char*>& resolution_labels(const Setting& s) {
     static std::vector<std::string> text;
     static std::vector<const char*> labels;
-    if (labels.empty()) {
+    static std::once_flag once;
+    std::call_once(once, [&s] {
         constexpr std::size_t kAspects = sizeof(kResolutionAspects) / sizeof(kResolutionAspects[0]);
         for (std::size_t v = 0; v < s.values.size(); ++v)
             text.push_back(s.values.size() == kAspects ? std::string("(") + kResolutionAspects[v] + ") " + s.values[v] : s.values[v]);
         for (const std::string& t : text) labels.push_back(t.c_str());
-    }
+    });
     return labels;
 }
 
@@ -2810,6 +2814,46 @@ int setting_id(const char* key) {
 
 std::uint64_t host_opt_serial() { return settings_store().now().serial; }
 
+int host_option_rate_limit() { return fg_limit(g_native_indices[kFrameGeneration].load() != 0); }
+
+void host_option_restore(const char* const* keys, int count) {
+    // The tab's keys have static storage. Apply the whole page before writing the profile.
+    host_options_post([keys, count] {
+        for (int i = 0; i < count && keys[i]; ++i) {
+            const int id = setting_id(keys[i]);
+            if (id >= 0 && (g_set[id].index != g_default_index[id] || id == kEffectTiming))
+                set_index(id, g_default_index[id], false);
+        }
+        save();
+    });
+}
+
+HostOptionRow host_option_row(const char* key) {
+    const int id = setting_id(key);
+    if (id < 0) return {};
+    const Setting& s = g_set[id];
+    auto index = [](int i) { return g_native_indices[i].load(std::memory_order_relaxed); };
+    const int u = index(kUpscaler), cur = index(id);
+    const bool disabled = (id == kStayBorderless && index(kWindowMode) != 1) ||
+                          (id == kFrameCapCustomFps && !index(kFrameCapCustom)) ||
+                          (id == kFrameCap && index(kFrameCapCustom)) ||
+                          (id == kSsrQuality && !index(kSsr)) ||
+                          (id == kHdMotionBlurRes && !index(kHdMotionBlur)) ||
+                          (id == kUpscaleQuality && u <= 1) || (id == kDlssPreset && u != 4) ||
+                          (id == kTaaStrength && u != 1) || (id == kCharMotion && !u && !index(kFrameGeneration));
+    const bool restart = s.restart && !(id == kResolution && res_live(cur)) &&
+                         !(id == kFrameCap && frame_rate_live(frame_rate_of(cur, index(kFrameCapCustom), index(kFrameCapCustomFps)))) &&
+                         !(id == kShadowResolution && live_shadows_can(cur));
+    return {s.label, s.note, s.values.data(), static_cast<int>(s.values.size()), cur, disabled, restart};
+}
+
+bool host_option_action_enabled(int which) { return action_idle(which); }
+void host_option_action(int which, const std::string& name, const std::string& code) {
+    host_options_post([which, name, code] {
+        if (action_idle(which)) account_action(which, name, code);
+    });
+}
+
 bool host_opt_default_get(const char* key) {
     const int id = setting_id(key);
     return id >= 0 && reads_on(g_set[id], g_default_index[static_cast<std::size_t>(id)]);
@@ -2835,7 +2879,7 @@ bool host_opt_saved(const char* key) {
 
 HostEffectTimingRow host_effect_timing_row() {
     HostEffectTimingRow r;
-    const int chosen = std::clamp(g_set[kEffectTiming].index, 0, kEffectTimingCount - 1);
+    const int chosen = std::clamp(g_native_indices[kEffectTiming].load(), 0, kEffectTimingCount - 1);
     const EffectTiming t = config_effect_timing(60, kEffectTimingValues[chosen], g_saved[kEffectTiming]);
     const std::string v = t.readable ? t.value : std::string(kEffectTimingDefault);  // one it cannot read runs the default
     r.index = effect_timing_index(v == "60" ? "auto" : v);

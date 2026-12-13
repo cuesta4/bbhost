@@ -578,6 +578,7 @@ void host_bind_capture_begin(int action) {
              kInfo[action].key);
 }
 
+void host_bind_capture_cancel() { g_capture.store(-1, std::memory_order_relaxed); }
 int host_bind_capturing() { return g_capture.load(std::memory_order_relaxed); }
 
 namespace {

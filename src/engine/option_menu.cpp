@@ -1705,7 +1705,7 @@ void confirm_update() {
     resolution_row_redraw();
     deck_row_redraw();
     if (g_confirm_open) {
-        const bool alive = gfx_alive();
+        const bool alive = plugin_dialog::pc_dialog() || gfx_alive();
         if (g_confirm_yes.exchange(false)) {
             g_confirm_open = false;
             g_confirm_answer.store(g_confirm_timed_out.load() ? 2 : 1);
@@ -1714,22 +1714,28 @@ void confirm_update() {
             g_confirm_answer.store(2);
         }
         if (!g_confirm_open) {
+            plugin_dialog::pc_modal(false);
             release_ref(g_confirm_popup);
             g_confirm_popup = 0;
         }
         return;
     }
     const std::uint32_t msg = g_confirm_ask.load();
-    if (!msg || !gfx_alive()) return;
+    if (!msg) return;
+    auto* pc = plugin_dialog::pc_dialog();
+    if (!pc && !gfx_alive()) return;
     // Not over the pick list the change was made in: it closes after its
     // choice is taken, and the question waits for it.
     std::uint64_t depth = 0;
-    std::memcpy(&depth, g_gfx_dialog + 0x40, sizeof(depth));
-    if (depth > g_gfx_base_depth) return;
+    if (!pc) {
+        std::memcpy(&depth, g_gfx_dialog + 0x40, sizeof(depth));
+        if (depth > g_gfx_base_depth) return;
+    }
     g_confirm_ask.store(0);
     g_confirm_yes.store(false);
     g_confirm_timed_out.store(false);
-    if (confirm_push(g_gfx_dialog, msg)) {
+    if (confirm_push(pc ? pc : g_gfx_dialog, msg)) {
+        if (pc) plugin_dialog::pc_modal(true);
         g_confirm_open = true;
         host_log("pc-options: asking over PC Graphics (message %u)", msg);
     } else {
@@ -1922,13 +1928,13 @@ GUEST_ABI void* pc_system_finalize(void* out, void* builder, void* arg3) {
         GuestFunction f(kRowFunctorVTable, opener);
         hle_call_guest<std::int64_t>(guest_fn(kAddCommandRow), builder, c.buf, f.buf, &flag);
     }
-    // PC Enhancements, PC Settings, PC Graphics, PC Upscaling, PC Effects, PC Controls, PC Camera, Key Bindings. The list has five
-    // lines and **scrolls**, with the scroll bar the port's movie gives it, so
-    // rows past the fifth need no slot of their own.
-    for (const auto& r : rows) {
-        Captions c(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(r[0])));
-        GuestFunction f(kRowFunctorVTable, r[1]);
-        hle_call_guest<std::int64_t>(guest_fn(kAddCommandRow), builder, c.buf, f.buf, &flag);
+    // Older custom movies without PlugPage still have the original fixed sections.
+    if (!plugin_dialog::pc_rows(builder)) {
+        for (const auto& r : rows) {
+            Captions c(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(r[0])));
+            GuestFunction f(kRowFunctorVTable, r[1]);
+            hle_call_guest<std::int64_t>(guest_fn(kAddCommandRow), builder, c.buf, f.buf, &flag);
+        }
     }
     // Plugins: the plugins' named menus in the game's own dialog
     // (engine/plugin_dialog.h), while any plugin has one.
@@ -2255,12 +2261,11 @@ void option_menu_install(ElfImage* image) {
     if (!engine_call_site_hook(image, guest(kTitleFinalizeCall), guest(kTitleFinalize), reinterpret_cast<void*>(&title_finalize_hook)))
         host_log("pc-options: the title menu's Quit Game did not go in");
     g_installed = true;
-    host_log("pc-options: System gains %sPC Enhancements, PC Settings, PC Graphics, PC Upscaling, PC Effects, PC Controls, PC Camera and Key Bindings",
-             host_steam_deck() ? "Steam Deck (a Steam Deck), " : "");
+    host_log("pc-options: System gains the PC options");
     plugin_dialog_install();  // the plugins' menu pages, in the same movie
 }
 
-bool option_menu_confirm_possible() { return g_installed && gfx_alive(); }
+bool option_menu_confirm_possible() { return g_installed && (plugin_dialog::pc_dialog() || gfx_alive()); }
 
 void option_menu_confirm_ask(std::uint32_t message) {
     g_confirm_answer.store(0);

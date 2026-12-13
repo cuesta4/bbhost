@@ -1,5 +1,6 @@
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "host/ingame_menu.h"
+#include "engine/pc_menu.h"
 
 #if defined(BBHOST_HAVE_SDL3)
 #include "bbhost_version.h"
@@ -392,6 +393,11 @@ void read_patches(PatchMenu& m) {
 
 // A click on a patch's box: its switch saved, and its bytes in or out now
 // where they can be; the others of its group off first.
+bool patch_fixed(const PatchRow& r, bool known) {
+    return !r.p.error.empty() || !known || (!r.p.option.empty() && !patch_manifest_option_known(r.p.option)) ||
+           (r.p.option.empty() && !bare_key(r.p.name));
+}
+
 void set_patch(PatchMenu& m, PatchRow& r, bool on) {
     if (on && !r.p.group.empty()) {
         for (PatchRow& o : m.rows) {
@@ -407,7 +413,7 @@ void set_patch(PatchMenu& m, PatchRow& r, bool on) {
     const bool now = patch_manifest_set_live(r.p.name, on, &why);
     m.note = patch_display_name(r.p) + (now ? (on ? " is on." : " is off.") : (on ? " turns on" : " turns off") + std::string(" at the next start: ") + why + ".");
     m.note_ok = now;
-    m.note_at = ImGui::GetTime();
+    if (&m == &g_patches) m.note_at = ImGui::GetTime();
 }
 
 void patches_page(PatchMenu& m) {
@@ -492,7 +498,7 @@ void patches_page(PatchMenu& m) {
         const bool hot = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a - ImVec2(6 * s, 0), b);
         if (hot) dl->AddRectFilled(a - ImVec2(6 * s, 0), b, ImGui::GetColorU32(IM_COL32(255, 255, 255, 16)), 7 * s);
         const bool unknown_option = !r.p.option.empty() && !patch_manifest_option_known(r.p.option);
-        const bool fixed = !r.p.error.empty() || !lv.known || unknown_option || (r.p.option.empty() && !bare_key(r.p.name));
+        const bool fixed = patch_fixed(r, lv.known);
         // At the right: why it cannot be switched, or that it changes when the game starts again.
         float right = b.x - 4 * s;
         const float fh = ImGui::GetFrameHeight();
@@ -741,6 +747,37 @@ void panel_event(const SDL_Event& e, float ratio) {
 }
 
 }  // namespace
+
+namespace pc_menu {
+static PatchMenu native;
+
+void read_patches() {
+    native = {};
+    ::read_patches(native);
+}
+
+int patch_count() { return static_cast<int>(native.rows.size()); }
+
+plugin_dialog::Row patch_row(int index) {
+    const PatchRow& r = native.rows[index];
+    const auto live = patch_manifest_live_state(r.p.name);
+    plugin_dialog::Row row;
+    row.label = patch_display_name(r.p);
+    row.help = r.p.error.empty() ? r.p.description : r.p.error;
+    row.grey = patch_fixed(r, live.known);
+    if (row.grey) row.value = "Unavailable";
+    else {
+        row.widget = plugin_dialog::Widget::Toggle;
+        row.on = r.on;
+        if (live.applied != r.on) row.help = "Next start. " + row.help;
+    }
+    return row;
+}
+
+void set_patch_value(int index, bool on) {
+    if (!patch_row(index).grey) set_patch(native, native.rows[index], on);
+}
+}  // namespace pc_menu
 
 bool ingame_menu_open() { return host_options_open(); }
 
@@ -1095,6 +1132,12 @@ void ingame_menu_record(VkCommandBuffer cmd, VkImageView view, VkExtent2D extent
 }
 
 #else  // a build without a window: no menu
+namespace pc_menu {
+void read_patches() {}
+int patch_count() { return 0; }
+plugin_dialog::Row patch_row(int) { return {}; }
+void set_patch_value(int, bool) {}
+}  // namespace pc_menu
 
 bool ingame_menu_open() { return false; }
 bool ingame_menu_event(const SDL_Event&, float) { return false; }
