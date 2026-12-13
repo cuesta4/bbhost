@@ -361,6 +361,27 @@ void motion_params(float (&p)[40], std::uint32_t w, std::uint32_t h, bool prev_o
     }
 }
 
+float g_jitter_speed = 0.f;
+
+// Lantern's DLSS experiment: reproject three points five units ahead using
+// the motion pass's relative view transform. Measure in render pixels.
+float camera_speed(const float (&p)[40]) {
+    float peak2 = 0.f;
+    for (float x : {-0.7f, 0.f, 0.7f}) {
+        const float vx = x * p[0] * 5.f;
+        const auto project = [&](int row) {
+            const float* r = p + 20 + 4 * row;
+            return r[0] * vx + r[2] * 5.f + r[3];
+        };
+        const float z = std::max(project(2), 0.0001f);
+        const float dx = (project(0) / (z * p[16]) - x) * 0.5f * p[18];
+        const float dy = project(1) / (z * p[17]) * 0.5f * p[19];
+        const float d2 = dx * dx + dy * dy;
+        if (std::isfinite(d2)) peak2 = std::max(peak2, d2);
+    }
+    return std::sqrt(peak2);
+}
+
 void record_motion(VkCommandBuffer cb, VkImageView depth_view, VkImageLayout depth_layout, VkImage motion, VkImageView motion_view,
                    std::uint32_t w, std::uint32_t h, bool prev_ok, VkImageView velo, std::uint32_t velo_w, std::uint32_t velo_h,
                    int velo_mode, bool whole, float jx = 0, float jy = 0) {
@@ -376,6 +397,14 @@ void record_motion(VkCommandBuffer cb, VkImageView depth_view, VkImageLayout dep
             p[20 + 4 * j + k] = b[j] * column(0) + b[j + 4] * column(4) + b[j + 8] * column(8);
         }
     }
+    static const bool fade = [] {
+        const char* e = std::getenv("BBHOST_DLSS_JITTER_FADE");
+        return e && *e == '1';
+    }();
+    if (fade && prev_ok && upscaler_method() == 1)
+        g_jitter_speed = std::max(camera_speed(p), 0.85f * g_jitter_speed);
+    else
+        g_jitter_speed = 0.f;
     p[4] = jx;
     p[5] = jy;
     const VkDescriptorSet set = alloc_set_locked(g_motion_set_layout);
@@ -2327,6 +2356,11 @@ bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, flo
         g_cam_noted = false;
     }
     return ran;
+}
+
+float upscale_jitter_amount_locked(int method) {
+    if (g_reset || !g_cam_prev_ok || method != 1) g_jitter_speed = 0.f;
+    return 1.f - std::clamp((g_jitter_speed - 0.25f) / 0.75f, 0.f, 1.f);
 }
 
 bool upscale_pass_hudless_due_locked() { return g_fg_pending != 0; }

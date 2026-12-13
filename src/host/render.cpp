@@ -27299,10 +27299,14 @@ static bool draw_impl(const GpuDraw& d) {
                 // render size (render scale), 1:1 otherwise.
                 RenderScale rs;
                 const bool scaled = render_scale_on(&rs) && scene->width == rs.render_w && scene->height == rs.render_h;
+                const int method = upscaler_method();
                 if (scaled)
-                    upscaler_jitter_sized(upscaler_method(), rs.render_w, rs.output_w, u.frame, &u.jx, &u.jy);
+                    upscaler_jitter_sized(method, rs.render_w, rs.output_w, u.frame, &u.jx, &u.jy);
                 else
-                    upscaler_jitter(upscaler_method(), 0, scene->width, scene->height, u.frame, &u.jx, &u.jy);
+                    upscaler_jitter(method, 0, scene->width, scene->height, u.frame, &u.jx, &u.jy);
+                const float amount = upscale_jitter_amount_locked(method);
+                u.jx *= amount;
+                u.jy *= amount;
                 u.jittered = false;
             }
         }
