@@ -128,6 +128,7 @@ struct GpuDrawInputs {
     // Every field above is set; the draw reads nothing from the
     // register file (a YEBIS token completed from the wrapper's state).
     bool complete = false;
+    bool scaleform_ui = false;  // HAL draws only, excluding gamma and present on the same token path
     // The fields only the draw's programs decide - VTE control,
     // the VS output control, the PS input table and enables, the export mask -
     // hashed once on the recording thread (gx_trace.cpp); 0 when not. The

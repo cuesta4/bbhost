@@ -7447,6 +7447,7 @@ const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id) {
     }
     static thread_local GpuDrawInputs t_sf_in;
     t_sf_in = d.in;
+    t_sf_in.scaleform_ui = d.hal != 0;
     static const bool glitch = [] {
         const char* e = std::getenv("BBHOST_GLITCH");
         return e && e[0] == '1';

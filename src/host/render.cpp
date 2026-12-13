@@ -25099,6 +25099,15 @@ static bool draw_impl(const GpuDraw& d) {
     if (!look_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
     // With no upscaler, the 3D drawn smaller brought up linearly (stretch_samplers).
     if (!stretch_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
+    // Scaleform's point-sampled bitmaps scale with the 1920x1080 stage.
+    if (d.gx && d.gx->scaleform_ui) {
+        for (VkSampler& smp : stage_images[1].samplers) {
+            if (!smp) continue;
+            const VkSampler linear = sampler_linear(smp);
+            if (!linear) return false;  // retry in order when the sampler needs creating
+            smp = linear;
+        }
+    }
     // BBHOST_CAPTURE_DRAW (draw_capture.h): run everything recorded so far
     // before this draw's sets exist, so memory and images hold its inputs.
     const GfxPipeline* const capture_lean = lean_of(pl);
