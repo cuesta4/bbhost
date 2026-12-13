@@ -2078,6 +2078,7 @@ void hud_hide_release_locked();
 // none (no upscale of that size has run, or the picture went back into the
 // scene).
 VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t scene_h);
+VkImageView upscale_dof_depth_locked(std::uint32_t w, std::uint32_t h);
 // The texture LOD bias for the camera's draws while the upscaler runs (the
 // bridge's for its method, quality and output size); 0 otherwise, or with
 // BBHOST_UPSCALE_MIP_BIAS=0.

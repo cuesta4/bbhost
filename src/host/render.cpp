@@ -25074,6 +25074,21 @@ static bool draw_impl(const GpuDraw& d) {
             break;
         }
     }
+    // YEBIS writes the circle of confusion into the resolved scene's alpha.
+    // Only b17 is scene depth. The lens table at b18 is also R32F.
+    if (pl.name == "7d668276+fbe7c4b6" && s.color[0] && g_upscale.ran_flip && upscaler_method() == 1 &&
+        hle_video_flip_count() + 1 - g_upscale.ran_flip <= 1) {
+        const auto& bindings = pl.ps.meta().images;
+        auto& images = stage_images[1].images;
+        for (std::size_t i = 0; i < bindings.size() && i < images.size(); ++i) {
+            if (bindings[i].binding != 17 || !images[i].resolved) continue;
+            if (const VkImageView depth = upscale_dof_depth_locked(s.color[0]->width, s.color[0]->height)) {
+                images[i].view = depth;
+                images[i].slot = 0;
+            }
+            break;
+        }
+    }
     // The upscaler's mip bias: the camera's draws - the G-buffer, the
     // transparency, each with the G-buffer's depth and not a rect list, as the
     // jitter takes them (UpscaleFrame) - sample their textures as at the

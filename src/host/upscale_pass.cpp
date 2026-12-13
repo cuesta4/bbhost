@@ -65,6 +65,7 @@
 #include "host/shaders/camera_motion.spv.h"
 #include "host/shaders/capture_motion_frag.spv.h"
 #include "host/shaders/capture_motion_vert.spv.h"
+#include "host/shaders/dof_depth.spv.h"
 #include "host/shaders/motion_check.spv.h"
 #include "host/shaders/motion_view.spv.h"
 #include "host/shaders/ps1_dither.spv.h"
@@ -943,7 +944,7 @@ bool record_rcas(VkCommandBuffer cb, float sharpness) {
 VkDescriptorSetLayout g_taa_set_layout = VK_NULL_HANDLE;
 VkPipelineLayout g_taa_layout = VK_NULL_HANDLE;
 VkPipeline g_taa_pipeline = VK_NULL_HANDLE;
-VkSampler g_taa_sampler = VK_NULL_HANDLE;  // linear, clamped: the history's Catmull-Rom taps
+VkSampler g_history_sampler = VK_NULL_HANDLE;
 constexpr std::uint32_t kTaaBindings = 11, kTaaPushBytes = 224;
 
 // taa_resolve.comp's bindings: 4 the sampler, 5 6 9 10 written, the rest read.
@@ -953,16 +954,21 @@ VkDescriptorType taa_binding_type(std::uint32_t k) {
                                                  : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 }
 
-bool taa_pipeline_locked() {
-    static bool tried = false;
-    if (tried) return g_taa_pipeline != VK_NULL_HANDLE;
-    tried = true;
+bool history_sampler_locked() {
+    if (g_history_sampler) return true;
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = si.minFilter = VK_FILTER_LINEAR;
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     si.maxLod = 0.0f;
-    if (vkCreateSampler(g.device, &si, nullptr, &g_taa_sampler) != VK_SUCCESS) return false;
+    return vkCreateSampler(g.device, &si, nullptr, &g_history_sampler) == VK_SUCCESS;
+}
+
+bool taa_pipeline_locked() {
+    static bool tried = false;
+    if (tried) return g_taa_pipeline != VK_NULL_HANDLE;
+    tried = true;
+    if (!history_sampler_locked()) return false;
     // The motion pass's constants and TAA's: more than the 128 bytes every
     // device has (256 on AMD's, NVIDIA's and Intel's).
     VkPhysicalDeviceProperties props{};
@@ -1053,7 +1059,7 @@ bool record_taa(VkCommandBuffer cb, const RtImage& scene, VkImageView depth, VkI
         {VK_NULL_HANDLE, no_history ? scene.view : read.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, velo ? velo : scene.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, depth, depth_layout},
-        {g_taa_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
+        {g_history_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
         {VK_NULL_HANDLE, out.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, write.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, glow ? glow->view : scene.view, VK_IMAGE_LAYOUT_GENERAL},
@@ -1284,10 +1290,10 @@ float check_box() {
     return r;
 }
 
-// One of the tests' compute passes over g_output: its pipeline, made at the
+// An output-sized compute pass: its pipeline, made at the
 // first use from `spv` with the bindings `types` (in order) and 32 bytes of
 // push constants.
-struct TestPass {
+struct OutputPass {
     const char* what;
     const std::uint32_t* spv;
     std::size_t spv_bytes;
@@ -1297,13 +1303,13 @@ struct TestPass {
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool tried = false;
 };
-TestPass g_view_pass{"motion view (BBHOST_UPSCALE_SHOW_MOTION)", k_motion_view_spv, sizeof(k_motion_view_spv),
+OutputPass g_view_pass{"motion view (BBHOST_UPSCALE_SHOW_MOTION)", k_motion_view_spv, sizeof(k_motion_view_spv),
                      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}};
-TestPass g_check_pass{"reprojection check (BBHOST_UPSCALE_CHECK)", k_motion_check_spv, sizeof(k_motion_check_spv),
+OutputPass g_check_pass{"reprojection check (BBHOST_UPSCALE_CHECK)", k_motion_check_spv, sizeof(k_motion_check_spv),
                       {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                        VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}};
 
-bool test_pass_locked(TestPass& t) {
+bool output_pipeline_locked(OutputPass& t) {
     if (t.tried) return t.pipeline != VK_NULL_HANDLE;
     t.tried = true;
     std::vector<VkDescriptorSetLayoutBinding> binds;
@@ -1338,22 +1344,23 @@ bool test_pass_locked(TestPass& t) {
     return ok;
 }
 
-// The pass `t` over g_output (its storage image), its other bindings the
+// The pass `t` over dst (its storage image), its other bindings the
 // images `views`, the sampler and a storage buffer `buffer` (a pass with one
 // is not recorded without it); the push constants the output's size, the
 // render size and `k`, `k2`, `k3`, `k4`.
-void record_test_pass(VkCommandBuffer cb, TestPass& t, std::initializer_list<VkImageView> views, float k, float k2 = 0.0f,
-                      float k3 = 0.0f, float k4 = 0.0f, const VkDescriptorBufferInfo* buffer = nullptr) {
-    if (!test_pass_locked(t)) return;
-    if (!buffer && std::find(t.types.begin(), t.types.end(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) != t.types.end()) return;
+bool record_output_pass(VkCommandBuffer cb, OutputPass& t, const OwnImage& dst, VkSampler sampler, std::initializer_list<VkImageView> views,
+                        float k, float k2 = 0.0f, float k3 = 0.0f, float k4 = 0.0f, const VkDescriptorBufferInfo* buffer = nullptr) {
+    if (!output_pipeline_locked(t)) return false;
+    if (!buffer && std::find(t.types.begin(), t.types.end(), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) != t.types.end()) return false;
     const VkDescriptorSet set = alloc_set_locked(t.set_layout);
-    if (!set) return;
-    std::vector<VkDescriptorImageInfo> infos(t.types.size());
-    std::vector<VkWriteDescriptorSet> wr(t.types.size());
+    if (!set) return false;
+    VkDescriptorImageInfo infos[6]{};
+    VkWriteDescriptorSet wr[6]{};
+    if (t.types.size() > std::size(wr)) return false;
     auto view = views.begin();
     for (std::size_t i = 0; i < t.types.size(); ++i) {
-        if (t.types[i] == VK_DESCRIPTOR_TYPE_SAMPLER) infos[i] = {g.dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-        else if (t.types[i] == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) infos[i] = {VK_NULL_HANDLE, g_output.view, VK_IMAGE_LAYOUT_GENERAL};
+        if (t.types[i] == VK_DESCRIPTOR_TYPE_SAMPLER) infos[i] = {sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+        else if (t.types[i] == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) infos[i] = {VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL};
         else infos[i] = {VK_NULL_HANDLE, view != views.end() ? *view++ : VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
         wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         wr[i].dstSet = set;
@@ -1363,14 +1370,44 @@ void record_test_pass(VkCommandBuffer cb, TestPass& t, std::initializer_list<VkI
         if (t.types[i] == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) wr[i].pBufferInfo = buffer;
         else wr[i].pImageInfo = &infos[i];
     }
-    vkUpdateDescriptorSets(g.device, static_cast<std::uint32_t>(wr.size()), wr.data(), 0, nullptr);
+    vkUpdateDescriptorSets(g.device, static_cast<std::uint32_t>(t.types.size()), wr, 0, nullptr);
     const float pc[8] = {static_cast<float>(g_ow), static_cast<float>(g_oh), static_cast<float>(g_w), static_cast<float>(g_h), k, k2, k3, k4};
-    barrier(cb, g_output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+    barrier(cb, dst.image, VK_IMAGE_ASPECT_COLOR_BIT, dst.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, t.pipeline);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, t.layout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cb, t.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
     vkCmdDispatch(cb, (g_ow + 7) / 8, (g_oh + 7) / 8, 1);
+    return true;
+}
+
+OwnImage g_dof_depth[2];
+int g_dof_current = -1;
+
+void record_dof_depth(VkCommandBuffer cb, const UpscaleCall& c) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BBHOST_DLSS_DOF_DEPTH");
+        return !e || *e != '0';
+    }();
+    const int prev = std::exchange(g_dof_current, -1);
+    if (!enabled || c.method != 1 || !g_depth_r32_fresh || !host_settings_ref().depth_of_field ||
+        host_settings_ref().performance_mode || !history_sampler_locked()) return;
+    static OutputPass pass{"DLSS depth for YEBIS DoF", k_dof_depth_spv, sizeof(k_dof_depth_spv),
+                           {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                            VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}};
+    const int next = prev == 0 ? 1 : 0;
+    OwnImage& dst = g_dof_depth[next];
+    if (!dst.view && !make(dst, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, g_ow, g_oh)) {
+        drop(dst);
+        return;
+    }
+    const bool reuse = prev >= 0 && !c.reset;
+    if (!record_output_pass(cb, pass, dst, g_history_sampler, {c.depth.view, c.motion.view, reuse ? g_dof_depth[prev].view : c.depth.view},
+                            c.jitter_x, c.jitter_y, reuse ? 1.f : 0.f, c.motion_scale)) return;
+    barrier(cb, dst.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    dst.initialised = true;
+    g_dof_current = next;
 }
 
 // Whether the frame the check shows had the velocity pass's last-frame
@@ -1460,8 +1497,8 @@ void record_motion_check(VkCommandBuffer cb, RtImage& scene, float gain) {
                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         const VkDescriptorBufferInfo bi{counts.buf, at, kCheckBytes};
-        record_test_pass(cb, g_check_pass, {scene.view, g_prev_scene.view, g_motion.view}, gain, g_check_whole ? 2.0f : 1.0f, check_box(),
-                         std::getenv("BBHOST_UPSCALE_CHECK_OVERLAY") ? 1.0f : 0.0f, &bi);
+        record_output_pass(cb, g_check_pass, g_output, g.dummy_sampler, {scene.view, g_prev_scene.view, g_motion.view},
+                           gain, g_check_whole ? 2.0f : 1.0f, check_box(), std::getenv("BBHOST_UPSCALE_CHECK_OVERLAY") ? 1.0f : 0.0f, &bi);
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -1946,6 +1983,8 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         drop(g_output);
         drop(g_motion);
         drop(g_depth_r32);
+        for (auto& image : g_dof_depth) drop(image);
+        g_dof_current = -1;
         g_depth_r32_fresh = false;
         drop(g_sharp);
         drop(g_embers);
@@ -2207,7 +2246,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         ::run_forget_recorded_locked();
     }
     // (The tests: the motion, or its check, in the picture's place.)
-    if (const float px = show_motion(); px > 0.0f) record_test_pass(cb, g_view_pass, {g_motion.view}, px);
+    if (const float px = show_motion(); px > 0.0f) record_output_pass(cb, g_view_pass, g_output, g.dummy_sampler, {g_motion.view}, px);
     else if (const float gain = check_motion(); gain > 0.0f) record_motion_check(cb, scene, gain);
     barrier(cb, g_output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
@@ -2224,6 +2263,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         picture_p = &g_embers;
     profile_end_locked();
     const OwnImage& picture = *picture_p;
+    record_dof_depth(cb, c);
     g_picture_view = picture.view;
     // The plugins' render hooks on the final picture (plugin API 27): what
     // YEBIS's copy samples, or at the scene's size what goes back into it next.
@@ -2268,6 +2308,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
 bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow) {
     HookFrame hf;
     const bool ran = upscale_locked(scene, depth, jitter_x, jitter_y, glow, hf);
+    if (!ran) g_dof_current = -1;
     if (render_hooks_on()) {
         // Plugin API 27: a frame the path gave up on before its motion, or one
         // with no upscaler and no frame generation, described as drawn and
@@ -2578,6 +2619,10 @@ VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t
     // The image this frame's upscale leaves its picture in: sharpened or not,
     // as the setting is now.
     return g_picture_view ? g_picture_view : g_output.view;
+}
+
+VkImageView upscale_dof_depth_locked(std::uint32_t w, std::uint32_t h) {
+    return g_dof_current >= 0 && w == g_ow && h == g_oh ? g_dof_depth[g_dof_current].view : VK_NULL_HANDLE;
 }
 
 bool upscale_camera_noted() { return g_cam_noted; }
