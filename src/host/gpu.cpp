@@ -4311,8 +4311,7 @@ bool init_locked() {
     }() && props.limits.timestampComputeAndGraphics;
     g.profile_gaps = g.profile && std::getenv("BBHOST_GPU_PROFILE")[0] == '2';
     // =3: a timestamp pair around each render pass, named by its first draw's
-    // pipeline. A barrier ends every pass (BBHOST_PASS_BARRIERS=full, the
-    // default), so a pass's pair is its own GPU time; draws' pairs overlap.
+    // pipeline. Use BBHOST_PASS_BARRIERS=full to time passes without overlap.
     g.profile_passes = g.profile && std::getenv("BBHOST_GPU_PROFILE")[0] == '3';
     // =3, or =1 with BBHOST_GPU_PROFILE_STATS=1: pipeline statistics beside
     // the pairs (gpu_internal.h profile_stats).
@@ -4976,6 +4975,8 @@ bool init_locked() {
         dp.pNext = &drv;
         vkGetPhysicalDeviceProperties2(g.phys, &dp);
         g.driver_id = drv.driverID;
+        const char* barriers = std::getenv("BBHOST_PASS_BARRIERS");
+        g.lazy_barriers = barriers ? std::strcmp(barriers, "lazy") == 0 : g.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
         gcn::set_legacy_mul_select(drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || drv.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE);
         host_log("gpu: legacy multiplies' zero rule as %s", gcn::legacy_mul_plain() ? "nothing (BBHOST_LEGACY_MUL=plain)"
                                                              : gcn::legacy_mul_min_form() ? "min(|a|, |b|) == 0" : "a == 0 || b == 0");

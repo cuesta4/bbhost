@@ -400,6 +400,7 @@ struct Gpu {
     std::uint32_t subgroup_min = 0, subgroup_max = 0;  // VkPhysicalDeviceSubgroupSizeControlProperties
     std::uint32_t subgroup_required_stages = 0;      // ... ::requiredSubgroupSizeStages
     bool shader_objects = false;
+    bool lazy_barriers = false;
     bool has_gpl = false;                 // VK_EXT_graphics_pipeline_library enabled, with fast linking
     bool has_sparse = false;              // sparseBinding + sparseResidencyBuffer on a queue with SPARSE_BINDING
     bool sparse_mirror = false;           // sparse guest mirror features enabled (host/sparse_mirror.h)
@@ -2714,7 +2715,7 @@ bool copy_versions_pending_locked();
 std::string copy_versions_report();  // "" when none were made or refused
 std::string home_copies_report();     // stage 4b.3a(i): "" with BBHOST_GXVK_HOMES off
 bool render_pass_open_locked();
-std::string render_barriers_report();  // "" unless BBHOST_PASS_BARRIERS=lazy
+std::string render_barriers_report();  // empty with full pass barriers
 // Clears the sampled textures a fill covers whole, where no render target took
 // it (textures.cpp); how many.
 int textures_fill_surfaces_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]);

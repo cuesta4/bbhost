@@ -591,7 +591,7 @@ thread_local bool t_segment_follows = false;
 std::atomic<std::uint64_t> g_pass_restarts[2] = {};
 const std::string* g_pass_profile_name = nullptr;  // the profile name of the draw beginning the next pass (BBHOST_GPU_PROFILE=3)
 
-// ---- Lazy pass barriers (BBHOST_PASS_BARRIERS=lazy; off by default) ----
+// ---- Lazy pass barriers (BBHOST_PASS_BARRIERS=lazy; default on NVIDIA) ----
 // Every pass end put a full barrier behind it, attachment writes made visible
 // to everything after: ~45 a frame, ~2.5% of the Steam Deck's GPU frame and up
 // to 7% of the RTX 4070's (priced by leaving them all out). Ended between two
@@ -602,7 +602,7 @@ const std::string* g_pass_profile_name = nullptr;  // the profile name of the dr
 // RTX 4070: 5% less GPU at the seed's spawn; the Deck: no change. The
 // validation layer's synchronization checks find the same hazards either way
 // (3000 flips, the world included; none from passes), 59% of the barriers left out.
-// Off by default: with the targets compressed (BBHOST_RT_DCC) the Deck's world
+// Off by default on the Deck: with the targets compressed (BBHOST_RT_DCC) the world
 // went white in blocks within a minute, and with either alone it did not - a
 // read of a target this tracking does not see (a T# whose base is inside the
 // target rather than at it, or an image bound another way), which the
@@ -613,10 +613,6 @@ struct PassHazards {
     std::unordered_set<std::uint64_t> sampled;  // texture bases sampled since the last barrier
 };
 PassHazards g_hazards;
-const bool g_lazy_barriers = [] {
-    const char* e = std::getenv("BBHOST_PASS_BARRIERS");
-    return e && std::strcmp(e, "lazy") == 0;
-}();
 std::atomic<std::uint64_t> g_barriers_paid{0}, g_barriers_skipped{0}, g_barriers_mid_pass{0};
 
 std::atomic<std::uint64_t> g_rt_created{0}, g_untraced_draws{0}, g_clears{0}, g_rt_copies{0};
@@ -12662,12 +12658,16 @@ void pay_pass_barrier_locked() {
 // A pass ended for the next draw's pass: its barrier owed (lazy pass barriers).
 void end_pass_for_draw_locked() {
     if (!g_pass.active) return;
-    if (!g_lazy_barriers) {
+    if (!g.lazy_barriers) {
         render_end_pass_locked();
         return;
     }
     g_pass.active = false;
     if (DrawCmds* c = DrawCmds::open(); !c || !c->end_rendering(false)) rec().end_rendering(false);
+    if (g_pass.profiled) {
+        profile_end_locked();
+        g_pass.profiled = false;
+    }
     for (int t = 0; t < g_pass.ntargets; ++t) g_hazards.written.insert(g_pass.targets[t]);
     g_hazards.owed = true;
     copy_versions_pass_end_locked();
@@ -15991,7 +15991,7 @@ int copy_elide_refusal(const RtImage& src, const RtImage& dst, std::uint32_t wid
     if (!src.initialised || !src.image) return kErUndrawn;
     if (src.image == dst.image) return kErSame;
     if (hle_video_is_display_buffer(dst.base)) return kErDisplay;
-    if (g_lazy_barriers) return kErBarriers;
+    if (g.lazy_barriers) return kErBarriers;
     if (!textures_images_mode()) return kErNoIds;
     return -1;
 }
@@ -16754,7 +16754,7 @@ void render_pipeline_time_us(std::uint64_t out[5]) {
 bool render_pass_open_locked() { return g_pass.active; }
 
 std::string render_barriers_report() {
-    if (!g_lazy_barriers) return "";
+    if (!g.lazy_barriers) return "";
     char b[200];
     std::snprintf(b, sizeof(b), "pass barriers (lazy): %llu paid, %llu left out, %llu of the paid in the middle of a pass",
                   static_cast<unsigned long long>(g_barriers_paid.load()), static_cast<unsigned long long>(g_barriers_skipped.load()),
@@ -24065,6 +24065,21 @@ static void onepass_faces(const float* f, float out[6][16]) {
     }
 }
 
+// The final glow chain copies a floating-point target, then filters it between
+// two scratch targets. The same copy shader also feeds FXAA from the LDR scene.
+bool skip_glow_copy(const KeyStage& ps, const RtImage& dst) {
+    static std::uint64_t last_target = 0, last_flip = 0;
+    if (ps.images.empty() || !ps.images.front().resolved) return false;
+    const auto* w = ps.images.front().w;
+    const auto format = (w[1] >> 20) & 63;
+    const bool hdr = format == 6 || format == 7 || ((format == 12 || format == 14) && ((w[1] >> 26) & 15) == 7);
+    const auto flip = hle_video_flip_count();
+    const bool next = last_target && last_flip == flip && tsharp_base(w) == last_target;
+    last_target = hdr || next ? dst.base : 0;
+    last_flip = flip;
+    return hdr || next;
+}
+
 void publish_run_targets_locked(const RunTargets& m);  // stage 4b.1b (below)
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
@@ -24757,6 +24772,15 @@ static bool draw_impl(const GpuDraw& d) {
     t_resolve_site = kSiteKey;
     resolve_key_stage(&vs_paths, s.vs_user, gx_stage[0], key_stages[0]);
     resolve_key_stage(ps_paths, s.ps_user, gx_stage[1], key_stages[1]);
+    static const bool final_glow = [] {
+        const char* e = std::getenv("BBHOST_FINAL_GLOW");
+        return e && e[0] == '1';
+    }();
+    if (!final_glow && s.prim == 6 && vs_name == "0b0acf50" && s.color[0] &&
+        (ps_name == "a61e325d" || ps_name == "8c08444c" || ps_name == "f7229091")) {
+        if (run_part_stop(kRunStopOrder)) return false;
+        if (ps_name != "f7229091" || skip_glow_copy(key_stages[1], *s.color[0])) return true;
+    }
     const std::vector<std::pair<std::uint32_t, bool>>& vs_dims = key_stages[0].dims;
     const std::vector<std::pair<std::uint32_t, bool>>& ps_dims = key_stages[1].dims;
     const std::vector<bool>& vs_sampler_modes = key_stages[0].modes;
@@ -27005,7 +27029,7 @@ static bool draw_impl(const GpuDraw& d) {
     // Lazy pass barriers: what this draw samples against the targets written
     // since the last barrier, and noted for the passes after it.
     bool sample_hazard = false;
-    if (g_lazy_barriers) {
+    if (g.lazy_barriers) {
         for (int st = 0; st < 2; ++st) {
             for (const StageImages::Image& im : stage_images[st].images) {
                 if (!im.resolved) continue;
@@ -29660,7 +29684,7 @@ bool host_gpu_splice(std::uint64_t id) {
     if (!g_pass.active || g_pass.key != c.notes.pass_key) return fall(kSwPass);
     // What it samples: no hazard (written since the last barrier), no owed clear.
     const ListNotes& n = c.notes;
-    if (g_lazy_barriers && g_hazards.owed) {
+    if (g.lazy_barriers && g_hazards.owed) {
         for (std::uint32_t k = 0; k < n.nsampled; ++k) {
             if (g_hazards.written.count(n.sampled[k])) return fall(kSwHazard);
         }
@@ -30743,7 +30767,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     if (m.out.reached != sg.reached || std::memcmp(m.out.looked, sg.looked, sizeof(sg.looked)) != 0) return fall(kSfOtherTargets);
     if (!g_pass.active || g_pass.key != sg.pass_key) return fall(kSfPass);
     // What its members sample: no hazard, no owed clear; their views as in order; their sets, homes, arenas.
-    if (g_lazy_barriers && g_hazards.owed) {
+    if (g.lazy_barriers && g_hazards.owed) {
         for (const std::uint64_t b : sg.sampled) {
             if (g_hazards.written.count(b)) return fall(kSfHazard);
         }
