@@ -154,6 +154,7 @@ void hash_options(KeyHasher& h, const gcn::TranslateOptions& o) {
     h.flag(o.link_outputs);
     h.list(o.output_links);
     h.i32(o.debug_ps);
+    if (o.grade_output) h.u32(0x47524144);  // extra 3D lookup on the colour export
     for (std::uint32_t t : o.cs_threads) h.u32(t);
     h.u32(o.max_lds_bytes);
     h.flag(o.fetch != nullptr);  // the program it points at, after the options

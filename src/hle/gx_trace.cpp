@@ -7270,7 +7270,24 @@ void hle_gx_fill_token(std::uint64_t id, const std::uint32_t* ctx) {
     }
 }
 
-void hle_gx_copy_token(std::uint64_t id) {
+bool hle_gx_grading_copy(const GnmGrading& pair, std::uint64_t src, std::uint64_t dst, std::uint64_t bytes, std::uint64_t lut) {
+    if (pair.fill) {
+        std::lock_guard<std::mutex> lk(g_fills_mu);
+        const auto it = g_fills.find(pair.fill);
+        if (it == g_fills.end()) return false;
+        for (const GuestFill& f : it->second) {
+            const auto overlaps = [&](std::uint64_t base, std::uint64_t size) { return f.va < base + size && base < f.va + f.bytes; };
+            if (overlaps(src, bytes) || overlaps(dst, bytes) || overlaps(lut, 65536)) return false;
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_copies_mu);
+    const auto it = g_copies.find(pair.copy);
+    if (it == g_copies.end() || it->second.size() != 1) return false;
+    const GuestCopy& c = it->second.front();
+    return !c.back && src != dst && c.src == src && c.dst == dst && c.bytes >= bytes;
+}
+
+void hle_gx_copy_token(std::uint64_t id, bool consumed) {
     std::vector<GuestCopy> copies;
     {
         std::lock_guard<std::mutex> lk(g_copies_mu);
@@ -7282,6 +7299,7 @@ void hle_gx_copy_token(std::uint64_t id) {
         copies = std::move(it->second);
         g_copies.erase(it);
     }
+    if (consumed) return;
     // BBHOST_COPY_TRACE=<flip>: each token of that flip and the next, with the
     // draw it falls before (BBHOST_DUMP_DRAWS lists the draws), for G9.
     static const long trace_flip = [] {

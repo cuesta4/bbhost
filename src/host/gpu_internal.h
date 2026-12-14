@@ -2375,7 +2375,7 @@ struct KeyStage {
 void resolve_key_stage(const gcn::TranslateResult* paths, const std::uint32_t* stage_user, const GxStageRecords* gx, KeyStage& out);
 // True when `meta`, a pipeline's translation, lists the image and sampler
 // bindings of `paths` in the same order.
-bool key_stage_matches(const gcn::TranslateResult& meta, const gcn::TranslateResult& paths);
+bool key_stage_matches(const gcn::TranslateResult& meta, const gcn::TranslateResult& paths, bool grade = false);
 // `resolved`: the pipeline key's words for these bindings, used instead of
 // resolving them again.
 void prefetch_stage_images(const gcn::TranslateResult& meta, const std::uint32_t* stage_user, StageImages& out,
