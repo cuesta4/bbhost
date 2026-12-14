@@ -283,6 +283,7 @@ struct TranslateOptions {
     static constexpr std::uint8_t kNoLink = 0xff;
     bool link_outputs = false;
     std::vector<std::uint8_t> output_links;
+    bool grade_output = false;               // fuse the following colour grading pass into the MRT0 export
     int debug_ps = 0;                        // 1: PS exports write magenta; 2: exports write the last sampled texel
     std::uint32_t cs_threads[3] = {64, 1, 1};
     // Workgroup memory the device allows. GCN gives each workgroup up to 64 KiB
