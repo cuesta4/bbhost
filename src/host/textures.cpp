@@ -2,6 +2,7 @@
 // stage's user data become Vulkan images (untiled on upload) and samplers.
 // Render targets sampled as textures alias the render target image.
 #include "host/apu_memory.h"
+#include "host/color_grading.h"
 #include "host/copy_census.h"
 #include "host/gpu_internal.h"
 #include "host/heap_compact.h"
@@ -886,6 +887,7 @@ struct TexturePrep {
     std::size_t src_skip = 0;   // ... nor copied into src_copy, which starts at the first level untiled
     std::uint64_t content_hash = 0, exact_hash = 0;
     bool hash_only = false;     // the GPU untiles this upload; the prep only hashes the source
+    bool half_lut = false;
     // Window imports (BBHOST_IMPORT_WINDOWS=1): the tiled bytes copied here as
     // well, the GPU untile's source in place of an import of guest memory.
     std::uint8_t* src_copy = nullptr;
@@ -950,6 +952,16 @@ void run_prep(TexturePrep& p) {
         if (logs.fetch_add(1) < 8) host_log("texture: tiling mode %u not supported yet (%ux%u); uploading zeros", p.tiling, p.width, p.height);
         g_unsupported.fetch_add(1);
         std::memset(p.dst, 0, p.total_dst);
+    }
+    // A 3D upload is one tightly packed region. Keep the guest pitch and
+    // hashes at FP32 and compact only the untiled staging data in place.
+    if (p.half_lut) {
+        for (std::size_t i = 0; i < p.total_dst / sizeof(float); ++i) {
+            float value;
+            std::memcpy(&value, p.dst + i * sizeof(value), sizeof(value));
+            const _Float16 half = static_cast<_Float16>(value);
+            std::memcpy(p.dst + i * sizeof(half), &half, sizeof(half));
+        }
     }
     upload_hashes(p);
 }
@@ -1358,6 +1370,7 @@ std::shared_ptr<TexturePrep> new_prep(const Surface& sf, const std::uint8_t* src
     prep->levels = sf.levels;
     prep->slices = sf.slices;
     prep->esize = sf.esize;
+    prep->half_lut = sf.format == VK_FORMAT_R16G16B16A16_SFLOAT && sf.esize == 16;
     prep->width = sf.width;
     prep->height = sf.height;
     prep->tiling = sf.tiling;
@@ -3482,7 +3495,20 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         dim = 1;
         arrayed = true;
     }
-    const FormatInfo fi = image_format(dfmt, nfmt);
+    FormatInfo fi = image_format(dfmt, nfmt);
+    if (grading_table(w) && !base_level && !last_level) {
+        // Both the formatless compute store and the filtered read use this
+        // image. The guest resource still occupies 16 bytes per texel.
+        static const bool half_lut = [] {
+            const char* e = std::getenv("BBHOST_GRADING_FP16");
+            VkFormatProperties props{};
+            vkGetPhysicalDeviceFormatProperties(g.phys, VK_FORMAT_R16G16B16A16_SFLOAT, &props);
+            constexpr auto need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            return !(e && *e == '0') && (props.optimalTilingFeatures & need) == need;
+        }();
+        if (half_lut) fi.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    }
     bool cube = false;
     // view_type(13) sets arrayed=true and would undo the flatten: that is
     // a040875f "want dim 1, got dim 1 array" on a type-13 T# whose LAST_ARRAY
