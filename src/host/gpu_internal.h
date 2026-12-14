@@ -401,6 +401,7 @@ struct Gpu {
     std::uint32_t subgroup_required_stages = 0;      // ... ::requiredSubgroupSizeStages
     bool shader_objects = false;
     bool lazy_barriers = false;
+    PFN_vkCmdSetFragmentShadingRateKHR set_fragment_rate = nullptr;
     bool has_gpl = false;                 // VK_EXT_graphics_pipeline_library enabled, with fast linking
     bool has_sparse = false;              // sparseBinding + sparseResidencyBuffer on a queue with SPARSE_BINDING
     bool sparse_mirror = false;           // sparse guest mirror features enabled (host/sparse_mirror.h)
@@ -2465,6 +2466,8 @@ VkSampler sampler_nearest(VkSampler base);
 // `base` itself for a depth comparison, one already linear or one not made
 // here. Null in a run part's draw that stopped for it to be made in order.
 VkSampler sampler_linear(VkSampler base);
+// Effects drop anisotropy. Only sprite textures also force linear texel filtering.
+VkSampler sampler_effect(VkSampler base, bool sprite);
 // `base` with anisotropic filtering of at least `level` (2-16, the device's
 // limit at most), made once and kept; `base` itself for a depth comparison,
 // a nearest or unmipmapped sampler, one already that sharp or one not made

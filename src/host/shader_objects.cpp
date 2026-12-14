@@ -218,6 +218,12 @@ void ObjectDraw::bind(VkCommandBuffer cmd) const {
     constexpr VkShaderStageFlagBits stages[] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
                                                VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
     CmdBindShaders(cmd, g.has_tessellation ? 5 : 3, stages, shaders);
+    if (g.set_fragment_rate) {
+        const VkExtent2D size = coarse ? VkExtent2D{2, 2} : VkExtent2D{1, 1};
+        constexpr VkFragmentShadingRateCombinerOpKHR keep[] = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+                                                              VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+        g.set_fragment_rate(cmd, &size, keep);
+    }
     CmdSetVertexInput(cmd, uint32_t(bindings.size()), bindings.data(), uint32_t(attributes.size()), attributes.data());
     vkCmdSetPrimitiveTopology(cmd, topology);
     vkCmdSetPrimitiveRestartEnable(cmd, VK_FALSE);

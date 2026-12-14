@@ -362,6 +362,7 @@ struct GfxPipeline {
     VkPipeline pipeline = VK_NULL_HANDLE;
     std::shared_ptr<const ObjectDraw> objects;
     ShaderStage vs, ps, gs;
+    bool particle = false;
     // A pass of the game's velocity map (the motion blur's) by its pixel
     // shader, for the upscaler's motion (upscale_pass.cpp): the scale its
     // velocity is written with is that shader's constant `velo_dw` (and the
@@ -7566,6 +7567,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                                 bool cb_no_fallback, const VertexInputPlan* vertex_input, bool create = true, bool layout_only = false,
                                 unsigned mirror_stages = 0) {
     pl.name = vs_name + "+" + ps_name;
+    // Point emitters and one-control-point particle patches. Triangle GS draws are cube shadows.
+    pl.particle = (s.gs && s.prim == 1) || ((s.tess_hw || s.domain_level) && !s.tess_hull && s.tess_control_points == 1);
     pl.lean = cb_no_fallback;
     pl.hlsl_salted = false;  // set by each lifted stage keyed with its edited shaders' salt
     const PipelineBuildScope build_scope(pl, create ? "built" : "laid out");
@@ -11484,7 +11487,9 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     // A pipeline with set 4 (a native hull pipeline, a particle LS's constant
     // buffers) is built whole: its layout has a set past the shared ones,
     // which the fragment library a pixel shader shares does not.
-    const bool linked = use_pipeline_library() && pl.layout && !pl.tess_set_layout && !pl.gs_native;
+    // A shared library can also serve full-rate draws. Keep the coarse rate local to this pipeline.
+    const bool coarse = g.set_fragment_rate && pl.particle && pl.ps.module;
+    const bool linked = !coarse && use_pipeline_library() && pl.layout && !pl.tess_set_layout && !pl.gs_native;
     const char* const owner = t_library_owner;
     t_library_owner = pl.name.c_str();
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave{};
@@ -11563,6 +11568,12 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     ri.stencilAttachmentFormat = f.stencil_format;
     VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gpci.pNext = &ri;
+    VkPipelineFragmentShadingRateStateCreateInfoKHR rate{VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR};
+    if (coarse) {
+        rate.fragmentSize = {2, 2};
+        rate.combinerOps[0] = rate.combinerOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+        ri.pNext = &rate;
+    }
     gpci.stageCount = static_cast<std::uint32_t>(stages.size());
     gpci.pStages = stages.data();
     gpci.pVertexInputState = &vi;
@@ -11609,6 +11620,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         if (ok && pl.ps.module) ok = make(2, VK_SHADER_STAGE_FRAGMENT_BIT, 0, pl.ps.meta().spirv);
         if (ok) {
             draw->prepare(f, vi, ia.topology, pl.tess_hw ? ts.patchControlPoints : 0);
+            draw->coarse = coarse;
             pl.objects = std::move(draw);
             pl.raster_discard = f.rasterizer_discard;
             if (content_key && !t_replaying) recipe_note_created(pl, content_key);
@@ -23843,11 +23855,33 @@ bool grading_table(const std::uint32_t* t) {
 // sampler to be made in order.
 // Anisotropic filtering, the setting's level (host/settings.h: 0 the
 // game's own): each pixel-stage sampler of a camera draw (look_camera_draw -
-// the world, its characters, the sky, the effects; not the shadows, the post
+// the world, its characters, the sky; not the shadows, the post
 // chain or the HUD) at least that sharp (sampler_anisotropic, which leaves
 // depth comparisons, nearest and unmipmapped samplers alone). False in a run
 // part's draw that stopped for a sampler to be made in order.
-bool anisotropy_samplers(const DrawState& s, StageImages& si) {
+bool anisotropy_samplers(const DrawState& s, const GfxPipeline& pl, StageImages& si) {
+    static const bool effect_af = [] {
+        const char* e = std::getenv("BBHOST_EFFECT_AF");
+        return e && e[0] == '1';
+    }();
+    // Blended effects write the scene with glow beside it. Only force linear on sprite atlases.
+    const bool effect = s.depth && s.color[0] && s.color[0]->base == g_upscale.scene && s.color[1] && (s.blend[0] & (1u << 30));
+    if (!effect_af && (pl.particle || effect)) {
+        std::uint32_t sprites = 0;
+        for (std::size_t i = 0; i < si.images.size() && i < 32; ++i) {
+            const auto& im = si.images[i];
+            const auto fmt = (im.w[1] >> 20) & 63;
+            if (im.resolved && fmt >= 35 && fmt <= 41) sprites |= 1u << i;
+        }
+        for (std::size_t k = 0; k < si.samplers.size(); ++k) {
+            if (!si.samplers[k]) continue;
+            const auto images = k < pl.ps_sampler_images.size() ? pl.ps_sampler_images[k] : 0;
+            const VkSampler a = sampler_effect(si.samplers[k], images && !(images & ~sprites));
+            if (!a) return false;
+            si.samplers[k] = a;
+        }
+        return true;
+    }
     const int level = host_settings_ref().anisotropy;
     if (level < 2 || !look_camera_draw(s)) return true;
     for (VkSampler& smp : si.samplers) {
@@ -25132,7 +25166,7 @@ static bool draw_impl(const GpuDraw& d) {
     }
     // Anisotropic filtering (Graphics > Anisotropic filtering): the camera's
     // draws' textures, before a plugin's look (nearest wins over it).
-    if (!anisotropy_samplers(s, stage_images[1])) return false;  // a run part's draw: made in order
+    if (!anisotropy_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
     // A plugin's look's samplers (look_samplers): the 3D's textures nearest,
     // the colour grading's tables as its rule says, the 3D brought up nearest.
     if (!look_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order

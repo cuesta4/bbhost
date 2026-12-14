@@ -8,7 +8,7 @@ struct ObjectDraw {
     VkShaderEXT shaders[5]{};  // VS, GS, PS, TCS, TES
     VkPrimitiveTopology topology;
     VkPolygonMode polygon;
-    bool discard, clamp, gl_clip;
+    bool discard, clamp, gl_clip, coarse = false;
     uint32_t patch, colors;
     VkBool32 blend[8]{};
     VkColorBlendEquationEXT equations[8]{};

@@ -4637,9 +4637,9 @@ VkSampler sampler_anisotropic(VkSampler base, int level) {
 }
 
 namespace {
-// sampler_nearest and sampler_linear: `base` with its texel filter changed,
+// Sampler variants: `base` with its texel filter changed,
 // each its own memo and map (a template's statics are per instance).
-template <bool kLinear>
+template <bool kLinear, bool kEffect = false>
 VkSampler sampler_filtered(VkSampler base) {
     if (!base) return base;
     // The answer for this thread's last few, in front of the map (samplers
@@ -4664,19 +4664,18 @@ VkSampler sampler_filtered(VkSampler base) {
         // would take the hardware's four-sample blend away.
         if (rec != g_sampler_records.end() && !rec->second.compareEnable) {
             const VkSamplerCreateInfo& was = rec->second;
-            const bool change = kLinear ? was.magFilter != VK_FILTER_LINEAR || was.minFilter != VK_FILTER_LINEAR
-                                        : was.magFilter != VK_FILTER_NEAREST || was.minFilter != VK_FILTER_NEAREST ||
-                                              was.mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST || was.anisotropyEnable;
-            if (change) {
-                VkSamplerCreateInfo sci = was;
-                if (kLinear) {
-                    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;  // the mip mode and anisotropy as they were
-                } else {
-                    sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
-                    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-                    sci.anisotropyEnable = VK_FALSE;
-                    sci.maxAnisotropy = 1.0f;
-                }
+            VkSamplerCreateInfo sci = was;
+            if (kLinear) sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+            else if (!kEffect) {
+                sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
+                sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            }
+            if (!kLinear || kEffect) {
+                sci.anisotropyEnable = VK_FALSE;
+                sci.maxAnisotropy = 1.0f;
+            }
+            if (sci.magFilter != was.magFilter || sci.minFilter != was.minFilter || sci.mipmapMode != was.mipmapMode ||
+                sci.anisotropyEnable != was.anisotropyEnable) {
                 if (vkCreateSampler(g.device, &sci, nullptr, &out) == VK_SUCCESS)
                     g_sampler_records[out] = sci;
                 else
@@ -4694,6 +4693,9 @@ VkSampler sampler_filtered(VkSampler base) {
 
 VkSampler sampler_nearest(VkSampler base) { return sampler_filtered<false>(base); }
 VkSampler sampler_linear(VkSampler base) { return sampler_filtered<true>(base); }
+VkSampler sampler_effect(VkSampler base, bool sprite) {
+    return sprite ? sampler_filtered<true, true>(base) : sampler_filtered<false, true>(base);
+}
 
 // Stage 4b.1a's reader path (under cache_rw's shared lock): the sampler made
 // for these words, null when it is not made yet.

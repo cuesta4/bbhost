@@ -4352,6 +4352,7 @@ bool init_locked() {
         }
     }
     bool mesh_supported = false;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
     VkPhysicalDevicePresentIdFeaturesKHR present_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, nullptr, VK_FALSE};
     VkPhysicalDevicePresentWaitFeaturesKHR present_wait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, &present_id, VK_FALSE};
 #if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
@@ -4387,6 +4388,23 @@ bool init_locked() {
             has(VK_KHR_PRESENT_ID_EXTENSION_NAME) && has(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
             VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &present_wait, {}};
             vkGetPhysicalDeviceFeatures2(g.phys, &query);
+        }
+        const char* particles = std::getenv("BBHOST_PARTICLE_VRS");
+        if (has(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) && !(particles && *particles == '0')) {
+            VkPhysicalDeviceFragmentShadingRateFeaturesKHR rates{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &rates};
+            vkGetPhysicalDeviceFeatures2(g.phys, &query);
+            const auto get_rates = reinterpret_cast<PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR>(
+                vkGetInstanceProcAddr(g.instance, "vkGetPhysicalDeviceFragmentShadingRatesKHR"));
+            std::uint32_t count = 0;
+            if (rates.pipelineFragmentShadingRate && get_rates && get_rates(g.phys, &count, nullptr) == VK_SUCCESS && count) {
+                std::vector<VkPhysicalDeviceFragmentShadingRateKHR> sizes(count, VkPhysicalDeviceFragmentShadingRateKHR{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR});
+                if (get_rates(g.phys, &count, sizes.data()) == VK_SUCCESS)
+                    for (const auto& rate : sizes)
+                        if (rate.fragmentSize.width == 2 && rate.fragmentSize.height == 2 && (rate.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+                            vrs.pipelineFragmentShadingRate = VK_TRUE;
+            }
         }
         const char* objects = std::getenv("BBHOST_SHADER_OBJECTS");
         if (has(VK_EXT_SHADER_OBJECT_EXTENSION_NAME) && !(objects && *objects == '0')) {
@@ -5029,6 +5047,11 @@ bool init_locked() {
         f2.pNext = &objects;
         dext.push_back(VK_EXT_SHADER_OBJECT_EXTENSION_NAME);
     }
+    if (vrs.pipelineFragmentShadingRate) {
+        vrs.pNext = f2.pNext;
+        f2.pNext = &vrs;
+        dext.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
@@ -5039,6 +5062,12 @@ bool init_locked() {
     VkResult dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
     upscaler_device_done(dr);
     if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    if (dr != VK_SUCCESS && vrs.pipelineFragmentShadingRate) {
+        f2.pNext = vrs.pNext;
+        vrs.pipelineFragmentShadingRate = VK_FALSE;
+        --dci.enabledExtensionCount;
+        dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    }
     if (dr != VK_SUCCESS && g.shader_objects) {
         host_log("gpu: device creation with shader objects failed (%d), retrying without them", int(dr));
         g.shader_objects = false;
@@ -5058,6 +5087,8 @@ bool init_locked() {
         dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
     }
     if (dr == VK_SUCCESS) upscaler_attach(g.instance, g.phys, g.device, kSlots + 2);
+    if (dr == VK_SUCCESS && vrs.pipelineFragmentShadingRate)
+        g.set_fragment_rate = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(vkGetDeviceProcAddr(g.device, "vkCmdSetFragmentShadingRateKHR"));
     if (dr == VK_SUCCESS && fm5.maintenance5)
         g.bind_index2 = reinterpret_cast<PFN_vkCmdBindIndexBuffer2KHR>(vkGetDeviceProcAddr(g.device, "vkCmdBindIndexBuffer2KHR"));
     if (dr == VK_SUCCESS && g.has_push_descriptor) {
@@ -5195,6 +5226,7 @@ bool init_locked() {
     shader_caches_check_build();
     if (g.shader_objects) g.shader_objects = init_shader_objects(pipeline_cache_path());
     host_log("gpu: graphics shader objects %s", g.shader_objects ? "enabled" : "off, using pipelines");
+    host_log("gpu: particle shading %s, pass barriers %s", g.set_fragment_rate ? "2x2" : "1x1", g.lazy_barriers ? "lazy" : "full");
     std::vector<char> cache_data;
     if (const std::string path = pipeline_cache_path(); !path.empty()) {
         std::ifstream in(path, std::ios::binary);
