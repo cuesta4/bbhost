@@ -401,6 +401,7 @@ struct Gpu {
     std::uint32_t subgroup_required_stages = 0;      // ... ::requiredSubgroupSizeStages
     bool shader_objects = false;
     bool lazy_barriers = false;
+    bool particle_vrs = false, lighting_vrs = false;
     PFN_vkCmdSetFragmentShadingRateKHR set_fragment_rate = nullptr;
     bool has_gpl = false;                 // VK_EXT_graphics_pipeline_library enabled, with fast linking
     bool has_sparse = false;              // sparseBinding + sparseResidencyBuffer on a queue with SPARSE_BINDING

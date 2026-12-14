@@ -5802,7 +5802,7 @@ static_assert(sizeof(GfxFixedState) == 184, "a new GfxFixedState field: add it t
 // and the fixed state - where it links from libraries only what the libraries
 // take (depth, stencil, cull and front face are set per draw).
 std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vertex_input,
-                                   bool linked) {
+                                   bool linked, bool coarse) {
     struct Head {
         std::uint64_t vs, ps, vi;
         std::uint32_t linked, gs, topology, polygon, clamp, lean, layout_only, formats_from_params, clip_discard, raster_discard;
@@ -5810,7 +5810,7 @@ std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, co
     h.vs = pl.vs_key;
     h.ps = pl.ps.module ? pl.ps_key : 0;
     h.vi = vertex_input ? vertex_input->hash : 0;
-    h.linked = linked ? 1u : 0u;
+    h.linked = linked ? 1u : coarse ? 2u : 0u;
     h.gs = pl.gs.module ? 1u : 0u;
     h.topology = static_cast<std::uint32_t>(f.topology);
     h.polygon = static_cast<std::uint32_t>(f.polygon_mode);
@@ -11488,7 +11488,9 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     // buffers) is built whole: its layout has a set past the shared ones,
     // which the fragment library a pixel shader shares does not.
     // A shared library can also serve full-rate draws. Keep the coarse rate local to this pipeline.
-    const bool coarse = g.set_fragment_rate && pl.particle && pl.ps.module;
+    // Only the two full-resolution deferred lighting passes. AO and shadow masks keep their own sample grids.
+    const bool lighting = g.lighting_vrs && (pl.name == "8747a367+3fe9e964" || pl.name == "8747a367+d92266b9");
+    const bool coarse = g.set_fragment_rate && pl.ps.module && ((g.particle_vrs && pl.particle) || lighting);
     const bool linked = !coarse && use_pipeline_library() && pl.layout && !pl.tess_set_layout && !pl.gs_native;
     const char* const owner = t_library_owner;
     t_library_owner = pl.name.c_str();
@@ -11507,7 +11509,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     // The pipeline manifest: a pipeline the start built from a recipe is
     // taken as it is; one built here goes into the manifest for the next.
     const std::uint64_t content_key = g_pmanifest.recording.load(std::memory_order_relaxed) && recipe_recordable(s)
-                                          ? pipeline_content_key(pl, s, f, vertex_input, linked)
+                                          ? pipeline_content_key(pl, s, f, vertex_input, linked, coarse)
                                           : 0;
     t_replay_key = t_replaying ? content_key : 0;
     if (content_key && !t_replaying && take_prebuilt(pl, content_key)) {

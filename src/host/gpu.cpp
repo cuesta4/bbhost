@@ -4390,7 +4390,10 @@ bool init_locked() {
             vkGetPhysicalDeviceFeatures2(g.phys, &query);
         }
         const char* particles = std::getenv("BBHOST_PARTICLE_VRS");
-        if (has(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) && !(particles && *particles == '0')) {
+        const char* lighting = std::getenv("BBHOST_LIGHTING_VRS");
+        g.particle_vrs = !(particles && *particles == '0');
+        g.lighting_vrs = !(lighting && *lighting == '0');
+        if (has(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) && (g.particle_vrs || g.lighting_vrs)) {
             VkPhysicalDeviceFragmentShadingRateFeaturesKHR rates{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
             VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &rates};
             vkGetPhysicalDeviceFeatures2(g.phys, &query);
@@ -5226,7 +5229,8 @@ bool init_locked() {
     shader_caches_check_build();
     if (g.shader_objects) g.shader_objects = init_shader_objects(pipeline_cache_path());
     host_log("gpu: graphics shader objects %s", g.shader_objects ? "enabled" : "off, using pipelines");
-    host_log("gpu: particle shading %s, pass barriers %s", g.set_fragment_rate ? "2x2" : "1x1", g.lazy_barriers ? "lazy" : "full");
+    host_log("gpu: particle shading %s, lighting shading %s, pass barriers %s", g.set_fragment_rate && g.particle_vrs ? "2x2" : "1x1",
+             g.set_fragment_rate && g.lighting_vrs ? "2x2" : "1x1", g.lazy_barriers ? "lazy" : "full");
     std::vector<char> cache_data;
     if (const std::string path = pipeline_cache_path(); !path.empty()) {
         std::ifstream in(path, std::ios::binary);
