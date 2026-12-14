@@ -24099,19 +24099,27 @@ static void onepass_faces(const float* f, float out[6][16]) {
     }
 }
 
-// The final glow chain copies a floating-point target, then filters it between
-// two scratch targets. The same copy shader also feeds FXAA from the LDR scene.
-bool skip_glow_copy(const KeyStage& ps, const RtImage& dst) {
-    static std::uint64_t last_target = 0, last_flip = 0;
-    if (ps.images.empty() || !ps.images.front().resolved) return false;
-    const auto* w = ps.images.front().w;
-    const auto format = (w[1] >> 20) & 63;
-    const bool hdr = format == 6 || format == 7 || ((format == 12 || format == 14) && ((w[1] >> 26) & 15) == 7);
+// The point copy feeding FXAA must run. Glow reuses FXAA's input as its
+// first destination, then each copy reads the previous one's target.
+bool skip_glow_copy(const std::uint32_t* w, const RtImage& dst, bool fxaa) {
+    static std::uint64_t scratch = 0, last_target = 0, last_flip = 0;
     const auto flip = hle_video_flip_count();
-    const bool next = last_target && last_flip == flip && tsharp_base(w) == last_target;
-    last_target = hdr || next ? dst.base : 0;
+    if (flip != last_flip) scratch = last_target = 0;
     last_flip = flip;
-    return hdr || next;
+    const auto src = w ? tsharp_base(w) : 0;
+    if (fxaa) {
+        scratch = src;
+        last_target = 0;
+        return false;
+    }
+    // Without FXAA (e.g. DLSS), the first copy still reads the float glow target.
+    const auto word = w ? w[1] : 0;
+    const auto format = (word >> 20) & 63;
+    const bool hdr = format == 6 || format == 7 || ((format == 12 || format == 14) && ((word >> 26) & 15) == 7);
+    const bool skip = hdr || (scratch && dst.base == scratch) || (last_target && src == last_target);
+    scratch = 0;
+    last_target = skip ? dst.base : 0;
+    return skip;
 }
 
 void publish_run_targets_locked(const RunTargets& m);  // stage 4b.1b (below)
@@ -24810,10 +24818,10 @@ static bool draw_impl(const GpuDraw& d) {
         const char* e = std::getenv("BBHOST_FINAL_GLOW");
         return e && e[0] == '1';
     }();
-    if (!final_glow && s.prim == 6 && vs_name == "0b0acf50" && s.color[0] &&
-        (ps_name == "a61e325d" || ps_name == "8c08444c" || ps_name == "f7229091")) {
+    const bool glow_quad = !final_glow && s.prim == 6 && s.color[0] && d.index_count == 4;
+    if (glow_quad && vs_name == "0b0acf50" && (ps_name == "a61e325d" || ps_name == "8c08444c")) {
         if (run_part_stop(kRunStopOrder)) return false;
-        if (ps_name != "f7229091" || skip_glow_copy(key_stages[1], *s.color[0])) return true;
+        return true;
     }
     const std::vector<std::pair<std::uint32_t, bool>>& vs_dims = key_stages[0].dims;
     const std::vector<std::pair<std::uint32_t, bool>>& ps_dims = key_stages[1].dims;
@@ -25070,6 +25078,19 @@ static bool draw_impl(const GpuDraw& d) {
             pl.paths_match[0] = key_stage_matches(pl.vs.meta(), vs_paths);
             pl.paths_match[1] = ps_paths ? key_stage_matches(pl.ps.meta(), *ps_paths) : pl.ps.meta().images.empty() && pl.ps.meta().samplers.empty();
             std::atomic_ref<bool>(pl.paths_checked).store(true, std::memory_order_release);
+        }
+        // Follow the pixel shader's actual binding before prefetch would read a skipped copy's target.
+        if (glow_quad && (pl.name == "0b0acf50+f7229091" || pl.name == "dc609f83+da1faca9")) {
+            if (run_part_stop(kRunStopOrder)) return false;
+            const auto& images = pl.ps.meta().images;
+            const auto& key_images = key_stages[1].images;
+            std::uint32_t words[8]{};
+            const std::uint32_t* w = nullptr;
+            if (pl.paths_match[1] && !key_images.empty() && key_images.front().resolved)
+                w = key_images.front().w;
+            else if (!images.empty() && resolve_binding(images.front().path, s.ps_user, gx_stage[1], 8, words))
+                w = words;
+            if (skip_glow_copy(w, *s.color[0], pl.name == "dc609f83+da1faca9")) return true;
         }
         for (int st = 0; st < 2; ++st) bump(pl.paths_match[st] ? g_prefetch_key_words : g_prefetch_resolved);
         t_resolve_site = kSitePrefetch;
