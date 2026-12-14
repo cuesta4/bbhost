@@ -4392,7 +4392,7 @@ bool init_locked() {
         const char* particles = std::getenv("BBHOST_PARTICLE_VRS");
         const char* lighting = std::getenv("BBHOST_LIGHTING_VRS");
         g.particle_vrs = !(particles && *particles == '0');
-        g.lighting_vrs = !(lighting && *lighting == '0');
+        g.lighting_vrs = lighting && *lighting == '1';  // off: 2x2 lighting visibly degrades the image
         if (has(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) && (g.particle_vrs || g.lighting_vrs)) {
             VkPhysicalDeviceFragmentShadingRateFeaturesKHR rates{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
             VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &rates};
