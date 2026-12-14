@@ -13,6 +13,7 @@
 #include "engine/render_scale.h"
 #include "engine/texture_origin.h"
 #include "host/clip_control.h"
+#include "host/color_grading.h"
 #include "host/copy_census.h"
 #include "host/full_write.h"
 #include "host/gpu_internal.h"
@@ -23820,19 +23821,6 @@ bool scene_3d_target(const DrawState& s) {
         if (b.load(std::memory_order_relaxed) == c->base) return true;
     }
     return false;
-}
-
-// The colour grading's table: each frame the game copies the area's grading
-// texture its draw parameters pick (map/mXX/mXX_cgrading.tpf's 16x256 RGBA8
-// CGrading ones, a 16x16x16 table each) - or blends two - into one 16x16x16
-// R32G32B32A32_FLOAT 3D texture (LutCopy2DTo3DCs / LutBlend2DTo3DCs, which load
-// them with no sampler), made once in the post-effect setup (0x25d38f8), and
-// the grading pass (ScreenSpaceQuadShader + ColorGrading.ppo, 0b0acf50+ed4c7668)
-// samples it. Known by its T#: 3D, 16x16x16, 32_32_32_32 float - nothing else
-// the game draws has that shape.
-bool grading_table(const std::uint32_t* t) {
-    return (t[3] >> 28) == 10 && (t[2] & 0x3fff) == 15 && ((t[2] >> 14) & 0x3fff) == 15 && (t[4] & 0x1fff) == 15 &&
-           ((t[1] >> 20) & 0x3f) == 14 && ((t[1] >> 26) & 0xf) == 7;
 }
 
 // A plugin's look's samplers (host/scene_look.h), the pixel stage's (the
