@@ -1,6 +1,5 @@
 #include "gcn/translate.h"
 
-#include "gcn/color_grading.h"
 #include "gcn/half.h"
 #include "gcn/spirv.h"
 #include "gcn/wave.h"
@@ -1372,12 +1371,10 @@ struct Translator {
     }
 
     // ---- images
-    ImageVar image_for(const Inst& in, bool storage, bool depth, std::uint32_t& dim_out, bool& arrayed_out, bool lut = false) {
+    ImageVar image_for(const Inst& in, bool storage, bool depth, std::uint32_t& dim_out, bool& arrayed_out) {
         ResourcePath path;
         std::string key;
-        if (lut) {
-            key = "grading-lut";
-        } else if (sym_path(in.srsrc, in.r128 ? 4 : 8, path)) {
+        if (sym_path(in.srsrc, in.r128 ? 4 : 8, path)) {
             key = path.str();
         } else {
             error("image T# in s[" + std::to_string(in.srsrc) + "] not traceable to user data");
@@ -1398,9 +1395,7 @@ struct Translator {
         std::uint32_t dim = spv::Dim2D;
         bool arrayed = false;
         std::uint32_t kind = 0;
-        if (lut) {
-            dim = spv::Dim3D;
-        } else if (index < opt.image_dims.size()) {
+        if (index < opt.image_dims.size()) {
             dim = opt.image_dims[index].first & 0xff;
             kind = (opt.image_dims[index].first >> 8) & 3;
             arrayed = opt.image_dims[index].second;
@@ -1463,12 +1458,10 @@ struct Translator {
         return image_vars.back();
     }
     // The sampler binding the instruction's S# is (res.samplers index).
-    std::size_t sampler_for(const Inst& in, bool compare = false, bool lut = false) {
+    std::size_t sampler_for(const Inst& in, bool compare = false) {
         ResourcePath path;
         std::string key;
-        if (lut) {
-            key = "grading-lut";
-        } else if (sym_path(in.ssamp, 4, path)) {
+        if (sym_path(in.ssamp, 4, path)) {
             key = path.str();
         } else {
             error("sampler S# in s[" + std::to_string(in.ssamp) + "] not traceable to user data");
@@ -3980,16 +3973,7 @@ struct Translator {
                 return;
             }
             if (in.dmask == 0xf) {
-                Id color = vec4f(comps[0], comps[1], comps[2], comps[3]);
-                if (opt.grade_output && !in.tgt) {
-                    std::uint32_t dim;
-                    bool arrayed;
-                    const ImageVar img = image_for(in, false, false, dim, arrayed, true);
-                    const Id smp = load_sampler(sampler_for(in, false, true));
-                    const Id lut = m.emit(spv::OpSampledImage, m.type_sampled_image(img.type), {load_image(img), smp});
-                    color = grade_output(m, color, lut, native_rtz);
-                }
-                m.store(var, color);
+                m.store(var, vec4f(comps[0], comps[1], comps[2], comps[3]));
             } else {
                 Id cur = m.load(t_v4f, var);
                 for (int k = 0; k < 4; ++k) {

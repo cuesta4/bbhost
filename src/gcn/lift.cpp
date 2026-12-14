@@ -101,7 +101,6 @@
 // with its reference texel for texel.
 #include "gcn/lift.h"
 
-#include "gcn/color_grading.h"
 #include "gcn/half.h"
 #include "gcn/spirv.h"
 #include "gcn/wave.h"
@@ -4708,13 +4707,7 @@ private:
         }
         const Id var = out_param(in.tgt);
         if (in.dmask == 0xf) {
-            Id color = m.emit(spv::OpCompositeConstruct, t_v4f, comps);
-            if (opt.grade_output && !in.tgt) {
-                Id image;
-                const Id lut = sampled_image(ref.image_at.at(in.offset), ref.sampler_at.at(in.offset), image);
-                color = grade_output(m, color, lut, native_rtz);
-            }
-            m.store(var, color);
+            m.store(var, m.emit(spv::OpCompositeConstruct, t_v4f, comps));
         } else {
             Id cur_v = m.load(t_v4f, var);
             for (std::uint32_t k = 0; k < 4; ++k) {

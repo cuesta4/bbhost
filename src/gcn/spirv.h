@@ -61,8 +61,8 @@ enum Glsl : std::uint32_t {
     GlslCeil = 9, GlslFract = 10, GlslSin = 13, GlslCos = 14, GlslPow = 26, GlslExp = 27, GlslLog = 28,
     GlslExp2 = 29, GlslLog2 = 30, GlslSqrt = 31, GlslInverseSqrt = 32, GlslFMin = 37, GlslUMin = 38,
     GlslSMin = 39, GlslFMax = 40, GlslUMax = 41, GlslSMax = 42, GlslFClamp = 43, GlslUClamp = 44,
-    GlslSClamp = 45, GlslFMix = 46, GlslFma = 50, GlslFrexp = 51, GlslLdexp = 53, GlslPackUnorm4x8 = 55, GlslPackHalf2x16 = 58,
-    GlslUnpackHalf2x16 = 62, GlslUnpackUnorm4x8 = 64, GlslFindILsb = 73, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslNMin = 79,
+    GlslSClamp = 45, GlslFMix = 46, GlslFma = 50, GlslFrexp = 51, GlslLdexp = 53, GlslPackHalf2x16 = 58,
+    GlslUnpackHalf2x16 = 62, GlslFindILsb = 73, GlslFindSMsb = 74, GlslFindUMsb = 75, GlslNMin = 79,
     GlslNMax = 80, GlslNClamp = 81,
 };
 
