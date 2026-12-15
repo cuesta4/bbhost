@@ -11677,10 +11677,11 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
             pl.fx_write_targets = 0;
             pl.fx_writes_scene_alpha = false;
             pl.fx_alpha_eq = 0;
-            // Eligible blended particle draws get a 2x2 premultiplied-accumulation ObjectDraw
-            // targeting private RGBA16F fields; cutouts (discard), depth/stencil writers, and
+            // Eligible blended non-depth-writing pipelines get a 2x2 premultiplied-accumulation
+            // ObjectDraw targeting private RGBA16F fields (used by particles and soft-particle
+            // ribbons joining an open fx batch); cutouts (discard), depth/stencil writers, and
             // unsupported blend modes stay at 1x1 on `pl.objects`.
-            if (g.set_fragment_rate && g.particle_vrs && pl.particle && pl.ps.module && !f.rasterizer_discard && !f.depth_write &&
+            if (g.set_fragment_rate && g.particle_vrs && pl.ps.module && !f.rasterizer_discard && !f.depth_write &&
                 !(s.gx_blend && s.gx_blend->alpha_to_coverage) && !pl.clip_discard && pl.ps.meta().store_buffers.empty() &&
                 !pl.ps.meta().untraced_stores && !f.blends.empty() && f.blends.size() <= 2 &&
                 !spirv_ps_discards_or_writes_depth(pl.ps.meta().spirv)) {
@@ -12829,11 +12830,12 @@ void end_pass_for_draw_locked() {
     copy_versions_pass_end_locked();
 }
 
+constexpr std::uint64_t kFxPassSalt = 0x5652534658323201ull;
+
 // `hazard`: the draw samples a target written since the last barrier (lazy
 // pass barriers), so the barrier is paid before it, inside a pass or not.
 // Returns true if the active pass is rendering into the filtered particle VRS fields.
 bool begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false, bool want_fx = false, bool reverse_z = true) {
-    constexpr std::uint64_t kFxPassSalt = 0x5652534658323201ull;
     const std::uint64_t eff_key = want_fx ? (key ^ kFxPassSalt) : key;
     // (Stage 4b.2 without maintenance7: a pass begun for a segment's secondary command buffers holds no draw of
     // the command processor's - it ends here and begins again, its attachments loaded.)
@@ -12966,7 +12968,7 @@ bool begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false, bool
         if (particle_vrs::begin_locked(bi, field_views)) {
             for (std::uint32_t i = 0; i < bi.target_count; ++i) {
                 colors[i].imageView = field_views[i];
-                colors[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                colors[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                 colors[i].clearValue = {};
                 colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -25424,18 +25426,20 @@ static bool draw_impl(const GpuDraw& d) {
     // Anisotropic filtering (Graphics > Anisotropic filtering): the camera's
     // draws' textures, before a plugin's look (nearest wins over it).
     if (!anisotropy_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
-    // Filtered 2x2 particle VRS: build a 2x2 farthest-depth copy of the scene
-    // depth snapshot (so shared linear samplers cannot average foreground
+    // Filtered 2x2 particle VRS: build a half-res 2x2 farthest-depth copy of the
+    // scene depth snapshot (so shared linear samplers cannot average foreground
     // character/foliage depths into background fog blocks) and apply -1.0 mip
-    // bias on sprite samplers (including shared sprite+depth samplers, since
-    // the 1-mip depth copy is unaffected by mip bias).
-    bool fx_target_ok = g.shader_objects && g.set_fragment_rate && g.particle_vrs && pl.particle && !t_run_draw && s.depth &&
-                        s.color[0] && g_upscale.scene && s.color[0]->base == g_upscale.scene && !s.rect && s.pass_layers == 1 &&
-                        !s.color[2] && !s.color[3] && !s.color[4] && !s.color[5] && !s.color[6] && !s.color[7] &&
-                        s.color_layer[0] == 0 && (!s.color[1] || s.color_layer[1] == 0) && s.depth_layer == 0 &&
-                        !(s.color[0]->view_clear && s.color[0]->view_clear_load) &&
-                        !(s.color[1] && s.color[1]->view_clear && s.color[1]->view_clear_load) &&
-                        !(s.depth->view_clear && s.depth->view_clear_load);
+    // bias on sprite samplers. Soft-particle ribbons/trails (non-pl.particle draws
+    // binding depth_snapshot) also join an already-open fx batch to avoid splitting it.
+    const bool fx_pass_eligible = g.shader_objects && g.set_fragment_rate && g.particle_vrs && !t_run_draw && s.depth && s.color[0] &&
+                                  g_upscale.scene && s.color[0]->base == g_upscale.scene && !s.rect && s.pass_layers == 1 && !s.color[2] &&
+                                  !s.color[3] && !s.color[4] && !s.color[5] && !s.color[6] && !s.color[7] && s.color_layer[0] == 0 &&
+                                  (!s.color[1] || s.color_layer[1] == 0) && s.depth_layer == 0 &&
+                                  !(s.color[0]->view_clear && s.color[0]->view_clear_load) &&
+                                  !(s.color[1] && s.color[1]->view_clear && s.color[1]->view_clear_load) &&
+                                  !(s.depth->view_clear && s.depth->view_clear_load);
+    const bool fx_can_join = fx_pass_eligible && !pl.particle && g_pass.active && g_pass.fx && g_pass.key == (pass_key(s) ^ kFxPassSalt);
+    bool fx_target_ok = fx_pass_eligible && (pl.particle || fx_can_join);
     static bool g_last_fx_reverse_z = true;
     bool fx_reverse_z = g_last_fx_reverse_z;
     if (fx_target_ok) {
@@ -25473,7 +25477,7 @@ static bool draw_impl(const GpuDraw& d) {
                     }
                 }
             }
-            if (samples_scene_copy) {
+            if (samples_scene_copy || (fx_can_join && !n_depth_snaps)) {
                 fx_target_ok = false;
             } else {
                 if (n_depth_snaps) {
@@ -25503,6 +25507,8 @@ static bool draw_impl(const GpuDraw& d) {
                     }
                 }
             }
+        } else if (fx_can_join) {
+            fx_target_ok = false;
         }
     }
     // A plugin's look's samplers (look_samplers): the 3D's textures nearest,
@@ -27865,7 +27871,7 @@ static bool draw_impl(const GpuDraw& d) {
         const bool want_fx = fx_target_ok && !capture && ready(*bind_pl) && bind_pl->fx_objects != nullptr;
         g_pass_profile_name = &bind_pl->profile_name;
         use_fx = begin_pass(s, pass_key(s), sample_hazard, want_fx, fx_reverse_z);
-        if (!use_fx && fx_target_ok && ready(*bind_pl)) particle_vrs::note_fallback_locked();
+        if (!use_fx && fx_target_ok && pl.particle && ready(*bind_pl)) particle_vrs::note_fallback_locked();
         if (feedback_census_on()) note_feedback_loops(s, stage_images, 2, bind_pl->name);
         if (copy_census::on()) census_draw_locked(s, stage_images, pl.name, *bind_pl, d, use_vertex_input ? &vertex_input : nullptr);
     }

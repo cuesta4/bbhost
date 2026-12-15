@@ -34,7 +34,8 @@ struct CoarseDepth {
 };
 
 struct DepthCoarsePush {
-    std::uint32_t width, height, reverse_z, pad;
+    float inv_src[2];
+    std::uint32_t half_w, half_h, reverse_z, pad;
 };
 
 struct ResolvePush {
@@ -121,9 +122,12 @@ void log_stats(const char* tag) {
     }
 }
 
+bool ensure_init_locked();
+
 bool ensure_depth_init_locked() {
     if (g_depth_init_tried) return g_depth_init_ok;
     g_depth_init_tried = true;
+    if (!ensure_init_locked()) return false;
     const VkDescriptorSetLayoutBinding binds[3] = {
         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -344,14 +348,15 @@ bool begin_locked(const BeginInfo& info, VkImageView field_views[2]) {
         field_views[i] = pair.img[i].view;
     }
 
-    // Discard prior contents (after the previous resolve sampled them) and ready for LOAD_OP_CLEAR.
+    // Discard prior contents (after the previous resolve sampled them) and transition to
+    // COLOR_ATTACHMENT_OPTIMAL so LOAD_OP_CLEAR uses GPU fast-clear / DCC compression.
     VkImageMemoryBarrier barriers[2]{};
     for (std::uint32_t i = 0; i < info.target_count; ++i) {
         barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        barriers[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barriers[i].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         barriers[i].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         barriers[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        barriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barriers[i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barriers[i].image = pair.img[i].image;
@@ -408,11 +413,14 @@ void note_draw_locked(const VkRect2D& scissor, std::uint8_t write_targets, bool 
 void note_fallback_locked() { g_stats.fallback_draws.fetch_add(1, std::memory_order_relaxed); }
 
 VkImageView coarse_depth_view_locked(const RtImage& snap, bool reverse_z, void (*prepare_dispatch)()) {
-    if (!snap.image || !snap.view || !snap.width || !snap.height || snap.format != VK_FORMAT_R32_SFLOAT) return VK_NULL_HANDLE;
+    if (!snap.image || !snap.view || snap.width < 2 || snap.height < 2 || (snap.width & 1u) || (snap.height & 1u) ||
+        snap.format != VK_FORMAT_R32_SFLOAT)
+        return VK_NULL_HANDLE;
     if (!ensure_depth_init_locked()) return VK_NULL_HANDLE;
     g_stats.last_reverse_z.store(reverse_z ? 1u : 0u, std::memory_order_relaxed);
 
-    const std::uint64_t key = static_cast<std::uint64_t>(snap.width) | (static_cast<std::uint64_t>(snap.height) << 32);
+    const std::uint32_t hw = snap.width / 2u, hh = snap.height / 2u;
+    const std::uint64_t key = static_cast<std::uint64_t>(hw) | (static_cast<std::uint64_t>(hh) << 32);
     CoarseDepth& cd = g_coarse_depths[key];
     if (cd.view && cd.initialised && cd.src_base == snap.base && cd.src_write == snap.last_write && cd.reverse_z == reverse_z) {
         g_stats.coarse_depth_reads.fetch_add(1, std::memory_order_relaxed);
@@ -422,7 +430,7 @@ VkImageView coarse_depth_view_locked(const RtImage& snap, bool reverse_z, void (
         VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ici.imageType = VK_IMAGE_TYPE_2D;
         ici.format = VK_FORMAT_R32_SFLOAT;
-        ici.extent = {snap.width, snap.height, 1};
+        ici.extent = {hw, hh, 1};
         ici.mipLevels = 1;
         ici.arrayLayers = 1;
         ici.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -458,7 +466,7 @@ VkImageView coarse_depth_view_locked(const RtImage& snap, bool reverse_z, void (
     const VkDescriptorSet set = alloc_set_locked(g_depth_set_layout);
     if (!set) return VK_NULL_HANDLE;
     const VkDescriptorImageInfo src_info{VK_NULL_HANDLE, snap.view, VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo smp_info{g.dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    const VkDescriptorImageInfo smp_info{g_linear_clamp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     const VkDescriptorImageInfo dst_info{VK_NULL_HANDLE, cd.view, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w[3]{};
     for (std::uint32_t k = 0; k < 3; ++k) {
@@ -476,23 +484,24 @@ VkImageView coarse_depth_view_locked(const RtImage& snap, bool reverse_z, void (
     vkUpdateDescriptorSets(g.device, 3, w, 0, nullptr);
 
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     VkImageMemoryBarrier pre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    pre.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     pre.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     pre.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     pre.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     pre.srcQueueFamilyIndex = pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     pre.image = cd.image;
     pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 1, &pre);
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 1, &pre);
 
-    const DepthCoarsePush push{snap.width, snap.height, reverse_z ? 1u : 0u, 0u};
+    const DepthCoarsePush push{{1.0f / static_cast<float>(snap.width), 1.0f / static_cast<float>(snap.height)}, hw, hh, reverse_z ? 1u : 0u, 0u};
     rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, g_depth_pipe);
     rec().bind_sets(VK_PIPELINE_BIND_POINT_COMPUTE, g_depth_pipe_layout, 0, 1, &set);
     rec().push_constants(g_depth_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    rec().dispatch(((snap.width + 1u) / 2u + 7u) / 8u, ((snap.height + 1u) / 2u + 7u) / 8u, 1u);
+    rec().dispatch((hw + 7u) / 8u, (hh + 7u) / 8u, 1u);
 
     VkImageMemoryBarrier post{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     post.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -525,14 +534,15 @@ std::uint32_t resolve_locked(bool end_barrier, std::uint64_t written_bases[2], s
     const VkPipeline pipe = get_resolve_pipeline_locked(b.target_fmt[0], resolve_count == 2 ? b.target_fmt[1] : VK_FORMAT_UNDEFINED);
     if (!pipe) return 0;
 
-    // Make the coarse field writes visible to the 1x1 resolve fragment shader.
+    // Make the coarse field writes visible and transition to SHADER_READ_ONLY_OPTIMAL
+    // so the resolve pass keeps DCC compression and zero-clear fast-path reads.
     VkImageMemoryBarrier barriers[2]{};
     for (std::uint32_t i = 0; i < resolve_count; ++i) {
         barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         barriers[i].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         barriers[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        barriers[i].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        barriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barriers[i].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        barriers[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barriers[i].image = b.field_img[i];
@@ -555,9 +565,9 @@ std::uint32_t resolve_locked(bool end_barrier, std::uint64_t written_bases[2], s
     if (!set) return 0;
 
     const VkDescriptorImageInfo infos[4] = {
-        {VK_NULL_HANDLE, b.field_view[0], VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, resolve_count == 2 ? b.field_view[1] : b.field_view[0], VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, use_depth ? b.depth_view : b.field_view[0], use_depth ? depth_layout : VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, b.field_view[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {VK_NULL_HANDLE, resolve_count == 2 ? b.field_view[1] : b.field_view[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {VK_NULL_HANDLE, use_depth ? b.depth_view : b.field_view[0], use_depth ? depth_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {g_linear_clamp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
     };
     VkWriteDescriptorSet writes[4]{};
