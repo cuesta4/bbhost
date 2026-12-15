@@ -368,9 +368,10 @@ Setting g_set[kSettingCount] = {
      "How far out the right stick counts as pushed all the way: lower turns the camera at full speed sooner. "
      "100% is the stick's own edge.", false},
     // The post-processing switches. They follow their settings live
-    // (engine/graphics_patch.cpp, host/shader_patch.h).
-    {"ssao", "Ambient occlusion", {"Off", "On"}, 1,
-     "Screen-space ambient occlusion. Off is faster.", false},
+    // (engine/graphics_patch.cpp, host/shader_patch.h, host/ssao_denoise.cpp).
+    {"ssao", "Ambient occlusion", {"Off", "SSAO", "GTAO"}, 2,
+     "Screen-space ambient occlusion: Off (fastest), SSAO (game's own pass with denoiser), or GTAO (horizon-based AO). Runs at internal resolution with upscalers and half resolution natively. Changes at once.",
+     false},
     // Not a byte patch: the blur shader passes every pixel through
     // (host/shader_patch.h).
     {"motion_blur", "Motion blur", {"Off", "On"}, 1,
@@ -1567,7 +1568,8 @@ void rebuild_settings() {
     h.stick_outer[0] = static_cast<float>(50 + std::max(index_of(kLeftStickOuter), 0)) / 100.0f;
     h.stick_inner[1] = static_cast<float>(std::max(index_of(kRightStickInner), 0)) / 100.0f;
     h.stick_outer[1] = static_cast<float>(50 + std::max(index_of(kRightStickOuter), 0)) / 100.0f;
-    h.ssao = on_of(kSsao);
+    h.ao_mode = std::clamp(index_of(kSsao), 0, 2);
+    h.ssao = h.ao_mode != 0;
     h.motion_blur = on_of(kMotionBlur);
     h.anti_alias = on_of(kAntiAlias);
     h.depth_of_field = on_of(kDepthOfField);
@@ -1825,6 +1827,8 @@ void host_options_load() {
             }
             // HD motion blur quality's were Quarter, Half and Full until 2026-11-05.
             if (key == "hd_motion_blur_res") val = val == "Quarter" ? "Low" : val == "Half" ? "Medium" : val == "Full" ? "High" : val;
+            // Ambient occlusion was Off/On until GTAO was added as a choice.
+            if (key == "ssao" && val == "On") val = "GTAO";
             // Texture quality's entries were 1.0x, 0.5x and 0.25x until 2026-11-05.
             if (key == "texture_quality") val = val == "1.0x" ? "High" : val == "0.5x" ? "Medium" : val == "0.25x" ? "Low" : val;
             // Display-Limited was called Uncapped until 2026-10-28.
@@ -1949,9 +1953,13 @@ void host_options_load() {
     if (const char* e = std::getenv("BBHOST_MOUSE_MENU"); e && e[0]) {
         g_set[kMouseMenu].index = e[0] == '0' ? 0 : 1;
     }
-    // The post-processing switches, for A/B runs: BBHOST_SSAO=0 and friends.
-    for (const auto& [env, id] : {std::pair<const char*, int>{"BBHOST_SSAO", kSsao},
-                                  {"BBHOST_MOTION_BLUR", kMotionBlur},
+    // The post-processing switches, for A/B runs: BBHOST_SSAO=0|ssao|gtao and friends.
+    if (const char* e = std::getenv("BBHOST_SSAO"); e && e[0]) {
+        if (e[0] == '0') g_set[kSsao].index = 0;
+        else if (std::strcmp(e, "ssao") == 0 || std::strcmp(e, "SSAO") == 0) g_set[kSsao].index = 1;
+        else g_set[kSsao].index = 2;
+    }
+    for (const auto& [env, id] : {std::pair<const char*, int>{"BBHOST_MOTION_BLUR", kMotionBlur},
                                   {"BBHOST_ANTI_ALIAS", kAntiAlias},
                                   {"BBHOST_DEPTH_OF_FIELD", kDepthOfField},
                                   {"BBHOST_CHROMATIC_ABERRATION", kChromaticAberration}}) {
@@ -2700,7 +2708,9 @@ bool row_hidden(int id) {
 
 // Rows shown but not to be changed while the setting they need is off.
 bool row_greyed(int id) {
-    return id == kSsrQuality && !reads_on(g_set[kSsr], shown_index(kSsr));
+    if (id == kSsrQuality && !reads_on(g_set[kSsr], shown_index(kSsr))) return true;
+    if (id == kAoStrength && shown_index(kSsao) == 0) return true;
+    return false;
 }
 
 void host_options_draw_page(int page) {
@@ -3083,7 +3093,8 @@ void host_opt_set(const char* key, bool on) {
         // first: on keeps Fullscreen as it is, and turns Windowed Borderless.
         const bool has_on = std::any_of(s.values.begin(), s.values.end(), [](const char* v) { return std::strcmp(v, "On") == 0; });
         if (on && !has_on && s.index != 0) return;
-        int want = on ? 1 : 0;
+        const int def_i = g_default_index[static_cast<std::size_t>(id)];
+        int want = on ? (has_on ? 1 : (def_i > 0 ? def_i : 1)) : 0;
         for (std::size_t v = 0; v < s.values.size(); ++v) {
             if (std::strcmp(s.values[v], on ? "On" : "Off") == 0) {
                 want = static_cast<int>(v);

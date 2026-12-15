@@ -17,7 +17,8 @@ layout(push_constant) uniform Params {
     vec4 tuning;      // x: radius (m), y: power, z: falloff_mul, w: falloff_add
     vec2 inv_size;    // 1 / (gw, gh)
     uint gw, gh;
-    uint frame_idx, flags, pad0, pad1;  // flags bit 0: full-res mode
+    uint frame_idx, flags;  // flags bit 0: full-res mode
+    float ao_strength, pad0;
 } pc;
 
 const float PI = 3.14159265359;
@@ -184,5 +185,6 @@ void main() {
 
     float ao = clamp(vis_sum / float(kSlices), 0.0, 1.0);
     ao = mix(1.0, pow(ao, power), fade_near);
+    ao = clamp(1.0 - pc.ao_strength * (1.0 - ao), 0.0, 1.0);
     imageStore(dst_ao, hxy, vec4(ao, 0.0, 0.0, 0.0));
 }

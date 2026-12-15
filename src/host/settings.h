@@ -76,6 +76,7 @@ struct HostSettings {
     // Graphics (the CSGraphicsConfig-shaped part; engine/graphics_patch.cpp,
     // host/shader_patch.cpp apply them)
     bool ssao = true;
+    int ao_mode = 2;            // 0 Off, 1 SSAO (game pass + denoiser), 2 GTAO (XeGTAO)
     bool motion_blur = true;
     bool anti_alias = true;
     bool depth_of_field = true;

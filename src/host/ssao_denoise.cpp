@@ -1,6 +1,7 @@
 #include "host/ssao_denoise.h"
 
 #include "engine/render_scale.h"
+#include "host/settings.h"
 #include "host/shaders/gtao.spv.h"
 #include "host/shaders/gtao_depth_mip.spv.h"
 #include "host/shaders/ssao_bilateral_h.spv.h"
@@ -41,6 +42,7 @@ struct Slot {
     VkImageView last_out_view = VK_NULL_HANDLE;
     bool prev_init = false;
     bool hist_valid = false;
+    bool prev_used_gtao = false;
     int hist_idx = 0;  // index to WRITE this frame; (hist_idx ^ 1) is READ
     std::uint32_t frame_idx = 0;
     std::uint64_t src_base = 0;
@@ -63,7 +65,8 @@ struct GtaoPush {
     float tuning[4];
     float inv_size[2];
     std::uint32_t gw, gh;
-    std::uint32_t frame_idx, flags, pad0, pad1;
+    std::uint32_t frame_idx, flags;
+    float ao_strength, pad0;
 };
 static_assert(sizeof(GtaoPush) == 64);
 
@@ -91,6 +94,8 @@ struct Stats {
     std::atomic<std::uint64_t> frames{0};
     std::atomic<std::uint64_t> gtao_full_frames{0};
     std::atomic<std::uint64_t> gtao_half_frames{0};
+    std::atomic<std::uint64_t> ssao_full_frames{0};
+    std::atomic<std::uint64_t> ssao_half_frames{0};
     std::atomic<std::uint64_t> temporal_frames{0};
     std::atomic<std::uint64_t> reads{0};
     bool logged_first = false;
@@ -130,33 +135,28 @@ float env_float(const char* name, float def, float lo, float hi) {
     return std::clamp(v, lo, hi);
 }
 
-// -1 = auto (full internal res when an upscaler downscales 3D via render_scale_on(),
-//             half-res at native resolution), 0 = force half-res, 1 = force full-res.
-int gtao_fullres_override() {
+int gtao_env_override() {
     static const int mode = [] {
-        const char* e = std::getenv("BBHOST_GTAO_FULLRES");
+        const char* e = std::getenv("BBHOST_GTAO");
         if (!e || !*e) return -1;
         return *e == '0' ? 0 : 1;
     }();
     return mode;
 }
 
-bool gtao_fullres_now() {
-    const int ov = gtao_fullres_override();
-    return ov >= 0 ? (ov != 0) : render_scale_on();
-}
-
 void log_stats(const char* tag) {
     const std::uint64_t frames = g_stats.frames.load(std::memory_order_relaxed);
-    const std::uint64_t full = g_stats.gtao_full_frames.load(std::memory_order_relaxed);
-    const std::uint64_t half = g_stats.gtao_half_frames.load(std::memory_order_relaxed);
+    const std::uint64_t gf = g_stats.gtao_full_frames.load(std::memory_order_relaxed);
+    const std::uint64_t gh = g_stats.gtao_half_frames.load(std::memory_order_relaxed);
+    const std::uint64_t sf = g_stats.ssao_full_frames.load(std::memory_order_relaxed);
+    const std::uint64_t sh = g_stats.ssao_half_frames.load(std::memory_order_relaxed);
     const std::uint64_t temp = g_stats.temporal_frames.load(std::memory_order_relaxed);
     const std::uint64_t reads = g_stats.reads.load(std::memory_order_relaxed);
-    const int ov = gtao_fullres_override();
-    const char* policy = ov < 0 ? "auto" : ov ? "forced-full" : "forced-half";
-    host_log("gpu: SSAO/GTAO (%s, %s R16F): %llu frames (%llu full-GTAO, %llu half-GTAO, %llu game-SSAO; %llu temporal), %llu light reads",
-             tag, policy, static_cast<unsigned long long>(frames), static_cast<unsigned long long>(full),
-             static_cast<unsigned long long>(half), static_cast<unsigned long long>(frames - full - half),
+    const char* e = std::getenv("BBHOST_GTAO_FULLRES");
+    const char* policy = (!e || !*e) ? "auto" : (*e == '0' ? "forced-half" : "forced-full");
+    host_log("gpu: SSAO/GTAO (%s, %s R16F): %llu frames (%llu full-GTAO, %llu half-GTAO, %llu full-SSAO, %llu half-SSAO; %llu temporal), %llu light reads",
+             tag, policy, static_cast<unsigned long long>(frames), static_cast<unsigned long long>(gf),
+             static_cast<unsigned long long>(gh), static_cast<unsigned long long>(sf), static_cast<unsigned long long>(sh),
              static_cast<unsigned long long>(temp), static_cast<unsigned long long>(reads));
 }
 
@@ -386,11 +386,10 @@ bool enabled() {
 }
 
 bool gtao_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("BBHOST_GTAO");
-        return !(e && *e == '0');
-    }();
-    return enabled() && on;
+    if (!enabled()) return false;
+    const int ov = gtao_env_override();
+    if (ov >= 0) return ov != 0;
+    return host_settings().ao_mode == 2;
 }
 
 bool gtao_ready_locked() {
@@ -427,9 +426,9 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
 
     UpscaleCameraState cur_cam{};
     upscale_ssao_camera_locked(cur_cam);
-    const bool full_gtao = gtao_fullres_now();
-    const std::uint32_t gw = full_gtao ? w : hw;
-    const std::uint32_t gh = full_gtao ? h : hh;
+    const bool full_gtao = render_scale_ao_fullres();
+    const std::uint32_t gw = full_gtao ? w : std::max(8u, w / 2u);
+    const std::uint32_t gh = full_gtao ? h : std::max(8u, h / 2u);
     bool run_gtao = gtao_enabled() && cur_cam.valid && gw >= 8 && gh >= 8;
     if (run_gtao) {
         if (!create_mip_img_locked(slot.viewz_mips, gw, gh) || !create_img_locked(slot.gtao_ao, gw, gh, VK_FORMAT_R16_SFLOAT))
@@ -446,8 +445,8 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
 
     const int cur = slot.hist_idx;
     const int prev = cur ^ 1;
-    const bool use_temporal = slot.hist_valid && cur_cam.valid && slot.prev_cam.valid && flip >= slot.prev_flip &&
-                              (flip - slot.prev_flip) <= 4 && !camera_cut_check(cur_cam, slot.prev_cam);
+    const bool use_temporal = slot.hist_valid && slot.prev_used_gtao == run_gtao && cur_cam.valid && slot.prev_cam.valid &&
+                              flip >= slot.prev_flip && (flip - slot.prev_flip) <= 4 && !camera_cut_check(cur_cam, slot.prev_cam);
 
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -576,6 +575,7 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
             gp.gh = gh;
             gp.frame_idx = slot.frame_idx++;
             gp.flags = full_gtao ? 1u : 0u;
+            gp.ao_strength = std::clamp(host_settings().ao_strength, 0.0f, 2.0f);
 
             rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, g_gtao_pipe);
             rec().bind_sets(VK_PIPELINE_BIND_POINT_COMPUTE, g_gtao_pipe_layout, 0, 1, &gtao_set);
@@ -596,6 +596,10 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
             used_gtao = true;
             (full_gtao ? g_stats.gtao_full_frames : g_stats.gtao_half_frames).fetch_add(1, std::memory_order_relaxed);
         }
+    }
+    if (!used_gtao) {
+        const bool ssao_full = (hw == w && hh == h);
+        (ssao_full ? g_stats.ssao_full_frames : g_stats.ssao_half_frames).fetch_add(1, std::memory_order_relaxed);
     }
 
     const std::uint32_t gx = (w + 7u) / 8u, gy = (h + 7u) / 8u;
@@ -632,8 +636,8 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
         }
         p1.width = w;
         p1.height = h;
-        p1.half_w = hw;
-        p1.half_h = hh;
+        p1.half_w = used_gtao ? gw : hw;
+        p1.half_h = used_gtao ? gh : hh;
         p1.flags = (reverse_z ? 1u : 0u) | (used_gtao ? 2u : 0u);
 
         rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, g_h_pipe);
@@ -733,6 +737,7 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
     slot.prev_jx = jx;
     slot.prev_jy = jy;
     slot.prev_flip = flip;
+    slot.prev_used_gtao = used_gtao;
     slot.hist_valid = cur_cam.valid;
     slot.hist_idx = prev;
 
@@ -786,6 +791,8 @@ void shutdown_locked() {
     g_stats.frames.store(0, std::memory_order_relaxed);
     g_stats.gtao_full_frames.store(0, std::memory_order_relaxed);
     g_stats.gtao_half_frames.store(0, std::memory_order_relaxed);
+    g_stats.ssao_full_frames.store(0, std::memory_order_relaxed);
+    g_stats.ssao_half_frames.store(0, std::memory_order_relaxed);
     g_stats.temporal_frames.store(0, std::memory_order_relaxed);
     g_stats.reads.store(0, std::memory_order_relaxed);
     g_stats.logged_first = g_stats.logged_100 = false;
