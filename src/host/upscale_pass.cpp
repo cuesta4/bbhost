@@ -1190,12 +1190,13 @@ bool ember_pipeline_locked() {
         {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sli.bindingCount = 5;
+    sli.bindingCount = 6;
     sli.pBindings = binds;
     if (vkCreateDescriptorSetLayout(g.device, &sli, nullptr, &g_ember_set_layout) != VK_SUCCESS) return false;
-    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 24};
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 32};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &g_ember_set_layout;
@@ -1239,17 +1240,19 @@ bool record_embers(VkCommandBuffer cb, const OwnImage& picture, const RtImage& s
     }
     const VkDescriptorSet set = alloc_set_locked(g_ember_set_layout);
     if (!set) return false;
-    const VkDescriptorImageInfo infos[5] = {
+    const bool has_depth = g_depth_r32_fresh && g_depth_r32.view != VK_NULL_HANDLE;
+    const VkDescriptorImageInfo infos[6] = {
         {VK_NULL_HANDLE, picture.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, scene.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, glow.view, VK_IMAGE_LAYOUT_GENERAL},
         {g.dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
         {VK_NULL_HANDLE, g_embers.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, has_depth ? g_depth_r32.view : scene.view, VK_IMAGE_LAYOUT_GENERAL},
     };
-    const VkDescriptorType types[5] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                       VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
-    VkWriteDescriptorSet wr[5] = {};
-    for (int k = 0; k < 5; ++k) {
+    const VkDescriptorType types[6] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                       VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE};
+    VkWriteDescriptorSet wr[6] = {};
+    for (int k = 0; k < 6; ++k) {
         wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         wr[k].dstSet = set;
         wr[k].dstBinding = static_cast<std::uint32_t>(k);
@@ -1257,12 +1260,12 @@ bool record_embers(VkCommandBuffer cb, const OwnImage& picture, const RtImage& s
         wr[k].descriptorType = types[k];
         wr[k].pImageInfo = &infos[k];
     }
-    vkUpdateDescriptorSets(g.device, 5, wr, 0, nullptr);
+    vkUpdateDescriptorSets(g.device, 6, wr, 0, nullptr);
     const struct {
         std::uint32_t ow, oh, w, h;
-        float jx, jy;
-    } pc{g_ow, g_oh, g_w, g_h, jitter_x, jitter_y};
-    static_assert(sizeof(pc) == 24);
+        float jx, jy, depth_a, depth_r2w;
+    } pc{g_ow, g_oh, g_w, g_h, jitter_x, jitter_y, g_cam_now.a, has_depth ? g_cam_now.r2w : 0.0f};
+    static_assert(sizeof(pc) == 32);
     // The scene and the glow were drawn into: their writes before the reads.
     barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
