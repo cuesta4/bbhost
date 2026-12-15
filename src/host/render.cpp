@@ -100,6 +100,7 @@ bool hs_constant_factors(const gcn::Program& p, float out[6]);
 }  // namespace
 
 void publish_memo_report();  // BBHOST_RUN_LOOKUPS: the run's publications (below, beside publish_run_targets_locked)
+void run_forget_recorded_locked();
 
 namespace gpu {
 // What a draw resolved, as its digest (RunDigest) keeps it: the run commit's
@@ -545,6 +546,7 @@ std::map<std::uint64_t, std::vector<std::uint32_t>> g_program_cache;  // code va
 
 struct Pass {
     bool active = false;
+    bool fx = false;  // rendering 2x2 particles into private RGBA16F scratch fields (host/particle_vrs.h)
     std::uint64_t key = 0;
     VkExtent2D extent{};
     std::uint64_t targets[9] = {};  // its attachments' bases (lazy pass barriers)
@@ -12775,9 +12777,42 @@ void pay_pass_barrier_locked() {
     if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
 }
 
+void set_depth_read_only_cb(RtImage& r) { rt_set_layout_locked(r, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL); }
+
+void flush_particle_vrs_locked(bool end_barrier) {
+    DrawCmds* const caller = DrawCmds::open();
+    const bool caller_deferred = caller && caller->deferred();
+    if (caller_deferred) caller->publish();
+    rec().end_rendering(false);
+    if (g_pass.profiled) {
+        profile_end_locked();
+        g_pass.profiled = false;
+    }
+    std::uint64_t written[2] = {}, sampled_depth = 0;
+    const std::uint32_t nw = particle_vrs::resolve_locked(end_barrier, written, sampled_depth, set_depth_read_only_cb);
+    ::run_forget_recorded_locked();
+    if (end_barrier) {
+        g_hazards.owed = false;
+        if (!g_hazards.written.empty()) g_hazards.written.clear();
+        if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
+    } else {
+        for (std::uint32_t i = 0; i < nw; ++i) g_hazards.written.insert(written[i]);
+        if (sampled_depth) g_hazards.sampled.insert(sampled_depth);
+        if (nw || sampled_depth) g_hazards.owed = true;
+    }
+    copy_versions_pass_end_locked();
+    if (caller_deferred) caller->start(true);
+}
+
 // A pass ended for the next draw's pass: its barrier owed (lazy pass barriers).
 void end_pass_for_draw_locked() {
     if (!g_pass.active) return;
+    if (g_pass.fx) {
+        g_pass.active = false;
+        g_pass.fx = false;
+        flush_particle_vrs_locked(!g.lazy_barriers);
+        return;
+    }
     if (!g.lazy_barriers) {
         render_end_pass_locked();
         return;
@@ -12795,14 +12830,17 @@ void end_pass_for_draw_locked() {
 
 // `hazard`: the draw samples a target written since the last barrier (lazy
 // pass barriers), so the barrier is paid before it, inside a pass or not.
-void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
+// Returns true if the active pass is rendering into the filtered particle VRS fields.
+bool begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false, bool want_fx = false, bool reverse_z = true) {
+    constexpr std::uint64_t kFxPassSalt = 0x5652534658323201ull;
+    const std::uint64_t eff_key = want_fx ? (key ^ kFxPassSalt) : key;
     // (Stage 4b.2 without maintenance7: a pass begun for a segment's secondary command buffers holds no draw of
     // the command processor's - it ends here and begins again, its attachments loaded.)
     const bool secondary_only = (g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) && !(g_pass.flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR);
-    if (g_pass.active && g_pass.key == key && !hazard && !secondary_only) return;
-    if (g_pass.active && g_pass.key == key && !hazard && secondary_only) g_pass_restarts[1].fetch_add(1, std::memory_order_relaxed);
+    if (g_pass.active && g_pass.key == eff_key && !hazard && !secondary_only) return g_pass.fx;
+    if (g_pass.active && g_pass.key == eff_key && !hazard && secondary_only) g_pass_restarts[1].fetch_add(1, std::memory_order_relaxed);
     transfer_flush_locked();
-    if (hazard && g_pass.active && g_pass.key == key) g_barriers_mid_pass.fetch_add(1, std::memory_order_relaxed);
+    if (hazard && g_pass.active && g_pass.key == eff_key) g_barriers_mid_pass.fetch_add(1, std::memory_order_relaxed);
     end_pass_for_draw_locked();
     home_copies_flush_locked();  // stage 4b.3a(i): the copy-backs into twin homes since the last pass, before this one
     if (g_hazards.owed) {
@@ -12910,13 +12948,38 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
             host_log("render: a layered pass of %u layers (%zu colour targets%s, %ux%u)", s.pass_layers, colors.size(), s.depth ? " and depth" : "",
                      extent.width, extent.height);
     }
+    bool fx_active = false;
+    if (want_fx && s.depth && !colors.empty() && colors.size() <= 2 && s.color[0] && (colors.size() == 1 || s.color[1])) {
+        particle_vrs::BeginInfo bi{};
+        bi.width = extent.width;
+        bi.height = extent.height;
+        bi.target_count = static_cast<std::uint32_t>(colors.size());
+        for (std::uint32_t i = 0; i < bi.target_count; ++i) {
+            bi.target[i] = s.color[i];
+            bi.target_view[i] = colors[i].imageView;
+        }
+        bi.depth = s.depth;
+        bi.depth_sample_view = depth_sample_view_locked(*s.depth);
+        bi.reverse_z = reverse_z;
+        VkImageView field_views[2]{};
+        if (particle_vrs::begin_locked(bi, field_views)) {
+            for (std::uint32_t i = 0; i < bi.target_count; ++i) {
+                colors[i].imageView = field_views[i];
+                colors[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                colors[i].clearValue = {};
+                colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            }
+            fx_active = true;
+        }
+    }
     ri.colorAttachmentCount = static_cast<std::uint32_t>(colors.size());
     ri.pColorAttachments = colors.data();
     if (s.depth) {
         ri.pDepthAttachment = &depth;
         if (s.depth->format != VK_FORMAT_D32_SFLOAT && s.depth->format != VK_FORMAT_D16_UNORM) ri.pStencilAttachment = &stencil;
     }
-    ri.flags = segments_mixed() && (g_seg_flags_all || t_segment_follows) ? kPassMixed : 0;  // stage 4b.2: the segments' secondaries too
+    ri.flags = !fx_active && segments_mixed() && (g_seg_flags_all || t_segment_follows) ? kPassMixed : 0;  // stage 4b.2: the segments' secondaries too
     g_pass.flags = ri.flags;
     g_pass.ncolor = std::min<std::uint32_t>(ri.colorAttachmentCount, 8);
     for (std::uint32_t k = 0; k < g_pass.ncolor; ++k) g_pass.colors[k] = colors[k];
@@ -12929,13 +12992,14 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
         // which passes are the render size's, and how many targets they write.
         static std::unordered_set<std::string> names;
         char tail[48];
-        std::snprintf(tail, sizeof(tail), "@%ux%u:%zu%s", extent.width, extent.height, colors.size(), s.depth ? "d" : "");
+        std::snprintf(tail, sizeof(tail), "@%ux%u:%zu%s%s", extent.width, extent.height, colors.size(), s.depth ? "d" : "", fx_active ? ":fx" : "");
         profile_begin_locked(&*names.insert(*g_pass_profile_name + tail).first);
         g_pass.profiled = true;
     }
     if (DrawCmds* c = DrawCmds::open(); !c || !c->begin_rendering(ri)) vkCmdBeginRendering(g_cmd(), &ri);
     g_pass.active = true;
-    g_pass.key = key;
+    g_pass.fx = fx_active;
+    g_pass.key = fx_active ? eff_key : key;
     g_pass.extent = extent;
     g_pass.ntargets = 0;
     g_pass.written = 0;
@@ -12943,6 +13007,7 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
         if (s.color[t]) g_pass.targets[g_pass.ntargets++] = s.color[t]->base;
     }
     if (s.depth) g_pass.targets[g_pass.ntargets++] = s.depth->base;
+    return fx_active;
 }
 
 std::uint64_t pass_key(const DrawState& s) {
@@ -13768,6 +13833,11 @@ DrawCmds* draw_packet_early_locked() {
 void render_end_pass_locked() {
     if (g_pass.active) {
         g_pass.active = false;
+        if (g_pass.fx) {
+            g_pass.fx = false;
+            flush_particle_vrs_locked(true);
+            return;
+        }
         // Into the open draw's packet when it can take it (recorder.cpp).
         if (DrawCmds* c = DrawCmds::open(); !c || !c->end_rendering()) rec().end_rendering(true);
         if (g_pass.profiled) {
@@ -25353,6 +25423,50 @@ static bool draw_impl(const GpuDraw& d) {
     // Anisotropic filtering (Graphics > Anisotropic filtering): the camera's
     // draws' textures, before a plugin's look (nearest wins over it).
     if (!anisotropy_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
+    // Filtered 2x2 particle VRS: compensate 2x implicit-LOD derivatives on sprite
+    // atlases (-1.0 mip bias) and take the farthest depth across each 2x2 block
+    // on soft-particle depth snapshot reads so silhouettes do not punch 2x2 holes.
+    const bool fx_target_ok = g.shader_objects && g.set_fragment_rate && g.particle_vrs && pl.particle && !t_run_draw && s.depth &&
+                              s.color[0] && g_upscale.scene && s.color[0]->base == g_upscale.scene && !s.rect && s.pass_layers == 1 &&
+                              !s.color[2] && !s.color[3] && !s.color[4] && !s.color[5] && !s.color[6] && !s.color[7] &&
+                              s.color_layer[0] == 0 && (!s.color[1] || s.color_layer[1] == 0) && s.depth_layer == 0 &&
+                              !(s.color[0]->view_clear && s.color[0]->view_clear_load) &&
+                              !(s.color[1] && s.color[1]->view_clear && s.color[1]->view_clear_load) &&
+                              !(s.depth->view_clear && s.depth->view_clear_load);
+    bool fx_reverse_z = true;
+    if (fx_target_ok) {
+        GfxFixedState fd;
+        fixed_raster_depth(s, fd);
+        fx_reverse_z = fd.depth_compare == VK_COMPARE_OP_GREATER || fd.depth_compare == VK_COMPARE_OP_GREATER_OR_EQUAL;
+        const GfxPipeline* const fx_probe = lean_of(pl) ? lean_of(pl) : &pl;
+        if (fx_probe->fx_objects) {
+            std::uint32_t sprites = 0, depth_snaps = 0;
+            for (std::size_t i = 0; i < stage_images[1].images.size() && i < 32; ++i) {
+                const auto& im = stage_images[1].images[i];
+                if (!im.resolved) continue;
+                const auto fmt = (im.w[1] >> 20) & 63;
+                if (fmt >= 35 && fmt <= 41) {
+                    sprites |= 1u << i;
+                } else if (g.has_sampler_minmax) {
+                    if (const RtImage* rt = find_render_target(image_base(im)); rt && rt->depth_snapshot) depth_snaps |= 1u << i;
+                }
+            }
+            for (std::size_t k = 0; k < stage_images[1].samplers.size(); ++k) {
+                VkSampler& smp = stage_images[1].samplers[k];
+                if (!smp) continue;
+                const auto imgs = k < pl.ps_sampler_images.size() ? pl.ps_sampler_images[k] : 0u;
+                if (imgs && !(imgs & ~depth_snaps)) {
+                    const VkSampler mm = sampler_minmax(smp, fx_reverse_z);
+                    if (!mm) return false;
+                    smp = mm;
+                } else if (imgs && !(imgs & ~sprites)) {
+                    const VkSampler biased = sampler_with_lod_bias(smp, -1.0f);
+                    if (!biased) return false;
+                    smp = biased;
+                }
+            }
+        }
+    }
     // A plugin's look's samplers (look_samplers): the 3D's textures nearest,
     // the colour grading's tables as its rule says, the 3D brought up nearest.
     if (!look_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
@@ -27678,10 +27792,11 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
     }
+    bool use_fx = false;
     if (run && run->list) {
         // Stage 4b.1b's list mode: the pass it draws in, which the splice finds
         // open (its run's first draw, in order, began it).
-        if (feedback_census_on() || copy_census::on()) {
+        if (feedback_census_on() || copy_census::on() || (fx_target_ok && ready(*bind_pl) && bind_pl->fx_objects)) {
             run_part_stop(kRunStopOrder);
             return false;
         }
@@ -27703,13 +27818,16 @@ static bool draw_impl(const GpuDraw& d) {
     } else if (part) {
         // The run's pass is open - its first draw began it - and a draw into
         // its targets with no hazard begins none (BBHOST_RUN_COMMIT).
-        if (!g_pass.active || g_pass.key != pass_key(s) || feedback_census_on() || copy_census::on()) {
+        if (!g_pass.active || g_pass.fx || g_pass.key != pass_key(s) || feedback_census_on() || copy_census::on() ||
+            (fx_target_ok && ready(*bind_pl) && bind_pl->fx_objects)) {
             run_part_stop(kRunStopOrder);
             return false;
         }
     } else {
+        const bool want_fx = fx_target_ok && !capture && ready(*bind_pl) && bind_pl->fx_objects != nullptr;
         g_pass_profile_name = &bind_pl->profile_name;
-        begin_pass(s, pass_key(s), sample_hazard);
+        use_fx = begin_pass(s, pass_key(s), sample_hazard, want_fx, fx_reverse_z);
+        if (!use_fx && fx_target_ok && ready(*bind_pl)) particle_vrs::note_fallback_locked();
         if (feedback_census_on()) note_feedback_loops(s, stage_images, 2, bind_pl->name);
         if (copy_census::on()) census_draw_locked(s, stage_images, pl.name, *bind_pl, d, use_vertex_input ? &vertex_input : nullptr);
     }
@@ -27823,7 +27941,7 @@ static bool draw_impl(const GpuDraw& d) {
                 return !(mask & bit) || (m.direct_mirror && m.mirror_loads && !m.mirror_stores && !m.mirror_atomics &&
                                         same_bindings(original.meta(), m));
             };
-            if (!direct.failed && ready(direct) && direct.layout == bind_pl->layout &&
+            if (!direct.failed && ready(direct) && direct.layout == bind_pl->layout && (!use_fx || direct.fx_objects) &&
                 fits(bind_pl->vs, direct.vs, 1) && fits(bind_pl->ps, direct.ps, 2)) {
                 bind_pl = &direct;
                 for (int st = 0; st < 2; ++st) {
@@ -27857,7 +27975,7 @@ static bool draw_impl(const GpuDraw& d) {
             bump(g_spec_w3_misses);
         }
     }
-    const ObjectDraw* objects = bind_pl->objects.get();
+    const ObjectDraw* objects = use_fx ? bind_pl->fx_objects.get() : bind_pl->objects.get();
     if (rs.pipeline != bind_vk || rs.objects != objects) {
         if (bool(rs.objects) != bool(objects)) rs.viewport_set = rs.scissor_set = rs.library_set = false;
         if (objects) cmds.bind_objects(objects);
@@ -28066,6 +28184,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (!sc.extent.width || !sc.extent.height) {
         return true;  // fully scissored out
     }
+    if (use_fx) particle_vrs::note_draw_locked(sc, bind_pl->fx_write_targets, bind_pl->fx_writes_scene_alpha, bind_pl->fx_alpha_eq);
     if (!rs.scissor_set || std::memcmp(&rs.scissor, &sc, sizeof(sc)) != 0) {
         cmds.scissor(sc, objects != nullptr);
         rs.scissor = sc;
@@ -29047,7 +29166,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
         return refuse(kRefuseConfig);
     }
     if (twins_on() && !twins_settled_locked()) return refuse(kRefuseOrder);
-    if (!run_targets_shared() || !g_pass.active) {
+    if (!run_targets_shared() || !g_pass.active || g_pass.fx) {
         refuse(kRefuseTargets);
         return t_run_targets.valid ? 0 : -1;  // no answer at all: the next draw may start a run of its own
     }

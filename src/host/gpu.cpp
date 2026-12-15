@@ -15,6 +15,7 @@
 #include "host/gpu_catch_up.h"
 #include "host/gpu_internal.h"
 #include "host/shader_objects.h"
+#include "host/particle_vrs.h"
 #include "host/gpu_markers.h"
 #include "host/gxvk.h"
 #include "host/gxvk_table.h"
@@ -5237,7 +5238,8 @@ bool init_locked() {
     shader_caches_check_build();
     if (g.shader_objects) g.shader_objects = init_shader_objects(pipeline_cache_path());
     host_log("gpu: graphics shader objects %s", g.shader_objects ? "enabled" : "off, using pipelines");
-    host_log("gpu: particle shading %s, lighting shading %s, pass barriers %s", g.set_fragment_rate && g.particle_vrs ? "2x2" : "1x1",
+    host_log("gpu: particle shading %s, lighting shading %s, pass barriers %s",
+             g.shader_objects && g.set_fragment_rate && g.particle_vrs ? "2x2 (filtered RGB)" : "1x1",
              g.set_fragment_rate && g.lighting_vrs ? "2x2" : "1x1", g.lazy_barriers ? "lazy" : "full");
     std::vector<char> cache_data;
     if (const std::string path = pipeline_cache_path(); !path.empty()) {
@@ -11816,6 +11818,7 @@ void host_gpu_save_pipeline_cache_at_exit() {
     }
     save_pipeline_cache_now(path, false);  // the flag stays set: no save after this one
     if (g.shader_objects) save_shader_objects();
+    particle_vrs::log_summary();
     stage_manifest_save(stage_manifest_path());
     pipeline_manifest_save(pipeline_manifest_path());
     translation_cache_save(translation_cache_path(), true);

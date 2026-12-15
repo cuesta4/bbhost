@@ -12,7 +12,7 @@
 # their own words.
 set -eu
 cd "$(dirname "$0")/.."
-graphics="src/host/shaders/stream_selftest.vert src/host/shaders/stream_selftest.frag src/host/shaders/capture_motion.vert src/host/shaders/capture_motion.frag src/host/shaders/gbuffer_flat.frag"
+graphics="src/host/shaders/stream_selftest.vert src/host/shaders/stream_selftest.frag src/host/shaders/capture_motion.vert src/host/shaders/capture_motion.frag src/host/shaders/gbuffer_flat.frag src/host/shaders/particle_resolve.vert src/host/shaders/particle_resolve.frag"
 if [ $# -gt 0 ]; then
     sources="$*"
 else
