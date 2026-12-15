@@ -1,12 +1,13 @@
 #version 460
 // Builds a 3-mip linear view-Z pyramid (mip 0: hw x hh, mip 1: hw/2 x hh/2,
-// mip 2: hw/4 x hh/4) from Bloodborne's half-res NDC depth in a single 16x16
-// shared-memory dispatch so half-res GTAO gets cache-coherent mip taps with
-// zero per-tap depth-decode divisions.
+// mip 2: hw/4 x hh/4) directly from Bloodborne's full-res NDC depth in a single
+// 16x16 shared-memory dispatch. Using XeGTAO-style sky-safe weighted 2x2 depth
+// reduction eliminates 1-pixel foliage/edge popping that Bloodborne's 1-of-4
+// point-sampled half-res depth introduces under DLSS subpixel jitter.
 // Compiled offline (tools/build_shaders.sh) into gtao_depth_mip.spv.h.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform texture2D half_depth;
+layout(set = 0, binding = 0) uniform texture2D full_depth;
 layout(set = 0, binding = 1) uniform sampler smp;
 layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_mip0;
 layout(set = 0, binding = 3, r32f) uniform writeonly image2D dst_mip1;
@@ -15,7 +16,7 @@ layout(set = 0, binding = 4, r32f) uniform writeonly image2D dst_mip2;
 layout(push_constant) uniform Params {
     vec4 now_proj;  // tan_x, tan_y, A, r2w
     uint w0, h0, w1, h1;
-    uint w2, h2, pad0, pad1;
+    uint w2, h2, fw, fh;
 } pc;
 
 shared float s_z0[16][16];
@@ -28,23 +29,39 @@ float linear_z(float raw) {
     return d > 0.0 ? min(d, 1e5) : 1e5;
 }
 
-// XeGTAO-style weighted depth average: prefers nearer-to-farthest coherent
-// surfaces without letting a single 1-pixel outlier dominate a distant wall.
+// Sky-safe XeGTAO-style weighted depth average: ignores sky outliers so distant
+// sky pixels never eat into silhouettes, and down-weights isolated 1-pixel
+// foreground twigs against a coherent background surface.
 float reduce4(float a, float b, float c, float d) {
-    float mx = max(max(a, b), max(c, d));
+    float va = a < 50000.0 ? a : 0.0;
+    float vb = b < 50000.0 ? b : 0.0;
+    float vc = c < 50000.0 ? c : 0.0;
+    float vd = d < 50000.0 ? d : 0.0;
+    float mx = max(max(va, vb), max(vc, vd));
+    if (mx <= 0.0) return 1e5;
     float tol = max(mx * 0.15, 0.25);
-    float wa = clamp(1.0 - (mx - a) / tol, 0.05, 1.0);
-    float wb = clamp(1.0 - (mx - b) / tol, 0.05, 1.0);
-    float wc = clamp(1.0 - (mx - c) / tol, 0.05, 1.0);
-    float wd = clamp(1.0 - (mx - d) / tol, 0.05, 1.0);
-    return (a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd);
+    float wa = a < 50000.0 ? clamp(1.0 - (mx - a) / tol, 0.05, 1.0) : 0.0;
+    float wb = b < 50000.0 ? clamp(1.0 - (mx - b) / tol, 0.05, 1.0) : 0.0;
+    float wc = c < 50000.0 ? clamp(1.0 - (mx - c) / tol, 0.05, 1.0) : 0.0;
+    float wd = d < 50000.0 ? clamp(1.0 - (mx - d) / tol, 0.05, 1.0) : 0.0;
+    return (a * wa + b * wb + c * wc + d * wd) / max(wa + wb + wc + wd, 1e-5);
 }
 
 void main() {
     const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
     const ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    const ivec2 q = clamp(gid, ivec2(0), ivec2(int(pc.w0) - 1, int(pc.h0) - 1));
-    const float z = linear_z(texelFetch(sampler2D(half_depth, smp), q, 0).r);
+    const ivec2 hq = clamp(gid, ivec2(0), ivec2(int(pc.w0) - 1, int(pc.h0) - 1));
+    const vec2 scale = vec2(float(pc.fw) / float(pc.w0), float(pc.fh) / float(pc.h0));
+    const ivec2 fmax = ivec2(int(pc.fw) - 1, int(pc.fh) - 1);
+    const ivec2 f0 = clamp(ivec2(floor((vec2(hq) + 0.5) * scale - 0.5)), ivec2(0), fmax);
+    const ivec2 f1 = min(f0 + ivec2(1, 1), fmax);
+
+    const float za = linear_z(texelFetch(sampler2D(full_depth, smp), ivec2(f0.x, f0.y), 0).r);
+    const float zb = linear_z(texelFetch(sampler2D(full_depth, smp), ivec2(f1.x, f0.y), 0).r);
+    const float zc = linear_z(texelFetch(sampler2D(full_depth, smp), ivec2(f0.x, f1.y), 0).r);
+    const float zd = linear_z(texelFetch(sampler2D(full_depth, smp), ivec2(f1.x, f1.y), 0).r);
+    const float z = reduce4(za, zb, zc, zd);
+
     s_z0[lid.y][lid.x] = z;
     if (gid.x < int(pc.w0) && gid.y < int(pc.h0)) {
         imageStore(dst_mip0, gid, vec4(z, 0.0, 0.0, 0.0));

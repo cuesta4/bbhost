@@ -66,8 +66,11 @@ void main() {
     float wsum = 1.0;
     float min_ao = ao_c;
     float max_ao = ao_c;
+    float m1 = ao_c;
+    float m2 = ao_c * ao_c;
+    float mcnt = 1.0;
 
-    // 3x3 full-res depth+normal bilateral polish + tight neighborhood clamp box.
+    // 3x3 full-res depth+normal bilateral polish + variance-guided temporal box.
     for (int dy = -1; dy <= 1; ++dy) {
         const int qy = clamp(xy.y + dy, 0, h - 1);
         for (int dx = -1; dx <= 1; ++dx) {
@@ -78,21 +81,28 @@ void main() {
             if (dz > 2.0) continue;
             const vec3 ni = unpack_normal(texelFetch(sampler2D(normal_tex, linear_clamp), q, 0).rgb);
             const float nd = max(0.0, dot(nc, ni));
-            const float nw = (nd * nd) * (nd * nd);
+            const float nw = nd * nd;
             const float sw = (dx != 0 && dy != 0) ? 0.5 : 0.75;
             const float dw = 1.0 / (1.0 + dz * dz * 4.0);
             const float wt = sw * dw * nw;
             const float v = texelFetch(sampler2D(ao_upsampled, linear_clamp), q, 0).r;
             sum += v * wt;
             wsum += wt;
-            if (dz < 1.2 && nd > 0.85) {
+            if (dz < 1.5 && nd > 0.70) {
                 min_ao = min(min_ao, v);
                 max_ao = max(max_ao, v);
+                m1 += v;
+                m2 += v * v;
+                mcnt += 1.0;
             }
         }
     }
 
     const float cur_ao = clamp(sum / wsum, 0.0, 1.0);
+    const float mean_ao = m1 / mcnt;
+    const float sigma_ao = sqrt(max(0.0, m2 / mcnt - mean_ao * mean_ao));
+    const float clamp_lo = max(0.0, min(min_ao, mean_ao - 1.5 * sigma_ao) - 0.06);
+    const float clamp_hi = min(1.0, max(max_ao, mean_ao + 1.5 * sigma_ao) + 0.06);
     float final_ao = cur_ao;
 
     if ((pc.flags & 1u) != 0u && pc.now_proj.w != 0.0 && pc.prev_proj.x > 0.0) {
@@ -115,9 +125,9 @@ void main() {
                 const float tol = gp.z * 0.035 + 0.04;
                 if (best_err < tol) {
                     const float hist = textureLod(sampler2D(prev_ao_tex, linear_clamp), prev_uv, 0.0).r;
-                    const float clamped = clamp(hist, max(0.0, min_ao - 0.025), min(1.0, max_ao + 0.025));
+                    const float clamped = clamp(hist, clamp_lo, clamp_hi);
                     const float conf = 1.0 - (best_err / tol);
-                    const float alpha = 0.85 * clamp(conf * 2.0, 0.0, 1.0);
+                    const float alpha = 0.88 * clamp(conf * 2.0, 0.0, 1.0);
                     final_ao = mix(cur_ao, clamped, alpha);
                 }
             }

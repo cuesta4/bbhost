@@ -51,26 +51,23 @@ struct Slot {
 struct DepthMipPush {
     float now_proj[4];
     std::uint32_t w0, h0, w1, h1;
-    std::uint32_t w2, h2, pad0, pad1;
+    std::uint32_t w2, h2, fw, fh;
 };
 static_assert(sizeof(DepthMipPush) == 48);
 
 struct GtaoPush {
     float now_proj[4];
-    float cam_r0[4];
-    float cam_r1[4];
-    float cam_r2[4];
     float tuning[4];
     float inv_half[2];
     std::uint32_t half_w, half_h;
-    std::uint32_t full_w, full_h, frame_idx, pad;
+    std::uint32_t frame_idx, pad0, pad1, pad2;
 };
-static_assert(sizeof(GtaoPush) == 112);
+static_assert(sizeof(GtaoPush) == 64);
 
 struct Pass1Push {
     float now_proj[4];
     std::uint32_t width, height, half_w, half_h;
-    std::uint32_t reverse_z, pad0, pad1, pad2;
+    std::uint32_t flags, pad0, pad1, pad2;
 };
 static_assert(sizeof(Pass1Push) == 48);
 
@@ -303,13 +300,12 @@ bool ensure_init_locked() {
                    g_mip_pipe_layout, g_mip_pipe))
         return false;
 
-    const VkDescriptorSetLayoutBinding gtao_binds[4] = {
+    const VkDescriptorSetLayoutBinding gtao_binds[3] = {
         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
-    if (!make_pipe(gtao_binds, 4, sizeof(GtaoPush), k_gtao_spv, sizeof(k_gtao_spv), g_gtao_set_layout, g_gtao_pipe_layout, g_gtao_pipe))
+    if (!make_pipe(gtao_binds, 3, sizeof(GtaoPush), k_gtao_spv, sizeof(k_gtao_spv), g_gtao_set_layout, g_gtao_pipe_layout, g_gtao_pipe))
         return false;
 
     const VkDescriptorSetLayoutBinding h_binds[5] = {
@@ -456,13 +452,15 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, npre, pre);
 
     VkImageView half_ao_source = half_ssao.view;
+    VkImageView half_depth_source = half_depth.view;
+    bool used_gtao = false;
     if (run_gtao) {
         const VkDescriptorSet mip_set = alloc_set_locked(g_mip_set_layout);
         const VkDescriptorSet gtao_set = alloc_set_locked(g_gtao_set_layout);
         if (mip_set && gtao_set) {
-            // Pass 0a: 3-mip linear view-Z pyramid from half_depth (single 16x16 shared-mem dispatch).
+            // Pass 0a: 3-mip sky-safe weighted linear view-Z pyramid directly from full_depth.
             const VkDescriptorImageInfo m_infos[5] = {
-                {VK_NULL_HANDLE, half_depth.view, VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, full_depth.view, VK_IMAGE_LAYOUT_GENERAL},
                 {g_point_mip_clamp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
                 {VK_NULL_HANDLE, slot.viewz_mips.mip_view[0], VK_IMAGE_LAYOUT_GENERAL},
                 {VK_NULL_HANDLE, slot.viewz_mips.mip_view[1], VK_IMAGE_LAYOUT_GENERAL},
@@ -492,6 +490,8 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
             mp.h1 = h1;
             mp.w2 = w2;
             mp.h2 = h2;
+            mp.fw = w;
+            mp.fh = h;
             rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, g_mip_pipe);
             rec().bind_sets(VK_PIPELINE_BIND_POINT_COMPUTE, g_mip_pipe_layout, 0, 1, &mip_set);
             rec().push_constants(g_mip_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mp), &mp);
@@ -506,35 +506,31 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
             m2g.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 3, 0, 1};
             rec().pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &m2g);
 
-            // Pass 0b: Half-res XeGTAO (3 slices x 3 steps per side).
-            const VkDescriptorImageInfo g_infos[4] = {
+            // Pass 0b: Half-res XeGTAO (4 slices x 4 steps per side, depth-derived geometric normal).
+            const VkDescriptorImageInfo g_infos[3] = {
                 {VK_NULL_HANDLE, slot.viewz_mips.full_view, VK_IMAGE_LAYOUT_GENERAL},
-                {VK_NULL_HANDLE, full_normal.view, VK_IMAGE_LAYOUT_GENERAL},
                 {g_point_mip_clamp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
                 {VK_NULL_HANDLE, slot.gtao_half.view, VK_IMAGE_LAYOUT_GENERAL},
             };
-            VkWriteDescriptorSet gw[4]{};
-            for (std::uint32_t k = 0; k < 4; ++k) {
+            VkWriteDescriptorSet gw[3]{};
+            for (std::uint32_t k = 0; k < 3; ++k) {
                 gw[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 gw[k].dstSet = gtao_set;
                 gw[k].dstBinding = k;
                 gw[k].descriptorCount = 1;
-                gw[k].descriptorType = k < 2 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : k == 2 ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                gw[k].descriptorType = k == 0 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : k == 1 ? VK_DESCRIPTOR_TYPE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                 gw[k].pImageInfo = &g_infos[k];
             }
-            vkUpdateDescriptorSets(g.device, 4, gw, 0, nullptr);
+            vkUpdateDescriptorSets(g.device, 3, gw, 0, nullptr);
 
             static const float kRadius = env_float("BBHOST_GTAO_RADIUS", 1.0f, 0.2f, 4.0f);
             static const float kPower = env_float("BBHOST_GTAO_POWER", 1.35f, 0.5f, 3.0f);
-            constexpr float kFalloffStart = 0.6f;
+            constexpr float kFalloffStart = 0.30f;
             GtaoPush gp{};
             gp.now_proj[0] = cur_cam.tan_x;
             gp.now_proj[1] = cur_cam.tan_y;
             gp.now_proj[2] = cur_cam.a;
             gp.now_proj[3] = cur_cam.r2w;
-            std::memcpy(gp.cam_r0, cur_cam.rows + 0, 16);
-            std::memcpy(gp.cam_r1, cur_cam.rows + 4, 16);
-            std::memcpy(gp.cam_r2, cur_cam.rows + 8, 16);
             gp.tuning[0] = kRadius;
             gp.tuning[1] = kPower;
             gp.tuning[2] = -1.0f / (kRadius * (1.0f - kFalloffStart));
@@ -543,8 +539,6 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
             gp.inv_half[1] = 1.0f / static_cast<float>(hh);
             gp.half_w = hw;
             gp.half_h = hh;
-            gp.full_w = w;
-            gp.full_h = h;
             gp.frame_idx = slot.frame_idx++;
 
             rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, g_gtao_pipe);
@@ -562,6 +556,8 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
             rec().pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &g2u);
 
             half_ao_source = slot.gtao_half.view;
+            half_depth_source = slot.viewz_mips.mip_view[0];
+            used_gtao = true;
             g_stats.gtao_frames.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -569,7 +565,7 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
     // Pass 1: 5x5 depth-aware joint bilateral upsample (half-res -> full-res R16F).
     const VkDescriptorImageInfo h_infos[5] = {
         {VK_NULL_HANDLE, half_ao_source, VK_IMAGE_LAYOUT_GENERAL},
-        {VK_NULL_HANDLE, half_depth.view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, half_depth_source, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, full_depth.view, VK_IMAGE_LAYOUT_GENERAL},
         {g_linear_clamp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
         {VK_NULL_HANDLE, slot.tmp_ao.view, VK_IMAGE_LAYOUT_GENERAL},
@@ -596,7 +592,7 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
     p1.height = h;
     p1.half_w = hw;
     p1.half_h = hh;
-    p1.reverse_z = reverse_z ? 1u : 0u;
+    p1.flags = (reverse_z ? 1u : 0u) | (used_gtao ? 2u : 0u);
 
     const std::uint32_t gx = (w + 7u) / 8u, gy = (h + 7u) / 8u;
     rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, g_h_pipe);

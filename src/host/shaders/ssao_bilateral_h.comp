@@ -16,7 +16,7 @@ layout(set = 0, binding = 4, r16f) uniform writeonly image2D dst_ao;
 layout(push_constant) uniform Params {
     vec4 now_proj;  // tan_x, tan_y, A, r2w (linear z = r2w / (raw - A)); w == 0 -> fallback
     uint width, height, half_w, half_h;
-    uint reverse_z, pad0, pad1, pad2;
+    uint flags, pad0, pad1, pad2;  // bit 0: reverse_z, bit 1: half_depth is already linear view-Z
 } pc;
 
 float linear_depth(float raw) {
@@ -26,7 +26,7 @@ float linear_depth(float raw) {
         float d = pc.now_proj.w / denom;
         return d > 0.0 ? min(d, 1e5) : 1e5;
     }
-    float p = pc.reverse_z != 0u ? raw : (1.0 - raw);
+    float p = (pc.flags & 1u) != 0u ? raw : (1.0 - raw);
     return 1.0 / max(p, 1e-4);
 }
 
@@ -52,13 +52,15 @@ void main() {
     float best_dz = 1e9;
     float best_ao = 1.0;
 
+    const bool half_is_linear = (pc.flags & 2u) != 0u;
     for (int dy = -2; dy <= 2; ++dy) {
         const int hy = clamp(hc.y + dy, 0, hh - 1);
         for (int dx = -2; dx <= 2; ++dx) {
             const int hx = clamp(hc.x + dx, 0, hw - 1);
             const ivec2 hq = ivec2(hx, hy);
             const float ao = texelFetch(sampler2D(half_ssao, smp), hq, 0).r;
-            const float di = linear_depth(texelFetch(sampler2D(half_depth, smp), hq, 0).r);
+            const float raw_hi = texelFetch(sampler2D(half_depth, smp), hq, 0).r;
+            const float di = half_is_linear ? raw_hi : linear_depth(raw_hi);
             const float dz = abs(dc - di) * inv_dtol;
             if (dz < best_dz) {
                 best_dz = dz;

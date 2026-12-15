@@ -1,25 +1,22 @@
 #version 460
 // Half-resolution XeGTAO (Jimenez et al. 2016) replacing Bloodborne's PS4 SSAO
-// pass (0b0acf50+cbbca5dc): 3 slices x 3 steps per side over a 3-mip linear
-// view-Z pyramid, world->view normal transform, spatio-temporal R2 rotation
-// integrated by our full-res joint-bilateral upsample & temporal denoiser.
+// pass (0b0acf50+cbbca5dc): 4 slices x 4 steps per side over a 3-mip weighted
+// linear view-Z pyramid, smooth min-diff depth-reconstructed geometric normal
+// (eliminates half-res normal-map aliasing & plank self-occlusion speckles),
+// and 4-frame cyclic Van der Corput rotation integrated by ssao_temporal.comp.
 // Compiled offline (tools/build_shaders.sh) into gtao.spv.h.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform texture2D viewz_mips;   // R32F 3-mip linear view-Z pyramid (hw x hh)
-layout(set = 0, binding = 1) uniform texture2D full_normal;  // RGBA8 full-res world-space G-buffer normal
-layout(set = 0, binding = 2) uniform sampler clamp_smp;
-layout(set = 0, binding = 3, r16f) uniform writeonly image2D dst_ao;
+layout(set = 0, binding = 0) uniform texture2D viewz_mips;  // R32F 3-mip linear view-Z pyramid (hw x hh)
+layout(set = 0, binding = 1) uniform sampler clamp_smp;
+layout(set = 0, binding = 2, r16f) uniform writeonly image2D dst_ao;
 
 layout(push_constant) uniform Params {
     vec4 now_proj;    // tan_x, tan_y, A, r2w
-    vec4 cam_r0;      // camera-to-world row 0 (xyz)
-    vec4 cam_r1;      // row 1
-    vec4 cam_r2;      // row 2
     vec4 tuning;      // x: radius (m), y: power, z: falloff_mul, w: falloff_add
     vec2 inv_half;    // 1 / (hw, hh)
     uint half_w, half_h;
-    uint full_w, full_h, frame_idx, pad;
+    uint frame_idx, pad0, pad1, pad2;
 } pc;
 
 const float PI = 3.14159265359;
@@ -41,6 +38,35 @@ float fast_acos(float x) {
     return x >= 0.0 ? res : PI - res;
 }
 
+// Minimum-difference view-space geometric normal from viewz_mips mip 0.
+// Matches the exact geometry the horizon search sees (zero normal-map aliasing
+// or self-occlusion speckles on grazing planks and brick mortar joints).
+vec3 reconstruct_geom_normal(ivec2 hxy, vec2 uv, vec3 P_raw, float zc, vec3 V, int hw, int hh) {
+    const float zl = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(max(hxy.x - 1, 0), hxy.y), 0).r;
+    const float zr = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(min(hxy.x + 1, hw - 1), hxy.y), 0).r;
+    const float zt = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(hxy.x, max(hxy.y - 1, 0)), 0).r;
+    const float zb = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(hxy.x, min(hxy.y + 1, hh - 1)), 0).r;
+
+    const float dzl = abs(zl - zc), dzr = abs(zr - zc);
+    const float dzt = abs(zt - zc), dzb = abs(zb - zc);
+    const float edge_tol = zc * 0.12 + 0.10;
+    if (min(dzl, dzr) > edge_tol || min(dzt, dzb) > edge_tol) return V;
+
+    const vec3 dPdx = dzl < dzr
+        ? (P_raw - view_pos_at(uv - vec2(pc.inv_half.x, 0.0), zl))
+        : (view_pos_at(uv + vec2(pc.inv_half.x, 0.0), zr) - P_raw);
+    const vec3 dPdy = dzt < dzb
+        ? (view_pos_at(uv - vec2(0.0, pc.inv_half.y), zt) - P_raw)
+        : (P_raw - view_pos_at(uv + vec2(0.0, pc.inv_half.y), zb));
+
+    const vec3 n = cross(dPdy, dPdx);
+    const float nl2 = dot(n, n);
+    if (nl2 <= 1e-10) return V;
+    vec3 N = n * inversesqrt(nl2);
+    if (dot(N, V) < 0.0) N = -N;
+    return N;
+}
+
 void main() {
     const ivec2 hxy = ivec2(gl_GlobalInvocationID.xy);
     const int hw = int(pc.half_w), hh = int(pc.half_h);
@@ -55,21 +81,9 @@ void main() {
     const vec2 uv = (vec2(hxy) + 0.5) * pc.inv_half;
     const vec3 P_raw = view_pos_at(uv, zc);
     const vec3 V = normalize(-P_raw);
-    // Tiny bias toward camera avoids depth-precision self-occlusion on flat walls.
-    const vec3 P = P_raw + V * (zc * 0.002 + 0.002);
-
-    // Sample world-space G-buffer normal at matching full-res pixel and rotate to view space (R^T * Nw).
-    const ivec2 fxy = clamp(ivec2(uv * vec2(pc.full_w, pc.full_h)), ivec2(0), ivec2(int(pc.full_w) - 1, int(pc.full_h) - 1));
-    vec3 nw = texelFetch(sampler2D(full_normal, clamp_smp), fxy, 0).rgb * 2.0 - 1.0;
-    float nl2 = dot(nw, nw);
-    nw = nl2 > 1e-4 ? nw * inversesqrt(nl2) : vec3(0.0, 1.0, 0.0);
-    vec3 N = normalize(vec3(
-        nw.x * pc.cam_r0.x + nw.y * pc.cam_r1.x + nw.z * pc.cam_r2.x,
-        nw.x * pc.cam_r0.y + nw.y * pc.cam_r1.y + nw.z * pc.cam_r2.y,
-        nw.x * pc.cam_r0.z + nw.y * pc.cam_r1.z + nw.z * pc.cam_r2.z
-    ));
-    // Double-sided foliage cards can have back-facing normals: flip toward camera.
-    if (dot(N, V) < 0.0) N = -N;
+    const vec3 N = reconstruct_geom_normal(hxy, uv, P_raw, zc, V, hw, hh);
+    // Small bias toward camera + surface normal prevents depth-quantization self-occlusion.
+    const vec3 P = P_raw + (V * 0.7 + N * 0.3) * (zc * 0.0025 + 0.003);
 
     const float radius = pc.tuning.x;
     const float power = pc.tuning.y;
@@ -86,13 +100,16 @@ void main() {
     }
     const float screen_radius = clamp(raw_screen_radius, 2.0, 48.0);
 
-    // Spatio-temporal R2/IGN jitter across 64 frames (integrated by ssao_temporal.comp).
-    const float frame_f = float(pc.frame_idx & 63u);
-    const float noise_slice = fract(ign(vec2(hxy)) + frame_f * 0.61803398875);
-    const float noise_step = fract(ign(vec2(hxy) + vec2(17.0, 31.0)) + frame_f * 0.75487766625);
+    // 4-frame cyclic Van der Corput phase over IGN spatial dither:
+    // 4 consecutive frames cover 16 evenly spaced slice angles with zero low-frequency beat.
+    const float kRot4[4] = float[4](0.0, 0.5, 0.25, 0.75);
+    const float kStp4[4] = float[4](0.0, 0.5, 0.75, 0.25);
+    const uint f4 = pc.frame_idx & 3u;
+    const float noise_slice = fract(ign(vec2(hxy)) + kRot4[f4]);
+    const float noise_step = fract(ign(vec2(hxy) + vec2(17.0, 31.0)) + kStp4[f4]);
 
-    const int kSlices = 3;
-    const int kSteps = 3;
+    const int kSlices = 4;
+    const int kSteps = 4;
     float vis_sum = 0.0;
 
     for (int s = 0; s < kSlices; ++s) {
