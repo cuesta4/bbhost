@@ -1,12 +1,16 @@
 #pragma once
-// Half-resolution XeGTAO + spatial-temporal joint-bilateral upsampler/denoiser
-// for Bloodborne's SSAO target (0b0acf50+cbbca5dc):
+// XeGTAO + spatial-temporal bilateral denoiser for Bloodborne's SSAO target
+// (0b0acf50+cbbca5dc):
 // - When BBHOST_GTAO!=0 (default on) and the camera is valid, skips Bloodborne's
-//   PS4 SSAO draw and runs half-res XeGTAO (3-mip linear view-Z pyramid + 3x3
-//   horizon search with world->view normal transform & spatio-temporal rotation).
-// - Upsamples half-res AO -> full render resolution (R16_SFLOAT) via 5x5 depth-
-//   aware joint bilateral + 3x3 full-res depth+normal polish + temporal reprojection,
-//   feeding CompositeShadowMask and all deferred point/spot/line lights.
+//   PS4 SSAO draw and runs XeGTAO over a 4-mip linear view-Z pyramid with
+//   min-diff depth-reconstructed geometric normals and 4-frame cyclic rotation.
+// - Full-res mode (BBHOST_GTAO_FULLRES!=0, default on): runs 3x4 XeGTAO at full
+//   render resolution and feeds the 3x3 bilateral + variance-guided temporal
+//   pass directly, skipping the 5x5 upsample pass.
+// - Half-res mode (BBHOST_GTAO_FULLRES=0) or game-SSAO fallback (BBHOST_GTAO=0):
+//   upsamples half-res AO -> full render resolution (R16_SFLOAT) via 5x5 depth-
+//   aware joint bilateral before the 3x3 bilateral + temporal pass.
+// Output feeds CompositeShadowMask and all deferred point/spot/line lights.
 #include "host/gpu_internal.h"
 
 #include <cstdint>
