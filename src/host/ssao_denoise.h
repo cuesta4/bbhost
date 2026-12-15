@@ -4,12 +4,14 @@
 // - When BBHOST_GTAO!=0 (default on) and the camera is valid, skips Bloodborne's
 //   PS4 SSAO draw and runs XeGTAO over a 4-mip linear view-Z pyramid with
 //   min-diff depth-reconstructed geometric normals and 4-frame cyclic rotation.
-// - Full-res mode (BBHOST_GTAO_FULLRES!=0, default on): runs 3x4 XeGTAO at full
-//   render resolution and feeds the 3x3 bilateral + variance-guided temporal
-//   pass directly, skipping the 5x5 upsample pass.
-// - Half-res mode (BBHOST_GTAO_FULLRES=0) or game-SSAO fallback (BBHOST_GTAO=0):
-//   upsamples half-res AO -> full render resolution (R16_SFLOAT) via 5x5 depth-
-//   aware joint bilateral before the 3x3 bilateral + temporal pass.
+// - Resolution mode (BBHOST_GTAO_FULLRES unset = auto, 1 = force full, 0 = force half):
+//   * Auto selects full internal resolution when render_scale_on() is true
+//     (DLSS/FSR/TAA drawing below output size), avoiding double downscaling and
+//     running 3x4 XeGTAO directly into the 3x3 bilateral + temporal pass
+//     (skipping the 5x5 upsample pass).
+//   * Otherwise (native resolution / no upscaler / native AA) selects half-res
+//     4x4 XeGTAO + 5x5 depth-aware joint-bilateral upsample -> full res.
+// - Game-SSAO fallback (BBHOST_GTAO=0) uses the 5x5 upsample + temporal pass.
 // Output feeds CompositeShadowMask and all deferred point/spot/line lights.
 #include "host/gpu_internal.h"
 

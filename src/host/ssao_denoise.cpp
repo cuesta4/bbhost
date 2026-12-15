@@ -1,5 +1,6 @@
 #include "host/ssao_denoise.h"
 
+#include "engine/render_scale.h"
 #include "host/shaders/gtao.spv.h"
 #include "host/shaders/gtao_depth_mip.spv.h"
 #include "host/shaders/ssao_bilateral_h.spv.h"
@@ -20,6 +21,7 @@ struct Img {
     VkImage image = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     ImageMemory memory{};
+    std::uint32_t w = 0, h = 0;
 };
 
 struct MipImg {
@@ -87,7 +89,8 @@ static_assert(sizeof(Pass2Push) == 128);
 
 struct Stats {
     std::atomic<std::uint64_t> frames{0};
-    std::atomic<std::uint64_t> gtao_frames{0};
+    std::atomic<std::uint64_t> gtao_full_frames{0};
+    std::atomic<std::uint64_t> gtao_half_frames{0};
     std::atomic<std::uint64_t> temporal_frames{0};
     std::atomic<std::uint64_t> reads{0};
     bool logged_first = false;
@@ -127,27 +130,45 @@ float env_float(const char* name, float def, float lo, float hi) {
     return std::clamp(v, lo, hi);
 }
 
-bool gtao_fullres() {
-    static const bool on = [] {
+// -1 = auto (full internal res when an upscaler downscales 3D via render_scale_on(),
+//             half-res at native resolution), 0 = force half-res, 1 = force full-res.
+int gtao_fullres_override() {
+    static const int mode = [] {
         const char* e = std::getenv("BBHOST_GTAO_FULLRES");
-        return !(e && *e == '0');
+        if (!e || !*e) return -1;
+        return *e == '0' ? 0 : 1;
     }();
-    return on;
+    return mode;
+}
+
+bool gtao_fullres_now() {
+    const int ov = gtao_fullres_override();
+    return ov >= 0 ? (ov != 0) : render_scale_on();
 }
 
 void log_stats(const char* tag) {
     const std::uint64_t frames = g_stats.frames.load(std::memory_order_relaxed);
-    const std::uint64_t gtao = g_stats.gtao_frames.load(std::memory_order_relaxed);
+    const std::uint64_t full = g_stats.gtao_full_frames.load(std::memory_order_relaxed);
+    const std::uint64_t half = g_stats.gtao_half_frames.load(std::memory_order_relaxed);
     const std::uint64_t temp = g_stats.temporal_frames.load(std::memory_order_relaxed);
     const std::uint64_t reads = g_stats.reads.load(std::memory_order_relaxed);
-    host_log("gpu: SSAO/GTAO (%s, %s R16F): %llu frames (%llu GTAO, %llu game-SSAO; %llu temporal), %llu light reads",
-             tag, gtao_fullres() ? "full-res" : "half->full", static_cast<unsigned long long>(frames),
-             static_cast<unsigned long long>(gtao), static_cast<unsigned long long>(frames - gtao),
+    const int ov = gtao_fullres_override();
+    const char* policy = ov < 0 ? "auto" : ov ? "forced-full" : "forced-half";
+    host_log("gpu: SSAO/GTAO (%s, %s R16F): %llu frames (%llu full-GTAO, %llu half-GTAO, %llu game-SSAO; %llu temporal), %llu light reads",
+             tag, policy, static_cast<unsigned long long>(frames), static_cast<unsigned long long>(full),
+             static_cast<unsigned long long>(half), static_cast<unsigned long long>(frames - full - half),
              static_cast<unsigned long long>(temp), static_cast<unsigned long long>(reads));
 }
 
+void destroy_img(Img& im) {
+    if (im.view) defer_destroy_view(im.view);
+    if (im.image) defer_destroy_image(im.image, im.memory);
+    im = {};
+}
+
 bool create_img_locked(Img& out, std::uint32_t w, std::uint32_t h, VkFormat fmt) {
-    if (out.image) return true;
+    if (out.image && out.w == w && out.h == h) return true;
+    destroy_img(out);
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = fmt;
@@ -180,13 +201,9 @@ bool create_img_locked(Img& out, std::uint32_t w, std::uint32_t h, VkFormat fmt)
         out = {};
         return false;
     }
+    out.w = w;
+    out.h = h;
     return true;
-}
-
-void destroy_img(Img& im) {
-    if (im.view) defer_destroy_view(im.view);
-    if (im.image) defer_destroy_image(im.image, im.memory);
-    im = {};
 }
 
 void destroy_mip_img(MipImg& m) {
@@ -410,7 +427,7 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
 
     UpscaleCameraState cur_cam{};
     upscale_ssao_camera_locked(cur_cam);
-    const bool full_gtao = gtao_fullres();
+    const bool full_gtao = gtao_fullres_now();
     const std::uint32_t gw = full_gtao ? w : hw;
     const std::uint32_t gh = full_gtao ? h : hh;
     bool run_gtao = gtao_enabled() && cur_cam.valid && gw >= 8 && gh >= 8;
@@ -577,7 +594,7 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
             half_ao_source = slot.gtao_ao.view;
             half_depth_source = slot.viewz_mips.mip_view[0];
             used_gtao = true;
-            g_stats.gtao_frames.fetch_add(1, std::memory_order_relaxed);
+            (full_gtao ? g_stats.gtao_full_frames : g_stats.gtao_half_frames).fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -767,7 +784,8 @@ void shutdown_locked() {
         g_linear_clamp = VK_NULL_HANDLE;
     }
     g_stats.frames.store(0, std::memory_order_relaxed);
-    g_stats.gtao_frames.store(0, std::memory_order_relaxed);
+    g_stats.gtao_full_frames.store(0, std::memory_order_relaxed);
+    g_stats.gtao_half_frames.store(0, std::memory_order_relaxed);
     g_stats.temporal_frames.store(0, std::memory_order_relaxed);
     g_stats.reads.store(0, std::memory_order_relaxed);
     g_stats.logged_first = g_stats.logged_100 = false;
