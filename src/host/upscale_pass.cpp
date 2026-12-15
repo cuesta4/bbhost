@@ -1195,7 +1195,7 @@ bool ember_pipeline_locked() {
     sli.bindingCount = 5;
     sli.pBindings = binds;
     if (vkCreateDescriptorSetLayout(g.device, &sli, nullptr, &g_ember_set_layout) != VK_SUCCESS) return false;
-    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 24};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &g_ember_set_layout;
@@ -1228,7 +1228,7 @@ bool embers_on() {
     return on;
 }
 
-bool record_embers(VkCommandBuffer cb, const OwnImage& picture, const RtImage& scene, const RtImage& glow) {
+bool record_embers(VkCommandBuffer cb, const OwnImage& picture, const RtImage& scene, const RtImage& glow, float jitter_x, float jitter_y) {
     if (!embers_on() || !ember_pipeline_locked() || !scene.view || !glow.view) return false;
     if (!g_embers.image &&
         !make(g_embers, VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -1258,7 +1258,11 @@ bool record_embers(VkCommandBuffer cb, const OwnImage& picture, const RtImage& s
         wr[k].pImageInfo = &infos[k];
     }
     vkUpdateDescriptorSets(g.device, 5, wr, 0, nullptr);
-    const std::uint32_t pc[4] = {g_ow, g_oh, g_w, g_h};
+    const struct {
+        std::uint32_t ow, oh, w, h;
+        float jx, jy;
+    } pc{g_ow, g_oh, g_w, g_h, jitter_x, jitter_y};
+    static_assert(sizeof(pc) == 24);
     // The scene and the glow were drawn into: their writes before the reads.
     barrier(cb, scene.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
@@ -1269,7 +1273,7 @@ bool record_embers(VkCommandBuffer cb, const OwnImage& picture, const RtImage& s
     g_embers.initialised = true;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ember_pipeline);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ember_layout, 0, 1, &set, 0, nullptr);
-    vkCmdPushConstants(cb, g_ember_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    vkCmdPushConstants(cb, g_ember_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cb, (g_ow + 15) / 16, (g_oh + 15) / 16, 1);
     barrier(cb, g_embers.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
@@ -2288,7 +2292,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     profile_begin_locked(&g_prof_embers);
     // (TAA has its own, in its pass: Numity1504's TAA form, kept out of its history.)
     if (glow && method != kUpscaleTaa && !test_view() && glow->width == scene.width && glow->height == scene.height &&
-        record_embers(cb, *picture_p, scene, *glow))
+        record_embers(cb, *picture_p, scene, *glow, jitter_x, jitter_y))
         picture_p = &g_embers;
     profile_end_locked();
     const OwnImage& picture = *picture_p;
