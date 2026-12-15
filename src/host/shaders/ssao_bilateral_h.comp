@@ -1,18 +1,22 @@
 #version 460
-// Pass 1 of spatial-temporal SSAO denoiser: 9-tap horizontal depth+normal
-// bilateral filter on channel R of Bloodborne's SSAO+shadow target.
+// Pass 1 of spatial-temporal SSAO denoiser: 5x5 depth-aware joint bilateral
+// upsample from Bloodborne's half-res SSAO (0x... 852x480, channel R) and
+// half-res depth to full render resolution (1704x960 R16F), eliminating 2x2
+// silhouette bleeding behind objects (vases, pillars) and 4x4 dither noise
+// while preserving real SSAO on thin foliage.
 // Compiled offline (tools/build_shaders.sh) into ssao_bilateral_h.spv.h.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform texture2D ssao_src;
-layout(set = 0, binding = 1) uniform texture2D depth_tex;
-layout(set = 0, binding = 2) uniform texture2D normal_tex;
+layout(set = 0, binding = 0) uniform texture2D half_ssao;   // RGBA8 half-res SSAO (channel R)
+layout(set = 0, binding = 1) uniform texture2D half_depth;  // R32F half-res depth used by SSAO
+layout(set = 0, binding = 2) uniform texture2D full_depth;  // R32F full-res depth snapshot
 layout(set = 0, binding = 3) uniform sampler smp;
 layout(set = 0, binding = 4, r16f) uniform writeonly image2D dst_ao;
 
 layout(push_constant) uniform Params {
     vec4 now_proj;  // tan_x, tan_y, A, r2w (linear z = r2w / (raw - A)); w == 0 -> fallback
-    uint width, height, reverse_z, pad;
+    uint width, height, half_w, half_h;
+    uint reverse_z, pad0, pad1, pad2;
 } pc;
 
 float linear_depth(float raw) {
@@ -26,43 +30,50 @@ float linear_depth(float raw) {
     return 1.0 / max(p, 1e-4);
 }
 
-vec3 unpack_normal(vec3 rgb) {
-    vec3 n = rgb * 2.0 - 1.0;
-    float l2 = dot(n, n);
-    return l2 > 1e-4 ? n * inversesqrt(l2) : vec3(0.0, 0.0, 1.0);
-}
-
 void main() {
     const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
     const int w = int(pc.width), h = int(pc.height);
     if (xy.x >= w || xy.y >= h) return;
 
-    const float ao_c = texelFetch(sampler2D(ssao_src, smp), xy, 0).r;
-    const float dc = linear_depth(texelFetch(sampler2D(depth_tex, smp), xy, 0).r);
+    const int hw = int(pc.half_w), hh = int(pc.half_h);
+    const vec2 uv = (vec2(xy) + 0.5) / vec2(float(w), float(h));
+    const vec2 hpos = uv * vec2(float(hw), float(hh)) - 0.5;
+    const ivec2 hc = clamp(ivec2(floor(hpos + 0.5)), ivec2(0), ivec2(hw - 1, hh - 1));
+
+    const float dc = linear_depth(texelFetch(sampler2D(full_depth, smp), xy, 0).r);
     if (dc >= 50000.0) {
-        imageStore(dst_ao, xy, vec4(ao_c, 0.0, 0.0, 0.0));
+        imageStore(dst_ao, xy, vec4(1.0, 0.0, 0.0, 0.0));
         return;
     }
-    const vec3 nc = unpack_normal(texelFetch(sampler2D(normal_tex, smp), xy, 0).rgb);
-    const float inv_dtol = 1.0 / max(dc * 0.015 + 0.02, 1e-4);
 
-    // Gaussian weights for |dx| = 0..4 (sigma = 2.5)
-    const float kW[5] = float[5](1.0, 0.9231, 0.7261, 0.4868, 0.2780);
-    float sum = ao_c;
-    float wsum = 1.0;
-    for (int dx = -4; dx <= 4; ++dx) {
-        if (dx == 0) continue;
-        const ivec2 q = ivec2(clamp(xy.x + dx, 0, w - 1), xy.y);
-        const float di = linear_depth(texelFetch(sampler2D(depth_tex, smp), q, 0).r);
-        const float dz = abs(dc - di) * inv_dtol;
-        if (dz > 2.2) continue;
-        const vec3 ni = unpack_normal(texelFetch(sampler2D(normal_tex, smp), q, 0).rgb);
-        const float nd = max(0.0, dot(nc, ni));
-        const float nw = (nd * nd) * (nd * nd);
-        const float dw = 1.0 / (1.0 + dz * dz * 3.0);
-        const float wt = kW[abs(dx)] * dw * nw;
-        sum += texelFetch(sampler2D(ssao_src, smp), q, 0).r * wt;
-        wsum += wt;
+    const float inv_dtol = 1.0 / max(dc * 0.015 + 0.02, 1e-4);
+    float sum = 0.0;
+    float wsum = 0.0;
+    float best_dz = 1e9;
+    float best_ao = 1.0;
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        const int hy = clamp(hc.y + dy, 0, hh - 1);
+        for (int dx = -2; dx <= 2; ++dx) {
+            const int hx = clamp(hc.x + dx, 0, hw - 1);
+            const ivec2 hq = ivec2(hx, hy);
+            const float ao = texelFetch(sampler2D(half_ssao, smp), hq, 0).r;
+            const float di = linear_depth(texelFetch(sampler2D(half_depth, smp), hq, 0).r);
+            const float dz = abs(dc - di) * inv_dtol;
+            if (dz < best_dz) {
+                best_dz = dz;
+                best_ao = ao;
+            }
+            if (dz > 2.5) continue;
+            const vec2 dd = vec2(hq) - hpos;
+            const float sw = exp(-dot(dd, dd) * 0.38);
+            const float dw = 1.0 / (1.0 + dz * dz * 4.0);
+            const float wt = sw * dw;
+            sum += ao * wt;
+            wsum += wt;
+        }
     }
-    imageStore(dst_ao, xy, vec4(sum / wsum, 0.0, 0.0, 0.0));
+
+    const float out_ao = wsum > 1e-5 ? (sum / wsum) : best_ao;
+    imageStore(dst_ao, xy, vec4(clamp(out_ao, 0.0, 1.0), 0.0, 0.0, 0.0));
 }
