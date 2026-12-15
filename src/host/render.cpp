@@ -362,8 +362,12 @@ struct GfxPipeline {
     // creating a deferred fallback under the readers' lock: stage 4b's pool reads it through handle_of().
     VkPipeline pipeline = VK_NULL_HANDLE;
     std::shared_ptr<const ObjectDraw> objects;
+    std::shared_ptr<const ObjectDraw> fx_objects;  // 2x2 VRS premultiplied accumulation into private RGBA16F field
     ShaderStage vs, ps, gs;
     bool particle = false;
+    std::uint8_t fx_write_targets = 0;  // bit t: writes RGB of target t in the filtered particle VRS path
+    bool fx_writes_scene_alpha = false;  // target 0 mask includes alpha with a non-identity alpha blend
+    std::uint32_t fx_alpha_eq = 0;       // packed (srcA | dstA<<8 | opA<<16) of target 0 for diagnostics
     // A pass of the game's velocity map (the motion blur's) by its pixel
     // shader, for the upscaler's motion (upscale_pass.cpp): the scale its
     // velocity is written with is that shader's constant `velo_dw` (and the
@@ -5195,6 +5199,17 @@ bool spirv_early_tests_matter(const std::vector<std::uint32_t>& spirv) {
     }
     return kill && !depth;
 }
+// Whether a pixel shader can discard or write depth: unsafe for 2x2 coarse shading.
+bool spirv_ps_discards_or_writes_depth(const std::vector<std::uint32_t>& spirv) {
+    for (std::size_t i = 5; i < spirv.size();) {
+        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (n == 0) break;
+        if (op == 252 || op == 4416 || op == 5338) return true;  // OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation
+        if (op == 16 && n >= 3 && i + 2 < spirv.size() && spirv[i + 2] == 12) return true;  // OpExecutionMode DepthReplacing
+        i += n;
+    }
+    return false;
+}
 // Whether a module declares OpExecutionMode EarlyFragmentTests: what a pixel
 // shader was translated with, which a capture records for gcnlift.
 bool spirv_has_early_fragment_tests(const std::vector<std::uint32_t>& spirv) {
@@ -6102,6 +6117,10 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
         return false;
     }
     pl.objects = pre->objects;
+    pl.fx_objects = pre->fx_objects;
+    pl.fx_write_targets = pre->fx_write_targets;
+    pl.fx_writes_scene_alpha = pre->fx_writes_scene_alpha;
+    pl.fx_alpha_eq = pre->fx_alpha_eq;
     pl.pipeline = pre->pipeline;
     pl.library = pre->library;
     pl.generic = pre->generic;
@@ -11498,9 +11517,10 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     // buffers) is built whole: its layout has a set past the shared ones,
     // which the fragment library a pixel shader shares does not.
     // A shared library can also serve full-rate draws. Keep the coarse rate local to this pipeline.
-    // Only the two full-resolution deferred lighting passes. AO and shadow masks keep their own sample grids.
+    // Only the two full-resolution deferred lighting passes use direct 2x2 VRS.
+    // Particles shade at 2x2 only through the filtered offscreen field (fx_objects below).
     const bool lighting = g.lighting_vrs && (pl.name == "8747a367+3fe9e964" || pl.name == "8747a367+d92266b9");
-    const bool coarse = g.set_fragment_rate && pl.ps.module && ((g.particle_vrs && pl.particle) || lighting);
+    const bool coarse = g.set_fragment_rate && pl.ps.module && lighting;
     const bool linked = !coarse && use_pipeline_library() && pl.layout && !pl.tess_set_layout && !pl.gs_native;
     const char* const owner = t_library_owner;
     t_library_owner = pl.name.c_str();
@@ -11633,6 +11653,65 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
         if (ok) {
             draw->prepare(f, vi, ia.topology, pl.tess_hw ? ts.patchControlPoints : 0);
             draw->coarse = coarse;
+            pl.fx_objects.reset();
+            pl.fx_write_targets = 0;
+            pl.fx_writes_scene_alpha = false;
+            pl.fx_alpha_eq = 0;
+            // Eligible blended particle draws get a 2x2 premultiplied-accumulation ObjectDraw
+            // targeting private RGBA16F fields; cutouts (discard), depth/stencil writers, and
+            // unsupported blend modes stay at 1x1 on `pl.objects`.
+            if (g.set_fragment_rate && g.particle_vrs && pl.particle && pl.ps.module && !f.rasterizer_discard && !f.depth_write &&
+                !(s.gx_blend && s.gx_blend->alpha_to_coverage) && !pl.clip_discard && pl.ps.meta().store_buffers.empty() &&
+                !pl.ps.meta().untraced_stores && !f.blends.empty() && f.blends.size() <= 2 &&
+                !spirv_ps_discards_or_writes_depth(pl.ps.meta().spirv)) {
+                const auto stencil_keeps = [](const VkStencilOpState& st) {
+                    return st.failOp == VK_STENCIL_OP_KEEP && st.passOp == VK_STENCIL_OP_KEEP && st.depthFailOp == VK_STENCIL_OP_KEEP;
+                };
+                bool fx_ok = !f.stencil_test || (stencil_keeps(f.front) && stencil_keeps(f.back));
+                std::uint8_t write_targets = 0;
+                auto fx_draw = std::make_shared<ObjectDraw>(*draw);
+                fx_draw->coarse = true;
+                for (std::uint32_t i = 0; fx_ok && i < f.blends.size(); ++i) {
+                    const auto& b = f.blends[i];
+                    if ((b.colorWriteMask & 0x7u) == 0) {
+                        fx_draw->blend[i] = VK_FALSE;
+                        fx_draw->masks[i] = 0;
+                        continue;
+                    }
+                    if (!b.blendEnable || b.colorBlendOp != VK_BLEND_OP_ADD) {
+                        fx_ok = false;
+                        break;
+                    }
+                    const bool src_ok = b.srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA || b.srcColorBlendFactor == VK_BLEND_FACTOR_ONE;
+                    const bool over = src_ok && b.dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                    const bool add = src_ok && b.dstColorBlendFactor == VK_BLEND_FACTOR_ONE;
+                    if (!over && !add) {
+                        fx_ok = false;
+                        break;
+                    }
+                    write_targets |= static_cast<std::uint8_t>(1u << i);
+                    fx_draw->blend[i] = VK_TRUE;
+                    fx_draw->masks[i] = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+                    if (over) {
+                        fx_draw->equations[i] = {b.srcColorBlendFactor, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+                                                 VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
+                    } else {
+                        fx_draw->equations[i] = {b.srcColorBlendFactor, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD,
+                                                 VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD};
+                    }
+                }
+                if (fx_ok && (write_targets & 1u)) {
+                    const auto& b0 = f.blends[0];
+                    const bool alpha_noop = b0.srcAlphaBlendFactor == VK_BLEND_FACTOR_ZERO &&
+                                            b0.dstAlphaBlendFactor == VK_BLEND_FACTOR_ONE && b0.alphaBlendOp == VK_BLEND_OP_ADD;
+                    pl.fx_writes_scene_alpha = (b0.colorWriteMask & VK_COLOR_COMPONENT_A_BIT) != 0 && !alpha_noop;
+                    pl.fx_alpha_eq = static_cast<std::uint32_t>(b0.srcAlphaBlendFactor) |
+                                     (static_cast<std::uint32_t>(b0.dstAlphaBlendFactor) << 8) |
+                                     (static_cast<std::uint32_t>(b0.alphaBlendOp) << 16);
+                    pl.fx_write_targets = write_targets;
+                    pl.fx_objects = std::move(fx_draw);
+                }
+            }
             pl.objects = std::move(draw);
             pl.raster_discard = f.rasterizer_discard;
             if (content_key && !t_replaying) recipe_note_created(pl, content_key);
