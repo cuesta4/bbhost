@@ -49,21 +49,27 @@ vec3 reconstruct_geom_normal(ivec2 hxy, vec2 uv, vec3 P_raw, float zc, vec3 V, i
     const float zt = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(hxy.x, max(hxy.y - 1, 0)), 0).r;
     const float zb = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(hxy.x, min(hxy.y + 1, gh - 1)), 0).r;
 
-    const float dzl = abs(zl - zc), dzr = abs(zr - zc);
-    const float dzt = abs(zt - zc), dzb = abs(zb - zc);
+    const float dzl = hxy.x > 0 ? abs(zl - zc) : 1e9;
+    const float dzr = hxy.x + 1 < gw ? abs(zr - zc) : 1e9;
+    const float dzt = hxy.y > 0 ? abs(zt - zc) : 1e9;
+    const float dzb = hxy.y + 1 < gh ? abs(zb - zc) : 1e9;
     const float edge_tol = zc * 0.12 + 0.10;
     if (min(dzl, dzr) > edge_tol || min(dzt, dzb) > edge_tol) return V;
 
-    const vec3 dPdx = dzl < dzr
+    // Scale derivatives into pixel-normalized units (~1.0) before the cross
+    // product so dot(n, n) stays O(1) at every depth and resolution instead of
+    // underflowing below epsilon on close surfaces at high/full resolution.
+    const float norm_scale = float(gh) / max(zc, 1e-4);
+    const vec3 dPdx = (dzl < dzr
         ? (P_raw - view_pos_at(uv - vec2(pc.inv_size.x, 0.0), zl))
-        : (view_pos_at(uv + vec2(pc.inv_size.x, 0.0), zr) - P_raw);
-    const vec3 dPdy = dzt < dzb
+        : (view_pos_at(uv + vec2(pc.inv_size.x, 0.0), zr) - P_raw)) * norm_scale;
+    const vec3 dPdy = (dzt < dzb
         ? (view_pos_at(uv - vec2(0.0, pc.inv_size.y), zt) - P_raw)
-        : (P_raw - view_pos_at(uv + vec2(0.0, pc.inv_size.y), zb));
+        : (P_raw - view_pos_at(uv + vec2(0.0, pc.inv_size.y), zb))) * norm_scale;
 
     const vec3 n = cross(dPdy, dPdx);
     const float nl2 = dot(n, n);
-    if (nl2 <= 1e-10) return V;
+    if (nl2 <= 1e-12) return V;
     vec3 N = n * inversesqrt(nl2);
     if (dot(N, V) < 0.0) N = -N;
     return N;
