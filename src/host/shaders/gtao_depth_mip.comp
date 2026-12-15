@@ -1,0 +1,74 @@
+#version 460
+// Builds a 3-mip linear view-Z pyramid (mip 0: hw x hh, mip 1: hw/2 x hh/2,
+// mip 2: hw/4 x hh/4) from Bloodborne's half-res NDC depth in a single 16x16
+// shared-memory dispatch so half-res GTAO gets cache-coherent mip taps with
+// zero per-tap depth-decode divisions.
+// Compiled offline (tools/build_shaders.sh) into gtao_depth_mip.spv.h.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D half_depth;
+layout(set = 0, binding = 1) uniform sampler smp;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_mip0;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D dst_mip1;
+layout(set = 0, binding = 4, r32f) uniform writeonly image2D dst_mip2;
+
+layout(push_constant) uniform Params {
+    vec4 now_proj;  // tan_x, tan_y, A, r2w
+    uint w0, h0, w1, h1;
+    uint w2, h2, pad0, pad1;
+} pc;
+
+shared float s_z0[16][16];
+shared float s_z1[8][8];
+
+float linear_z(float raw) {
+    float denom = raw - pc.now_proj.z;
+    if (abs(denom) < 1e-7) return 1e5;
+    float d = pc.now_proj.w / denom;
+    return d > 0.0 ? min(d, 1e5) : 1e5;
+}
+
+// XeGTAO-style weighted depth average: prefers nearer-to-farthest coherent
+// surfaces without letting a single 1-pixel outlier dominate a distant wall.
+float reduce4(float a, float b, float c, float d) {
+    float mx = max(max(a, b), max(c, d));
+    float tol = max(mx * 0.15, 0.25);
+    float wa = clamp(1.0 - (mx - a) / tol, 0.05, 1.0);
+    float wb = clamp(1.0 - (mx - b) / tol, 0.05, 1.0);
+    float wc = clamp(1.0 - (mx - c) / tol, 0.05, 1.0);
+    float wd = clamp(1.0 - (mx - d) / tol, 0.05, 1.0);
+    return (a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd);
+}
+
+void main() {
+    const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 q = clamp(gid, ivec2(0), ivec2(int(pc.w0) - 1, int(pc.h0) - 1));
+    const float z = linear_z(texelFetch(sampler2D(half_depth, smp), q, 0).r);
+    s_z0[lid.y][lid.x] = z;
+    if (gid.x < int(pc.w0) && gid.y < int(pc.h0)) {
+        imageStore(dst_mip0, gid, vec4(z, 0.0, 0.0, 0.0));
+    }
+    barrier();
+
+    if ((lid.x & 1) == 0 && (lid.y & 1) == 0) {
+        const float z1 = reduce4(s_z0[lid.y][lid.x], s_z0[lid.y][lid.x + 1],
+                                 s_z0[lid.y + 1][lid.x], s_z0[lid.y + 1][lid.x + 1]);
+        s_z1[lid.y >> 1][lid.x >> 1] = z1;
+        const ivec2 g1 = gid >> 1;
+        if (g1.x < int(pc.w1) && g1.y < int(pc.h1)) {
+            imageStore(dst_mip1, g1, vec4(z1, 0.0, 0.0, 0.0));
+        }
+    }
+    barrier();
+
+    if ((lid.x & 3) == 0 && (lid.y & 3) == 0) {
+        const int x1 = lid.x >> 1, y1 = lid.y >> 1;
+        const float z2 = reduce4(s_z1[y1][x1], s_z1[y1][x1 + 1],
+                                 s_z1[y1 + 1][x1], s_z1[y1 + 1][x1 + 1]);
+        const ivec2 g2 = gid >> 2;
+        if (g2.x < int(pc.w2) && g2.y < int(pc.h2)) {
+            imageStore(dst_mip2, g2, vec4(z2, 0.0, 0.0, 0.0));
+        }
+    }
+}

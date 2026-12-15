@@ -25477,6 +25477,14 @@ static bool draw_impl(const GpuDraw& d) {
             g_ssao_normal_base = image_base(stage_images[1].images[1]);
             g_ssao_half_target_base = s.color[0]->base;
             g_ssao_ready = true;
+            // When half-res GTAO is active and the camera is ready, skip Bloodborne's PS4 SSAO
+            // draw so we pay ~0 net GPU cost (GTAO replaces it before CompositeShadowMask & lights).
+            if (ssao_denoise::gtao_ready_locked() && !part && !(run && run->list) &&
+                s.color[0]->width >= 4 && s.color[0]->height >= 4 &&
+                g_ssao_half_depth_base && g_ssao_depth_snap_base && !std::getenv("BBHOST_CAPTURE_DRAW")) {
+                rt_written(*s.color[0]);
+                return true;
+            }
         } else if (g_ssao_ready && g_ssao_half_target_base && g_ssao_half_depth_base && g_ssao_depth_snap_base && g_ssao_normal_base) {
             for (std::size_t i = 0; i < stage_images[1].images.size(); ++i) {
                 auto& im = stage_images[1].images[i];

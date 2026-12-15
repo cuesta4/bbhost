@@ -1,0 +1,167 @@
+#version 460
+// Half-resolution XeGTAO (Jimenez et al. 2016) replacing Bloodborne's PS4 SSAO
+// pass (0b0acf50+cbbca5dc): 3 slices x 3 steps per side over a 3-mip linear
+// view-Z pyramid, world->view normal transform, spatio-temporal R2 rotation
+// integrated by our full-res joint-bilateral upsample & temporal denoiser.
+// Compiled offline (tools/build_shaders.sh) into gtao.spv.h.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D viewz_mips;   // R32F 3-mip linear view-Z pyramid (hw x hh)
+layout(set = 0, binding = 1) uniform texture2D full_normal;  // RGBA8 full-res world-space G-buffer normal
+layout(set = 0, binding = 2) uniform sampler clamp_smp;
+layout(set = 0, binding = 3, r16f) uniform writeonly image2D dst_ao;
+
+layout(push_constant) uniform Params {
+    vec4 now_proj;    // tan_x, tan_y, A, r2w
+    vec4 cam_r0;      // camera-to-world row 0 (xyz)
+    vec4 cam_r1;      // row 1
+    vec4 cam_r2;      // row 2
+    vec4 tuning;      // x: radius (m), y: power, z: falloff_mul, w: falloff_add
+    vec2 inv_half;    // 1 / (hw, hh)
+    uint half_w, half_h;
+    uint full_w, full_h, frame_idx, pad;
+} pc;
+
+const float PI = 3.14159265359;
+const float HALF_PI = 1.57079632679;
+
+vec3 view_pos_at(vec2 uv, float z) {
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * pc.now_proj.x, -ndc.y * pc.now_proj.y, 1.0) * z;
+}
+
+float ign(vec2 p) {
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+float fast_acos(float x) {
+    float ax = abs(x);
+    float res = -0.156583 * ax + HALF_PI;
+    res *= sqrt(max(0.0, 1.0 - ax));
+    return x >= 0.0 ? res : PI - res;
+}
+
+void main() {
+    const ivec2 hxy = ivec2(gl_GlobalInvocationID.xy);
+    const int hw = int(pc.half_w), hh = int(pc.half_h);
+    if (hxy.x >= hw || hxy.y >= hh) return;
+
+    const float zc = texelFetch(sampler2D(viewz_mips, clamp_smp), hxy, 0).r;
+    if (zc >= 50000.0 || zc <= 0.001) {
+        imageStore(dst_ao, hxy, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    const vec2 uv = (vec2(hxy) + 0.5) * pc.inv_half;
+    const vec3 P_raw = view_pos_at(uv, zc);
+    const vec3 V = normalize(-P_raw);
+    // Tiny bias toward camera avoids depth-precision self-occlusion on flat walls.
+    const vec3 P = P_raw + V * (zc * 0.002 + 0.002);
+
+    // Sample world-space G-buffer normal at matching full-res pixel and rotate to view space (R^T * Nw).
+    const ivec2 fxy = clamp(ivec2(uv * vec2(pc.full_w, pc.full_h)), ivec2(0), ivec2(int(pc.full_w) - 1, int(pc.full_h) - 1));
+    vec3 nw = texelFetch(sampler2D(full_normal, clamp_smp), fxy, 0).rgb * 2.0 - 1.0;
+    float nl2 = dot(nw, nw);
+    nw = nl2 > 1e-4 ? nw * inversesqrt(nl2) : vec3(0.0, 1.0, 0.0);
+    vec3 N = normalize(vec3(
+        nw.x * pc.cam_r0.x + nw.y * pc.cam_r1.x + nw.z * pc.cam_r2.x,
+        nw.x * pc.cam_r0.y + nw.y * pc.cam_r1.y + nw.z * pc.cam_r2.y,
+        nw.x * pc.cam_r0.z + nw.y * pc.cam_r1.z + nw.z * pc.cam_r2.z
+    ));
+    // Double-sided foliage cards can have back-facing normals: flip toward camera.
+    if (dot(N, V) < 0.0) N = -N;
+
+    const float radius = pc.tuning.x;
+    const float power = pc.tuning.y;
+    const float falloff_mul = pc.tuning.z;  // -1 / (radius * (1 - start))
+    const float falloff_add = pc.tuning.w;  //  1 / (1 - start)
+
+    // Convert world-space radius to half-res pixels at depth zc (fade out distant sub-pixel geometry).
+    const float px_per_m = (0.5 * float(hh)) / max(zc * pc.now_proj.y, 1e-4);
+    const float raw_screen_radius = radius * px_per_m;
+    const float fade_near = clamp((raw_screen_radius - 1.0) * 0.5, 0.0, 1.0);
+    if (fade_near <= 0.0) {
+        imageStore(dst_ao, hxy, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    const float screen_radius = clamp(raw_screen_radius, 2.0, 48.0);
+
+    // Spatio-temporal R2/IGN jitter across 64 frames (integrated by ssao_temporal.comp).
+    const float frame_f = float(pc.frame_idx & 63u);
+    const float noise_slice = fract(ign(vec2(hxy)) + frame_f * 0.61803398875);
+    const float noise_step = fract(ign(vec2(hxy) + vec2(17.0, 31.0)) + frame_f * 0.75487766625);
+
+    const int kSlices = 3;
+    const int kSteps = 3;
+    float vis_sum = 0.0;
+
+    for (int s = 0; s < kSlices; ++s) {
+        const float phi = (float(s) + noise_slice) * (PI / float(kSlices));
+        const vec2 omega = vec2(cos(phi), sin(phi));
+
+        // Project view-space normal onto the slice plane spanned by {dir_vec, V}.
+        const vec3 dir_vec = vec3(omega.x, -omega.y, 0.0);
+        const vec3 ortho_dir = dir_vec - dot(dir_vec, V) * V;
+        const vec3 axis = normalize(cross(ortho_dir, V));
+        const vec3 proj_n = N - axis * dot(N, axis);
+        const float proj_n_len = length(proj_n);
+        const vec3 tangent = cross(V, axis);
+        const float cos_n = clamp(dot(proj_n, V) / max(proj_n_len, 1e-5), -1.0, 1.0);
+        const float sgn_n = dot(proj_n, tangent) >= 0.0 ? 1.0 : -1.0;
+        const float n_angle = sgn_n * fast_acos(cos_n);
+
+        const float low_c1 = sin(n_angle);
+        const float low_c2 = -low_c1;
+        float c1 = low_c1;
+        float c2 = low_c2;
+
+        for (int j = 0; j < kSteps; ++j) {
+            // Quadratic distribution concentrates taps near contact creases while reaching full radius.
+            float t = (float(j) + noise_step) / float(kSteps);
+            float step_px = max(1.25, t * t * screen_radius);
+            float mip = clamp(log2(step_px) - 2.0, 0.0, 2.0);
+            vec2 off_uv = omega * (step_px * pc.inv_half);
+
+            // -omega direction (h1)
+            vec2 uv1 = uv - off_uv;
+            if (all(greaterThanEqual(uv1, vec2(0.0))) && all(lessThanEqual(uv1, vec2(1.0)))) {
+                float z1 = textureLod(sampler2D(viewz_mips, clamp_smp), uv1, mip).r;
+                if (z1 < 50000.0) {
+                    vec3 h_vec = view_pos_at(uv1, z1) - P;
+                    float h_len = length(h_vec);
+                    float w = clamp(h_len * falloff_mul + falloff_add, 0.0, 1.0);
+                    float hc = dot(h_vec, V) / max(h_len, 1e-5);
+                    c1 = max(c1, mix(low_c1, hc, w));
+                }
+            }
+
+            // +omega direction (h2)
+            vec2 uv2 = uv + off_uv;
+            if (all(greaterThanEqual(uv2, vec2(0.0))) && all(lessThanEqual(uv2, vec2(1.0)))) {
+                float z2 = textureLod(sampler2D(viewz_mips, clamp_smp), uv2, mip).r;
+                if (z2 < 50000.0) {
+                    vec3 h_vec = view_pos_at(uv2, z2) - P;
+                    float h_len = length(h_vec);
+                    float w = clamp(h_len * falloff_mul + falloff_add, 0.0, 1.0);
+                    float hc = dot(h_vec, V) / max(h_len, 1e-5);
+                    c2 = max(c2, mix(low_c2, hc, w));
+                }
+            }
+        }
+
+        float h1 = -fast_acos(clamp(c1, -1.0, 1.0));
+        float h2 = +fast_acos(clamp(c2, -1.0, 1.0));
+        h1 = n_angle + max(h1 - n_angle, -HALF_PI);
+        h2 = n_angle + min(h2 - n_angle, +HALF_PI);
+
+        float sn = sin(n_angle);
+        float cn = cos(n_angle);
+        float vis = 0.25 * ((-cos(2.0 * h1 - n_angle) + cn + 2.0 * h1 * sn) +
+                            (-cos(2.0 * h2 - n_angle) + cn + 2.0 * h2 * sn));
+        vis_sum += proj_n_len * vis;
+    }
+
+    float ao = clamp(vis_sum / float(kSlices), 0.0, 1.0);
+    ao = mix(1.0, pow(ao, power), fade_near);
+    imageStore(dst_ao, hxy, vec4(ao, 0.0, 0.0, 0.0));
+}
