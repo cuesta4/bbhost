@@ -366,7 +366,10 @@ void upscaler_jitter_sized(int method, uint32_t render_w, uint32_t output_w, uin
 
 float upscaler_mip_bias_sized(int method, uint32_t render_w, uint32_t output_w) {
     if (!method || !render_w || !output_w) return 0.f;
-    return float(std::log2(double(render_w) / output_w)) + (method == kUpscaleTaa ? kTaaMipBias : -1.f);
+    // DLSS (especially Preset K) follows NVIDIA's log2(render/output) rule; FSR2's
+    // extra -1.0 causes specular/normal aliasing and foliage shimmer in motion.
+    const float extra = method == kUpscaleTaa ? kTaaMipBias : (method == 1 ? 0.f : -1.f);
+    return float(std::log2(double(render_w) / output_w)) + extra;
 }
 
 bool upscaler_fsr3_override() {

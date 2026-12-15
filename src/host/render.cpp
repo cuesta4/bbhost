@@ -25406,19 +25406,29 @@ static bool draw_impl(const GpuDraw& d) {
             break;
         }
     }
-    // The upscaler's mip bias: the camera's draws - the G-buffer, the
-    // transparency, each with the G-buffer's depth and not a rect list, as the
-    // jitter takes them (UpscaleFrame) - sample their textures as at the
-    // output size. Shadows (another depth) and the post chain (rect lists)
-    // keep their own.
-    if (g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && g_upscale.ran_flip &&
+    // The upscaler's mip bias: the camera's 3D draws (G-buffer, transparency;
+    // excluding deferred lighting / IBL cubemaps via scene_3d_target) sample
+    // albedo textures as at the output size, while pure linear material maps
+    // (normal / roughness / specular, nfmt != 9) stay at 0 bias to avoid
+    // specular shimmering and fireflies under lighting.
+    if (g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && scene_3d_target(s) && g_upscale.ran_flip &&
         hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8) {
         if (const float bias = upscale_pass_mip_bias_locked(); bias != 0.0f) {
-            for (StageImages& st : stage_images) {
-                for (VkSampler& smp : st.samplers) {
-                    const VkSampler biased = sampler_with_lod_bias(smp, bias);
+            std::uint32_t srgb_imgs = 0;
+            for (std::size_t i = 0; i < stage_images[1].images.size() && i < 32; ++i) {
+                const auto& im = stage_images[1].images[i];
+                if (im.resolved && ((im.w[1] >> 26) & 15u) == 9u) srgb_imgs |= 1u << i;
+            }
+            for (int st = 0; st < 2; ++st) {
+                auto& smps = stage_images[st].samplers;
+                for (std::size_t k = 0; k < smps.size(); ++k) {
+                    if (st == 1 && bias < 0.0f && k < pl.ps_sampler_images.size()) {
+                        const std::uint32_t imgs = pl.ps_sampler_images[k];
+                        if (imgs && !(imgs & srgb_imgs)) continue;
+                    }
+                    const VkSampler biased = sampler_with_lod_bias(smps[k], bias);
                     if (!biased) return false;  // a run part's draw: made in order
-                    smp = biased;
+                    smps[k] = biased;
                 }
             }
         }
