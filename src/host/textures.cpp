@@ -4723,6 +4723,48 @@ VkSampler sampler_effect(VkSampler base, bool sprite) {
     return sprite ? sampler_filtered<true, true>(base) : sampler_filtered<false, true>(base);
 }
 
+VkSampler sampler_minmax(VkSampler base, bool min_mode) {
+    if (!base || !g.has_sampler_minmax) return base;
+    struct Memo {
+        VkSampler base = VK_NULL_HANDLE, out = VK_NULL_HANDLE;
+        bool min_mode = false;
+    };
+    static thread_local Memo memo[32];
+    Memo& m = memo[((reinterpret_cast<std::uintptr_t>(base) >> 4) ^ static_cast<std::uintptr_t>(min_mode)) & 31];
+    if (m.base == base && m.min_mode == min_mode) return m.out;
+    static std::map<std::pair<VkSampler, bool>, VkSampler> made;
+    const auto key = std::make_pair(base, min_mode);
+    VkSampler out = base;
+    if (const auto it = made.find(key); it != made.end()) {
+        out = it->second;
+    } else {
+        if (run_part_stop(kRunStopImages)) return VK_NULL_HANDLE;
+        const auto rec = g_sampler_records.find(base);
+        if (rec != g_sampler_records.end() && !rec->second.compareEnable) {
+            VkSamplerCreateInfo sci = rec->second;
+            VkSamplerReductionModeCreateInfo rci{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
+            rci.reductionMode = min_mode ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
+            sci.pNext = &rci;
+            sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+            sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sci.anisotropyEnable = VK_FALSE;
+            sci.maxAnisotropy = 1.0f;
+            if (vkCreateSampler(g.device, &sci, nullptr, &out) == VK_SUCCESS) {
+                sci.pNext = nullptr;
+                g_sampler_records[out] = sci;
+            } else {
+                out = base;
+            }
+        }
+        cache_rw::Write cw(cache_rw::kSamplers);
+        made[key] = out;
+    }
+    m.base = base;
+    m.out = out;
+    m.min_mode = min_mode;
+    return out;
+}
+
 // Stage 4b.1a's reader path (under cache_rw's shared lock): the sampler made
 // for these words, null when it is not made yet.
 VkSampler sampler_find(const std::uint32_t* s, bool compare) {

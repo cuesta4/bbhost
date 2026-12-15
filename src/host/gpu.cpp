@@ -4986,6 +4986,14 @@ bool init_locked() {
             f12.samplerMirrorClampToEdge = VK_TRUE;
             g.mirror_clamp = true;
         }
+        if (q12.samplerFilterMinmax) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(g.phys, VK_FORMAT_R32_SFLOAT, &fp);
+            if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT) {
+                f12.samplerFilterMinmax = VK_TRUE;
+                g.has_sampler_minmax = true;
+            }
+        }
         if (supported.shaderInt16) f2.features.shaderInt16 = VK_TRUE;
         g.has_f16_math = q12.shaderFloat16 && supported.shaderInt16;
         gcn::set_native_half_rtz(native);

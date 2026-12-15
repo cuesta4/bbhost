@@ -402,6 +402,7 @@ struct Gpu {
     bool shader_objects = false;
     bool lazy_barriers = false;
     bool particle_vrs = false, lighting_vrs = false;
+    bool has_sampler_minmax = false;      // Vulkan 1.2 samplerFilterMinmax + R32_SFLOAT minmax support
     PFN_vkCmdSetFragmentShadingRateKHR set_fragment_rate = nullptr;
     bool has_gpl = false;                 // VK_EXT_graphics_pipeline_library enabled, with fast linking
     bool has_sparse = false;              // sparseBinding + sparseResidencyBuffer on a queue with SPARSE_BINDING
@@ -1965,6 +1966,8 @@ struct RtImage {
     // in GENERAL.
     bool managed_layout = false;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool depth_snapshot = false;                  // R32_SFLOAT colour copy of a depth target (for soft-particle minmax)
+    VkImageView depth_sample_view = VK_NULL_HANDLE;  // depth-aspect-only view for sampling depth-stencil targets
 };
 // The bytes a target covers in guest memory (render.cpp).
 std::size_t rt_size_bytes(const RtImage& r);
@@ -2469,6 +2472,8 @@ VkSampler sampler_nearest(VkSampler base);
 VkSampler sampler_linear(VkSampler base);
 // Effects drop anisotropy. Only sprite textures also force linear texel filtering.
 VkSampler sampler_effect(VkSampler base, bool sprite);
+// Linear reduction sampler (MIN for reverse-Z, MAX for forward-Z) for 2x2 soft-particle depth reads.
+VkSampler sampler_minmax(VkSampler base, bool min_mode);
 // `base` with anisotropic filtering of at least `level` (2-16, the device's
 // limit at most), made once and kept; `base` itself for a depth comparison,
 // a nearest or unmipmapped sampler, one already that sharp or one not made

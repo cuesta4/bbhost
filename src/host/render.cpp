@@ -1969,6 +1969,10 @@ void destroy_rt_image(RtImage& r) {
     invalidate_rt_views(r.base);
     if (r.managed_layout) g_managed_images.erase(r.image);
     defer_destroy_view(r.view);
+    if (r.depth_sample_view) {
+        defer_destroy_view(r.depth_sample_view);
+        r.depth_sample_view = VK_NULL_HANDLE;
+    }
     for (auto& [layer, view] : r.layer_views) defer_destroy_view(view);
     r.layer_views.clear();
     defer_destroy_image(r.image, r.memory);
@@ -2849,6 +2853,19 @@ VkImageView attachment_view(RtImage& r, std::uint32_t layer, std::uint32_t count
     VkImageView view = VK_NULL_HANDLE;
     if (vkCreateImageView(g.device, &vci, nullptr, &view) != VK_SUCCESS) return r.view;
     return r.layer_views[layer] = view;
+}
+
+VkImageView depth_sample_view_locked(RtImage& r) {
+    if (!r.depth || !r.image) return VK_NULL_HANDLE;
+    if (r.format == VK_FORMAT_D32_SFLOAT || r.format == VK_FORMAT_D16_UNORM) return r.view;
+    if (r.depth_sample_view) return r.depth_sample_view;
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = r.image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = r.format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(g.device, &vci, nullptr, &r.depth_sample_view) != VK_SUCCESS) r.depth_sample_view = VK_NULL_HANDLE;
+    return r.depth_sample_view;
 }
 
 // ---- shaders ------------------------------------------------------------------
@@ -13804,6 +13821,7 @@ bool rt_remake_locked(RtImage& r, bool existing_room) {
     RtImage n = r;
     n.image = VK_NULL_HANDLE;
     n.view = VK_NULL_HANDLE;
+    n.depth_sample_view = VK_NULL_HANDLE;
     n.layer_views.clear();
     n.memory = ImageMemory{};
     n.initialised = false;
@@ -15461,6 +15479,7 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
     if (src.view_clear) view_clear_apply_locked(src, kVcwCopy);
     if (dst.view_clear) view_clear_apply_locked(dst, kVcwCopy);
     const bool from_depth = src.depth;
+    dst.depth_snapshot = from_depth;
     rt_written(dst);
     begin_recording_locked();
     render_end_pass_locked();
