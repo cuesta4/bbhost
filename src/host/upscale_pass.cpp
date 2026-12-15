@@ -2661,6 +2661,18 @@ VkImageView upscale_dof_depth_locked(std::uint32_t w, std::uint32_t h) {
 
 bool upscale_camera_noted() { return g_cam_noted; }
 
+bool upscale_ssao_camera_locked(UpscaleCameraState& out) {
+    out = {};
+    if (!g_cam_noted || g_cam_now.tan_x <= 0.0f || g_cam_now.tan_y <= 0.0f || g_cam_now.r2w == 0.0f) return false;
+    out.valid = true;
+    out.tan_x = g_cam_now.tan_x;
+    out.tan_y = g_cam_now.tan_y;
+    out.a = g_cam_now.a;
+    out.r2w = g_cam_now.r2w;
+    std::memcpy(out.rows, g_cam_now.rows, sizeof(out.rows));
+    return true;
+}
+
 void upscale_velo_note_locked(int kind, std::uint64_t base, float kx, float ky) {
     if (kind != 3 && (!std::isfinite(kx) || !std::isfinite(ky) || kx == 0.0f || ky == 0.0f)) return;
     std::lock_guard<std::mutex> lk(g_note_mu);

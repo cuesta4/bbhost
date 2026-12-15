@@ -2114,7 +2114,13 @@ bool upscale_capture_on();
 void upscale_capture_part_draw();  // a run part's draw captured (counted)
 void upscale_capture_note_moving(std::uint64_t index_va);  // a velocity-pass mesh's index buffer
 bool upscale_capture_moving(std::uint64_t index_va);
+struct UpscaleCameraState {
+    bool valid = false;
+    float tan_x = 0.0f, tan_y = 0.0f, a = 0.0f, r2w = 0.0f;
+    float rows[12]{};
+};
 bool upscale_camera_noted();
+bool upscale_ssao_camera_locked(UpscaleCameraState& out);
 // The game's velocity map (the motion blur's) for the upscaler's motion: a
 // pass of it drawn into the target at `base` (`kind` 1: the camera's
 // full-screen pass, 2: a mesh's own, 3: the camera's pass with the camera

@@ -16,6 +16,7 @@
 #include "host/gpu_internal.h"
 #include "host/shader_objects.h"
 #include "host/particle_vrs.h"
+#include "host/ssao_denoise.h"
 #include "host/gpu_markers.h"
 #include "host/gxvk.h"
 #include "host/gxvk_table.h"
@@ -11819,6 +11820,7 @@ void host_gpu_save_pipeline_cache_at_exit() {
     save_pipeline_cache_now(path, false);  // the flag stays set: no save after this one
     if (g.shader_objects) save_shader_objects();
     particle_vrs::log_summary();
+    ssao_denoise::log_summary();
     stage_manifest_save(stage_manifest_path());
     pipeline_manifest_save(pipeline_manifest_path());
     translation_cache_save(translation_cache_path(), true);

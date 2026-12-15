@@ -20,6 +20,7 @@
 #include "host/sparse_mirror.h"
 #include "host/shader_objects.h"
 #include "host/particle_vrs.h"
+#include "host/ssao_denoise.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
@@ -25450,8 +25451,82 @@ static bool draw_impl(const GpuDraw& d) {
                                   !(s.depth->view_clear && s.depth->view_clear_load);
     const bool fx_can_join = fx_pass_eligible && !pl.particle && g_pass.active && g_pass.fx && g_pass.key == (pass_key(s) ^ kFxPassSalt);
     bool fx_target_ok = fx_pass_eligible && (pl.particle || fx_can_join);
-    static bool g_last_fx_reverse_z = true;
+    static bool g_last_fx_reverse_z = false;
     bool fx_reverse_z = g_last_fx_reverse_z;
+    // SSAO stabilization (BBHOST_SSAO_DENOISE=0 disables):
+    // 1. Reuse the W/2 x H/2 farthest-depth copy in half-res SSAO (0b0acf50+cbbca5dc)
+    //    so 1-pixel alpha-tested foliage twigs stop popping into half-res depth and
+    //    casting flashing dark halos onto walls behind them.
+    // 2. Run a 2-pass depth+normal bilateral + camera-reprojected temporal denoiser on
+    //    channel R of the full-res SSAO+shadow target (written by 8747a367+a291c498,
+    //    preserving G/B/A) before deferred lighting reads it.
+    if (ssao_denoise::enabled()) {
+        static std::uint64_t g_ssao_half_depth_base = 0;
+        static std::uint64_t g_ssao_depth_snap_base = 0;
+        static std::uint64_t g_ssao_normal_base = 0;
+        static std::uint64_t g_ssao_target_base = 0;
+        static bool g_ssao_target_ready = false;
+        const std::uint64_t flip_now = hle_video_flip_count();
+        if (pl.name == "0b0acf50+01ae5388" && s.color[0] && !stage_images[1].images.empty() && stage_images[1].images[0].resolved) {
+            g_ssao_target_ready = false;
+            if (const RtImage* snap = find_render_target(image_base(stage_images[1].images[0])); snap && snap->depth_snapshot) {
+                g_ssao_half_depth_base = s.color[0]->base;
+                g_ssao_depth_snap_base = snap->base;
+            }
+        } else if (pl.name == "061fbbf6+f55643de") {
+            g_ssao_target_ready = false;
+        } else if (pl.name == "0b0acf50+cbbca5dc" && stage_images[1].images.size() >= 2 && stage_images[1].images[0].resolved &&
+                   stage_images[1].images[1].resolved) {
+            g_ssao_normal_base = image_base(stage_images[1].images[1]);
+            if (g_ssao_half_depth_base && g_ssao_depth_snap_base && image_base(stage_images[1].images[0]) == g_ssao_half_depth_base) {
+                if (const RtImage* snap = find_render_target(g_ssao_depth_snap_base); snap && snap->depth_snapshot) {
+                    if (part || (run && run->list)) {
+                        run_part_stop(kRunStopOrder);
+                        return false;
+                    }
+                    if (const VkImageView cv = particle_vrs::coarse_depth_view_locked(
+                            *snap, g_last_fx_reverse_z, +[] {
+                                begin_recording_locked();
+                                render_end_pass_locked();
+                            })) {
+                        stage_images[1].images[0].view = cv;
+                        stage_images[1].images[0].slot = 0;
+                        ssao_denoise::note_coarse_depth_sub_locked();
+                    }
+                }
+            }
+        } else if (pl.name == "8747a367+a291c498" && s.color[0] && s.color[0]->format == VK_FORMAT_R8G8B8A8_UNORM) {
+            g_ssao_target_base = s.color[0]->base;
+            g_ssao_target_ready = true;
+        } else if (g_ssao_target_ready && g_ssao_target_base && g_ssao_depth_snap_base && g_ssao_normal_base &&
+                   pl.name != "061fbbf6+11ffdfb5") {
+            for (std::size_t i = 0; i < stage_images[1].images.size(); ++i) {
+                auto& im = stage_images[1].images[i];
+                if (!im.resolved || image_base(im) != g_ssao_target_base) continue;
+                const RtImage* ssao_rt = find_render_target(g_ssao_target_base);
+                const RtImage* depth_rt = find_render_target(g_ssao_depth_snap_base);
+                const RtImage* norm_rt = find_render_target(g_ssao_normal_base);
+                if (ssao_rt && depth_rt && norm_rt) {
+                    if (part || (run && run->list)) {
+                        run_part_stop(kRunStopOrder);
+                        return false;
+                    }
+                    const bool jit = g_upscale.jittered && upscale_jitter_on() && upscaler_method();
+                    const float jx = jit ? upscale_jitter_sign() * g_upscale.jx : 0.0f;
+                    const float jy = jit ? upscale_jitter_sign() * g_upscale.jy : 0.0f;
+                    if (const VkImageView dv = ssao_denoise::denoise_locked(
+                            *ssao_rt, *depth_rt, *norm_rt, g_last_fx_reverse_z, jx, jy, flip_now, +[] {
+                                begin_recording_locked();
+                                render_end_pass_locked();
+                            })) {
+                        im.view = dv;
+                        im.slot = 0;
+                    }
+                }
+                break;
+            }
+        }
+    }
     if (fx_target_ok) {
         GfxFixedState fd;
         fixed_raster_depth(s, fd);
