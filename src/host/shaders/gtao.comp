@@ -1,22 +1,23 @@
 #version 460
-// Half-resolution XeGTAO (Jimenez et al. 2016) replacing Bloodborne's PS4 SSAO
-// pass (0b0acf50+cbbca5dc): 4 slices x 4 steps per side over a 3-mip weighted
-// linear view-Z pyramid, smooth min-diff depth-reconstructed geometric normal
-// (eliminates half-res normal-map aliasing & plank self-occlusion speckles),
-// and 4-frame cyclic Van der Corput rotation integrated by ssao_temporal.comp.
+// XeGTAO (Jimenez et al. 2016) replacing Bloodborne's PS4 SSAO pass
+// (0b0acf50+cbbca5dc): runs either at full render resolution (3 slices x 4
+// steps per side over 4 mips, feeding ssao_temporal.comp directly with zero
+// upsample pass) or half resolution (4 slices x 4 steps over 3 mips). Uses
+// min-diff depth-reconstructed geometric normals (zero normal-map aliasing or
+// plank self-occlusion speckles) and 4-frame cyclic Van der Corput rotation.
 // Compiled offline (tools/build_shaders.sh) into gtao.spv.h.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) uniform texture2D viewz_mips;  // R32F 3-mip linear view-Z pyramid (hw x hh)
+layout(set = 0, binding = 0) uniform texture2D viewz_mips;  // R32F 4-mip linear view-Z pyramid (gw x gh)
 layout(set = 0, binding = 1) uniform sampler clamp_smp;
 layout(set = 0, binding = 2, r16f) uniform writeonly image2D dst_ao;
 
 layout(push_constant) uniform Params {
     vec4 now_proj;    // tan_x, tan_y, A, r2w
     vec4 tuning;      // x: radius (m), y: power, z: falloff_mul, w: falloff_add
-    vec2 inv_half;    // 1 / (hw, hh)
-    uint half_w, half_h;
-    uint frame_idx, pad0, pad1, pad2;
+    vec2 inv_size;    // 1 / (gw, gh)
+    uint gw, gh;
+    uint frame_idx, flags, pad0, pad1;  // flags bit 0: full-res mode
 } pc;
 
 const float PI = 3.14159265359;
@@ -41,11 +42,11 @@ float fast_acos(float x) {
 // Minimum-difference view-space geometric normal from viewz_mips mip 0.
 // Matches the exact geometry the horizon search sees (zero normal-map aliasing
 // or self-occlusion speckles on grazing planks and brick mortar joints).
-vec3 reconstruct_geom_normal(ivec2 hxy, vec2 uv, vec3 P_raw, float zc, vec3 V, int hw, int hh) {
+vec3 reconstruct_geom_normal(ivec2 hxy, vec2 uv, vec3 P_raw, float zc, vec3 V, int gw, int gh) {
     const float zl = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(max(hxy.x - 1, 0), hxy.y), 0).r;
-    const float zr = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(min(hxy.x + 1, hw - 1), hxy.y), 0).r;
+    const float zr = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(min(hxy.x + 1, gw - 1), hxy.y), 0).r;
     const float zt = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(hxy.x, max(hxy.y - 1, 0)), 0).r;
-    const float zb = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(hxy.x, min(hxy.y + 1, hh - 1)), 0).r;
+    const float zb = texelFetch(sampler2D(viewz_mips, clamp_smp), ivec2(hxy.x, min(hxy.y + 1, gh - 1)), 0).r;
 
     const float dzl = abs(zl - zc), dzr = abs(zr - zc);
     const float dzt = abs(zt - zc), dzb = abs(zb - zc);
@@ -53,11 +54,11 @@ vec3 reconstruct_geom_normal(ivec2 hxy, vec2 uv, vec3 P_raw, float zc, vec3 V, i
     if (min(dzl, dzr) > edge_tol || min(dzt, dzb) > edge_tol) return V;
 
     const vec3 dPdx = dzl < dzr
-        ? (P_raw - view_pos_at(uv - vec2(pc.inv_half.x, 0.0), zl))
-        : (view_pos_at(uv + vec2(pc.inv_half.x, 0.0), zr) - P_raw);
+        ? (P_raw - view_pos_at(uv - vec2(pc.inv_size.x, 0.0), zl))
+        : (view_pos_at(uv + vec2(pc.inv_size.x, 0.0), zr) - P_raw);
     const vec3 dPdy = dzt < dzb
-        ? (view_pos_at(uv - vec2(0.0, pc.inv_half.y), zt) - P_raw)
-        : (P_raw - view_pos_at(uv + vec2(0.0, pc.inv_half.y), zb));
+        ? (view_pos_at(uv - vec2(0.0, pc.inv_size.y), zt) - P_raw)
+        : (P_raw - view_pos_at(uv + vec2(0.0, pc.inv_size.y), zb));
 
     const vec3 n = cross(dPdy, dPdx);
     const float nl2 = dot(n, n);
@@ -69,8 +70,8 @@ vec3 reconstruct_geom_normal(ivec2 hxy, vec2 uv, vec3 P_raw, float zc, vec3 V, i
 
 void main() {
     const ivec2 hxy = ivec2(gl_GlobalInvocationID.xy);
-    const int hw = int(pc.half_w), hh = int(pc.half_h);
-    if (hxy.x >= hw || hxy.y >= hh) return;
+    const int gw = int(pc.gw), gh = int(pc.gh);
+    if (hxy.x >= gw || hxy.y >= gh) return;
 
     const float zc = texelFetch(sampler2D(viewz_mips, clamp_smp), hxy, 0).r;
     if (zc >= 50000.0 || zc <= 0.001) {
@@ -78,10 +79,11 @@ void main() {
         return;
     }
 
-    const vec2 uv = (vec2(hxy) + 0.5) * pc.inv_half;
+    const bool full_res = (pc.flags & 1u) != 0u;
+    const vec2 uv = (vec2(hxy) + 0.5) * pc.inv_size;
     const vec3 P_raw = view_pos_at(uv, zc);
     const vec3 V = normalize(-P_raw);
-    const vec3 N = reconstruct_geom_normal(hxy, uv, P_raw, zc, V, hw, hh);
+    const vec3 N = reconstruct_geom_normal(hxy, uv, P_raw, zc, V, gw, gh);
     // Small bias toward camera + surface normal prevents depth-quantization self-occlusion.
     const vec3 P = P_raw + (V * 0.7 + N * 0.3) * (zc * 0.0025 + 0.003);
 
@@ -90,25 +92,27 @@ void main() {
     const float falloff_mul = pc.tuning.z;  // -1 / (radius * (1 - start))
     const float falloff_add = pc.tuning.w;  //  1 / (1 - start)
 
-    // Convert world-space radius to half-res pixels at depth zc (fade out distant sub-pixel geometry).
-    const float px_per_m = (0.5 * float(hh)) / max(zc * pc.now_proj.y, 1e-4);
+    // Convert world-space radius to pixels at depth zc (fade out distant sub-pixel geometry).
+    const float px_per_m = (0.5 * float(gh)) / max(zc * pc.now_proj.y, 1e-4);
     const float raw_screen_radius = radius * px_per_m;
     const float fade_near = clamp((raw_screen_radius - 1.0) * 0.5, 0.0, 1.0);
     if (fade_near <= 0.0) {
         imageStore(dst_ao, hxy, vec4(1.0, 0.0, 0.0, 0.0));
         return;
     }
-    const float screen_radius = clamp(raw_screen_radius, 2.0, 48.0);
+    const float max_px = full_res ? 96.0 : 48.0;
+    const float max_mip = full_res ? 3.0 : 2.0;
+    const float screen_radius = clamp(raw_screen_radius, 2.0, max_px);
 
     // 4-frame cyclic Van der Corput phase over IGN spatial dither:
-    // 4 consecutive frames cover 16 evenly spaced slice angles with zero low-frequency beat.
+    // 4 consecutive frames cover 12 (full-res) or 16 (half-res) evenly spaced slice angles.
     const float kRot4[4] = float[4](0.0, 0.5, 0.25, 0.75);
     const float kStp4[4] = float[4](0.0, 0.5, 0.75, 0.25);
     const uint f4 = pc.frame_idx & 3u;
     const float noise_slice = fract(ign(vec2(hxy)) + kRot4[f4]);
     const float noise_step = fract(ign(vec2(hxy) + vec2(17.0, 31.0)) + kStp4[f4]);
 
-    const int kSlices = 4;
+    const int kSlices = full_res ? 3 : 4;
     const int kSteps = 4;
     float vis_sum = 0.0;
 
@@ -136,8 +140,8 @@ void main() {
             // Quadratic distribution concentrates taps near contact creases while reaching full radius.
             float t = (float(j) + noise_step) / float(kSteps);
             float step_px = max(1.25, t * t * screen_radius);
-            float mip = clamp(log2(step_px) - 2.0, 0.0, 2.0);
-            vec2 off_uv = omega * (step_px * pc.inv_half);
+            float mip = clamp(log2(step_px) - 2.0, 0.0, max_mip);
+            vec2 off_uv = omega * (step_px * pc.inv_size);
 
             // -omega direction (h1)
             vec2 uv1 = uv - off_uv;
