@@ -13,10 +13,11 @@
 //   ceil(out / in) to cover the full render-texel footprint, and requiring
 //   ts > 2.2 * m avoids overwriting already-resolved bright edges (such as
 //   stained-glass windows) while still restoring genuinely dropped embers.
-//   Finally, comparing the render depth at g against its 3x3 nearest depth
-//   rejects far emissive surfaces (windows, sky) peeking through subpixel
-//   cracks behind closer foreground geometry (beams, railings, chains), which
-//   otherwise flash for a single jitter phase when DLSS suppresses the alias.
+//   Finally, testing projective inverse depth (1/d, affine across any planar
+//   surface) at g against its four opposite neighbor pairs rejects far emissive
+//   surfaces (windows, sky) peeking through subpixel cracks behind closer
+//   foreground geometry — including shallow window tracery, mullions, and far
+//   beams — while preserving embers floating over sloped walls and floors.
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -41,10 +42,9 @@ float tm(vec3 x) {
 
 vec4 at(texture2D t, ivec2 p, ivec2 lim) { return texelFetch(sampler2D(t, unused), clamp(p, ivec2(0), lim), 0); }
 
-float view_dist(ivec2 p, ivec2 lim) {
-    const float denom = at(depth_tex, p, lim).r - depth_proj.x;
-    const float d = abs(denom) > 1e-7 ? depth_proj.y / denom : 100000.0;
-    return (d > 0.0 && d < 100000.0) ? d : 100000.0;
+float inv_dist(ivec2 p, ivec2 lim, float inv_r2w) {
+    const float v = (at(depth_tex, p, lim).r - depth_proj.x) * inv_r2w;
+    return v > 1e-5 ? v : 0.0;
 }
 
 void main() {
@@ -72,11 +72,21 @@ void main() {
                 for (int x = -rad; x <= rad; ++x) m = max(m, tm(at(picture, p + ivec2(x, y), out_lim).rgb));
             float n = smoothstep(0.02, 0.12, ts - 2.2 * m);
             if (n > 0.0 && depth_proj.y != 0.0) {
-                const float dc = view_dist(g, in_lim);
-                float dn = dc;
-                for (int y = -1; y <= 1; ++y)
-                    for (int x = -1; x <= 1; ++x) dn = min(dn, view_dist(g + ivec2(x, y), in_lim));
-                if (dc > dn * 1.08 + 0.15) n = 0.0;
+                const float inv_r2w = 1.0 / depth_proj.y;
+                const float ic = inv_dist(g, in_lim, inv_r2w);
+                const ivec2 axes[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(1, -1));
+                for (int i = 0; i < 4; ++i) {
+                    const float ia = inv_dist(g - axes[i], in_lim, inv_r2w);
+                    const float ib = inv_dist(g + axes[i], in_lim, inv_r2w);
+                    const float near_i = max(ia, ib);
+                    const float step = near_i - ic;
+                    const float slope = max(ic - min(ia, ib), 0.0);
+                    if (step > ic * 0.08 + 0.15 * ic * near_i ||
+                        (step > 2.0 * slope + 1e-6 && step > ic * 0.002 + 0.015 * ic * near_i)) {
+                        n = 0.0;
+                        break;
+                    }
+                }
             }
             if (n > 0.0) {
                 const vec3 s = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);

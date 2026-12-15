@@ -25410,26 +25410,38 @@ static bool draw_impl(const GpuDraw& d) {
     // The upscaler's mip bias: the camera's 3D draws (G-buffer, transparency;
     // excluding deferred lighting / IBL cubemaps via scene_3d_target) sample
     // albedo textures as at the output size, while pure linear material maps
-    // (normal / roughness / specular, nfmt != 9) stay at 0 bias to avoid
-    // specular shimmering and fireflies under lighting.
+    // (normal / roughness / specular, nfmt != 9) and active glow/emissive writes
+    // (e.g. stained-glass windows writing G-buffer RT6) stay at 0 bias to avoid
+    // specular and HDR emissive Nyquist shimmering under upscaling.
     if (g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && scene_3d_target(s) && g_upscale.ran_flip &&
         hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8) {
         if (const float bias = upscale_pass_mip_bias_locked(); bias != 0.0f) {
-            std::uint32_t srgb_imgs = 0;
-            for (std::size_t i = 0; i < stage_images[1].images.size() && i < 32; ++i) {
-                const auto& im = stage_images[1].images[i];
-                if (im.resolved && ((im.w[1] >> 26) & 15u) == 9u) srgb_imgs |= 1u << i;
-            }
-            for (int st = 0; st < 2; ++st) {
-                auto& smps = stage_images[st].samplers;
-                for (std::size_t k = 0; k < smps.size(); ++k) {
-                    if (st == 1 && bias < 0.0f && k < pl.ps_sampler_images.size()) {
-                        const std::uint32_t imgs = pl.ps_sampler_images[k];
-                        if (imgs && !(imgs & srgb_imgs)) continue;
+            bool writes_glow = false;
+            if (bias < 0.0f && g_upscale.glow) {
+                for (int t = 1; t < 8; ++t) {
+                    if (s.color[t] && s.color_mask[t] && s.color[t]->base == g_upscale.glow) {
+                        writes_glow = true;
+                        break;
                     }
-                    const VkSampler biased = sampler_with_lod_bias(smps[k], bias);
-                    if (!biased) return false;  // a run part's draw: made in order
-                    smps[k] = biased;
+                }
+            }
+            if (!writes_glow) {
+                std::uint32_t srgb_imgs = 0;
+                for (std::size_t i = 0; i < stage_images[1].images.size() && i < 32; ++i) {
+                    const auto& im = stage_images[1].images[i];
+                    if (im.resolved && ((im.w[1] >> 26) & 15u) == 9u) srgb_imgs |= 1u << i;
+                }
+                for (int st = 0; st < 2; ++st) {
+                    auto& smps = stage_images[st].samplers;
+                    for (std::size_t k = 0; k < smps.size(); ++k) {
+                        if (st == 1 && bias < 0.0f && k < pl.ps_sampler_images.size()) {
+                            const std::uint32_t imgs = pl.ps_sampler_images[k];
+                            if (imgs && !(imgs & srgb_imgs)) continue;
+                        }
+                        const VkSampler biased = sampler_with_lod_bias(smps[k], bias);
+                        if (!biased) return false;  // a run part's draw: made in order
+                        smps[k] = biased;
+                    }
                 }
             }
         }
