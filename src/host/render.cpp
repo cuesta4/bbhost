@@ -19,6 +19,7 @@
 #include "host/gpu_internal.h"
 #include "host/sparse_mirror.h"
 #include "host/shader_objects.h"
+#include "host/particle_vrs.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
@@ -25423,46 +25424,83 @@ static bool draw_impl(const GpuDraw& d) {
     // Anisotropic filtering (Graphics > Anisotropic filtering): the camera's
     // draws' textures, before a plugin's look (nearest wins over it).
     if (!anisotropy_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
-    // Filtered 2x2 particle VRS: compensate 2x implicit-LOD derivatives on sprite
-    // atlases (-1.0 mip bias) and take the farthest depth across each 2x2 block
-    // on soft-particle depth snapshot reads so silhouettes do not punch 2x2 holes.
-    const bool fx_target_ok = g.shader_objects && g.set_fragment_rate && g.particle_vrs && pl.particle && !t_run_draw && s.depth &&
-                              s.color[0] && g_upscale.scene && s.color[0]->base == g_upscale.scene && !s.rect && s.pass_layers == 1 &&
-                              !s.color[2] && !s.color[3] && !s.color[4] && !s.color[5] && !s.color[6] && !s.color[7] &&
-                              s.color_layer[0] == 0 && (!s.color[1] || s.color_layer[1] == 0) && s.depth_layer == 0 &&
-                              !(s.color[0]->view_clear && s.color[0]->view_clear_load) &&
-                              !(s.color[1] && s.color[1]->view_clear && s.color[1]->view_clear_load) &&
-                              !(s.depth->view_clear && s.depth->view_clear_load);
-    bool fx_reverse_z = true;
+    // Filtered 2x2 particle VRS: build a 2x2 farthest-depth copy of the scene
+    // depth snapshot (so shared linear samplers cannot average foreground
+    // character/foliage depths into background fog blocks) and apply -1.0 mip
+    // bias on sprite samplers (including shared sprite+depth samplers, since
+    // the 1-mip depth copy is unaffected by mip bias).
+    bool fx_target_ok = g.shader_objects && g.set_fragment_rate && g.particle_vrs && pl.particle && !t_run_draw && s.depth &&
+                        s.color[0] && g_upscale.scene && s.color[0]->base == g_upscale.scene && !s.rect && s.pass_layers == 1 &&
+                        !s.color[2] && !s.color[3] && !s.color[4] && !s.color[5] && !s.color[6] && !s.color[7] &&
+                        s.color_layer[0] == 0 && (!s.color[1] || s.color_layer[1] == 0) && s.depth_layer == 0 &&
+                        !(s.color[0]->view_clear && s.color[0]->view_clear_load) &&
+                        !(s.color[1] && s.color[1]->view_clear && s.color[1]->view_clear_load) &&
+                        !(s.depth->view_clear && s.depth->view_clear_load);
+    static bool g_last_fx_reverse_z = true;
+    bool fx_reverse_z = g_last_fx_reverse_z;
     if (fx_target_ok) {
         GfxFixedState fd;
         fixed_raster_depth(s, fd);
-        fx_reverse_z = fd.depth_compare == VK_COMPARE_OP_GREATER || fd.depth_compare == VK_COMPARE_OP_GREATER_OR_EQUAL;
+        if (fd.depth_test && (fd.depth_compare == VK_COMPARE_OP_GREATER || fd.depth_compare == VK_COMPARE_OP_GREATER_OR_EQUAL))
+            g_last_fx_reverse_z = true;
+        else if (fd.depth_test && (fd.depth_compare == VK_COMPARE_OP_LESS || fd.depth_compare == VK_COMPARE_OP_LESS_OR_EQUAL))
+            g_last_fx_reverse_z = false;
+        fx_reverse_z = g_last_fx_reverse_z;
         const GfxPipeline* const fx_probe = lean_of(pl) ? lean_of(pl) : &pl;
         if (fx_probe->fx_objects) {
             std::uint32_t sprites = 0, depth_snaps = 0;
+            bool samples_scene_copy = false;
+            std::size_t depth_snap_idx[4]{};
+            RtImage* depth_snap_rt[4]{};
+            std::uint32_t n_depth_snaps = 0;
             for (std::size_t i = 0; i < stage_images[1].images.size() && i < 32; ++i) {
                 const auto& im = stage_images[1].images[i];
                 if (!im.resolved) continue;
                 const auto fmt = (im.w[1] >> 20) & 63;
                 if (fmt >= 35 && fmt <= 41) {
                     sprites |= 1u << i;
-                } else if (g.has_sampler_minmax) {
-                    if (const RtImage* rt = find_render_target(image_base(im)); rt && rt->depth_snapshot) depth_snaps |= 1u << i;
+                } else if (RtImage* rt = find_render_target(image_base(im))) {
+                    if (rt->depth_snapshot) {
+                        depth_snaps |= 1u << i;
+                        if (rt->width == s.color[0]->width && rt->height == s.color[0]->height && n_depth_snaps < 4) {
+                            depth_snap_idx[n_depth_snaps] = i;
+                            depth_snap_rt[n_depth_snaps] = rt;
+                            ++n_depth_snaps;
+                        }
+                    } else if (!rt->depth && rt->width == s.color[0]->width && rt->height == s.color[0]->height) {
+                        // Refraction / distortion sampling a scene color copy: keep at 1x1 so the scene behind stays sharp.
+                        samples_scene_copy = true;
+                    }
                 }
             }
-            for (std::size_t k = 0; k < stage_images[1].samplers.size(); ++k) {
-                VkSampler& smp = stage_images[1].samplers[k];
-                if (!smp) continue;
-                const auto imgs = k < pl.ps_sampler_images.size() ? pl.ps_sampler_images[k] : 0u;
-                if (imgs && !(imgs & ~depth_snaps)) {
-                    const VkSampler mm = sampler_minmax(smp, fx_reverse_z);
-                    if (!mm) return false;
-                    smp = mm;
-                } else if (imgs && !(imgs & ~sprites)) {
-                    const VkSampler biased = sampler_with_lod_bias(smp, -1.0f);
-                    if (!biased) return false;
-                    smp = biased;
+            if (samples_scene_copy) {
+                fx_target_ok = false;
+            } else {
+                if (n_depth_snaps) {
+                    if (part || (run && run->list)) {
+                        run_part_stop(kRunStopOrder);
+                        return false;
+                    }
+                    for (std::uint32_t k = 0; k < n_depth_snaps; ++k) {
+                        if (const VkImageView cv = particle_vrs::coarse_depth_view_locked(
+                                *depth_snap_rt[k], fx_reverse_z, +[] {
+                                    begin_recording_locked();
+                                    render_end_pass_locked();
+                                })) {
+                            stage_images[1].images[depth_snap_idx[k]].view = cv;
+                            stage_images[1].images[depth_snap_idx[k]].slot = 0;
+                        }
+                    }
+                }
+                for (std::size_t k = 0; k < stage_images[1].samplers.size(); ++k) {
+                    VkSampler& smp = stage_images[1].samplers[k];
+                    if (!smp) continue;
+                    const auto imgs = k < pl.ps_sampler_images.size() ? pl.ps_sampler_images[k] : 0u;
+                    if ((imgs & sprites) && !(imgs & ~(sprites | depth_snaps))) {
+                        const VkSampler biased = sampler_with_lod_bias(smp, -1.0f);
+                        if (!biased) return false;
+                        smp = biased;
+                    }
                 }
             }
         }

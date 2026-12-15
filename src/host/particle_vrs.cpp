@@ -1,6 +1,7 @@
 #include "host/particle_vrs.h"
 
 #include "gcn/translate.h"
+#include "host/shaders/depth_coarse.spv.h"
 #include "host/shaders/particle_resolve_frag.spv.h"
 #include "host/shaders/particle_resolve_vert.spv.h"
 #include "log.h"
@@ -21,6 +22,19 @@ struct FieldImage {
 
 struct FieldPair {
     FieldImage img[2];
+};
+
+struct CoarseDepth {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    ImageMemory memory{};
+    bool initialised = false;
+    std::uint64_t src_base = 0, src_write = 0;
+    bool reverse_z = true;
+};
+
+struct DepthCoarsePush {
+    std::uint32_t width, height, reverse_z, pad;
 };
 
 struct ResolvePush {
@@ -55,7 +69,10 @@ struct Stats {
     std::atomic<std::uint64_t> draws{0};
     std::atomic<std::uint64_t> alpha_writes_skipped{0};
     std::atomic<std::uint64_t> fallback_draws{0};
+    std::atomic<std::uint64_t> coarse_depth_builds{0};
+    std::atomic<std::uint64_t> coarse_depth_reads{0};
     std::atomic<std::uint32_t> first_alpha_eq{0};
+    std::atomic<std::uint32_t> last_reverse_z{1};
     bool logged_initial = false;
     bool logged_summary = false;
 };
@@ -68,7 +85,14 @@ VkSampler g_linear_clamp = VK_NULL_HANDLE;
 bool g_init_tried = false;
 bool g_init_ok = false;
 
+VkDescriptorSetLayout g_depth_set_layout = VK_NULL_HANDLE;
+VkPipelineLayout g_depth_pipe_layout = VK_NULL_HANDLE;
+VkPipeline g_depth_pipe = VK_NULL_HANDLE;
+bool g_depth_init_tried = false;
+bool g_depth_init_ok = false;
+
 std::unordered_map<std::uint64_t, FieldPair> g_fields;
+std::unordered_map<std::uint64_t, CoarseDepth> g_coarse_depths;
 std::unordered_map<std::uint64_t, VkPipeline> g_pipelines;
 Batch g_batch;
 Stats g_stats;
@@ -79,18 +103,61 @@ void log_stats(const char* tag) {
     const std::uint64_t draws = g_stats.draws.load(std::memory_order_relaxed);
     const std::uint64_t alpha_skip = g_stats.alpha_writes_skipped.load(std::memory_order_relaxed);
     const std::uint64_t fallback = g_stats.fallback_draws.load(std::memory_order_relaxed);
+    const std::uint64_t cd_builds = g_stats.coarse_depth_builds.load(std::memory_order_relaxed);
+    const std::uint64_t cd_reads = g_stats.coarse_depth_reads.load(std::memory_order_relaxed);
+    const std::uint32_t rev_z = g_stats.last_reverse_z.load(std::memory_order_relaxed);
     const std::uint32_t eq = g_stats.first_alpha_eq.load(std::memory_order_relaxed);
     const std::uint32_t src_a = eq & 0xffu;
     const std::uint32_t dst_a = (eq >> 8) & 0xffu;
     const std::uint32_t op_a = (eq >> 16) & 0xffu;
-    host_log("gpu: particle VRS (%s, 2x2 -> 1x1 RGB-only resolve): %llu batches (%llu 2-target), %llu draws, %llu scene-alpha writes skipped%s, %llu particle draws kept 1x1",
-             tag, static_cast<unsigned long long>(batches), static_cast<unsigned long long>(two_tgt),
-             static_cast<unsigned long long>(draws), static_cast<unsigned long long>(alpha_skip),
-             alpha_skip ? "" : " (RGB-only exact)", static_cast<unsigned long long>(fallback));
+    host_log("gpu: particle VRS (%s, 2x2 -> 1x1 RGB-only, revZ=%u): %llu batches (%llu 2-target), %llu draws, coarse-depth %llu builds/%llu reads, %llu scene-alpha writes skipped%s, %llu particle draws kept 1x1",
+             tag, rev_z, static_cast<unsigned long long>(batches), static_cast<unsigned long long>(two_tgt),
+             static_cast<unsigned long long>(draws), static_cast<unsigned long long>(cd_builds), static_cast<unsigned long long>(cd_reads),
+             static_cast<unsigned long long>(alpha_skip), alpha_skip ? "" : " (RGB-only exact)",
+             static_cast<unsigned long long>(fallback));
     if (alpha_skip) {
         host_log("gpu: particle VRS alpha note: first skipped scene-alpha blend eq src=%u dst=%u op=%u (check if alpha preserve is needed)",
                  src_a, dst_a, op_a);
     }
+}
+
+bool ensure_depth_init_locked() {
+    if (g_depth_init_tried) return g_depth_init_ok;
+    g_depth_init_tried = true;
+    const VkDescriptorSetLayoutBinding binds[3] = {
+        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    sli.bindingCount = 3;
+    sli.pBindings = binds;
+    if (vkCreateDescriptorSetLayout(g.device, &sli, nullptr, &g_depth_set_layout) != VK_SUCCESS) return false;
+
+    const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DepthCoarsePush)};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &g_depth_set_layout;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &range;
+    if (vkCreatePipelineLayout(g.device, &pli, nullptr, &g_depth_pipe_layout) != VK_SUCCESS) return false;
+
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = sizeof(k_depth_coarse_spv);
+    smi.pCode = k_depth_coarse_spv;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(g.device, &smi, nullptr, &mod) != VK_SUCCESS) return false;
+
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = mod;
+    ci.stage.pName = "main";
+    ci.layout = g_depth_pipe_layout;
+    const bool ok = vkCreateComputePipelines(g.device, g.cache, 1, &ci, nullptr, &g_depth_pipe) == VK_SUCCESS;
+    vkDestroyShaderModule(g.device, mod, nullptr);
+    g_depth_init_ok = ok;
+    return ok;
 }
 
 bool ensure_init_locked() {
@@ -340,6 +407,112 @@ void note_draw_locked(const VkRect2D& scissor, std::uint8_t write_targets, bool 
 
 void note_fallback_locked() { g_stats.fallback_draws.fetch_add(1, std::memory_order_relaxed); }
 
+VkImageView coarse_depth_view_locked(const RtImage& snap, bool reverse_z, void (*prepare_dispatch)()) {
+    if (!snap.image || !snap.view || !snap.width || !snap.height || snap.format != VK_FORMAT_R32_SFLOAT) return VK_NULL_HANDLE;
+    if (!ensure_depth_init_locked()) return VK_NULL_HANDLE;
+    g_stats.last_reverse_z.store(reverse_z ? 1u : 0u, std::memory_order_relaxed);
+
+    const std::uint64_t key = static_cast<std::uint64_t>(snap.width) | (static_cast<std::uint64_t>(snap.height) << 32);
+    CoarseDepth& cd = g_coarse_depths[key];
+    if (cd.view && cd.initialised && cd.src_base == snap.base && cd.src_write == snap.last_write && cd.reverse_z == reverse_z) {
+        g_stats.coarse_depth_reads.fetch_add(1, std::memory_order_relaxed);
+        return cd.view;
+    }
+    if (!cd.image) {
+        VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_R32_SFLOAT;
+        ici.extent = {snap.width, snap.height, 1};
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(g.device, &ici, nullptr, &cd.image) != VK_SUCCESS) {
+            cd.image = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(g.device, cd.image, &req);
+        if (!image_memory_alloc(req, cd.memory, false)) {
+            vkDestroyImage(g.device, cd.image, nullptr);
+            cd.image = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        vkBindImageMemory(g.device, cd.image, cd.memory.memory, cd.memory.offset);
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = cd.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = VK_FORMAT_R32_SFLOAT;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(g.device, &vci, nullptr, &cd.view) != VK_SUCCESS) {
+            defer_destroy_image(cd.image, cd.memory);
+            cd = {};
+            return VK_NULL_HANDLE;
+        }
+    }
+
+    if (prepare_dispatch) prepare_dispatch();
+
+    const VkDescriptorSet set = alloc_set_locked(g_depth_set_layout);
+    if (!set) return VK_NULL_HANDLE;
+    const VkDescriptorImageInfo src_info{VK_NULL_HANDLE, snap.view, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo smp_info{g.dummy_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    const VkDescriptorImageInfo dst_info{VK_NULL_HANDLE, cd.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[3]{};
+    for (std::uint32_t k = 0; k < 3; ++k) {
+        w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[k].dstSet = set;
+        w[k].dstBinding = k;
+        w[k].descriptorCount = 1;
+    }
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    w[0].pImageInfo = &src_info;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    w[1].pImageInfo = &smp_info;
+    w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w[2].pImageInfo = &dst_info;
+    vkUpdateDescriptorSets(g.device, 3, w, 0, nullptr);
+
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    VkImageMemoryBarrier pre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    pre.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    pre.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    pre.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    pre.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    pre.srcQueueFamilyIndex = pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre.image = cd.image;
+    pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 1, &pre);
+
+    const DepthCoarsePush push{snap.width, snap.height, reverse_z ? 1u : 0u, 0u};
+    rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, g_depth_pipe);
+    rec().bind_sets(VK_PIPELINE_BIND_POINT_COMPUTE, g_depth_pipe_layout, 0, 1, &set);
+    rec().push_constants(g_depth_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    rec().dispatch(((snap.width + 1u) / 2u + 7u) / 8u, ((snap.height + 1u) / 2u + 7u) / 8u, 1u);
+
+    VkImageMemoryBarrier post{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    post.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    post.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    post.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    post.srcQueueFamilyIndex = post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    post.image = cd.image;
+    post.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    rec().pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &post);
+
+    cd.initialised = true;
+    cd.src_base = snap.base;
+    cd.src_write = snap.last_write;
+    cd.reverse_z = reverse_z;
+    g_stats.coarse_depth_builds.fetch_add(1, std::memory_order_relaxed);
+    g_stats.coarse_depth_reads.fetch_add(1, std::memory_order_relaxed);
+    return cd.view;
+}
+
 std::uint32_t resolve_locked(bool end_barrier, std::uint64_t written_bases[2], std::uint64_t& sampled_depth_base,
                              void (*set_depth_read_only)(RtImage&)) {
     sampled_depth_base = 0;
@@ -478,6 +651,25 @@ void shutdown_locked() {
         }
     }
     g_fields.clear();
+    for (auto& [_, cd] : g_coarse_depths) {
+        if (cd.view) defer_destroy_view(cd.view);
+        if (cd.image) defer_destroy_image(cd.image, cd.memory);
+        cd = {};
+    }
+    g_coarse_depths.clear();
+    if (g_depth_pipe) {
+        vkDestroyPipeline(g.device, g_depth_pipe, nullptr);
+        g_depth_pipe = VK_NULL_HANDLE;
+    }
+    if (g_depth_pipe_layout) {
+        vkDestroyPipelineLayout(g.device, g_depth_pipe_layout, nullptr);
+        g_depth_pipe_layout = VK_NULL_HANDLE;
+    }
+    if (g_depth_set_layout) {
+        vkDestroyDescriptorSetLayout(g.device, g_depth_set_layout, nullptr);
+        g_depth_set_layout = VK_NULL_HANDLE;
+    }
+    g_depth_init_tried = g_depth_init_ok = false;
     if (g_linear_clamp) {
         vkDestroySampler(g.device, g_linear_clamp, nullptr);
         g_linear_clamp = VK_NULL_HANDLE;
@@ -504,7 +696,10 @@ void shutdown_locked() {
     g_stats.draws.store(0, std::memory_order_relaxed);
     g_stats.alpha_writes_skipped.store(0, std::memory_order_relaxed);
     g_stats.fallback_draws.store(0, std::memory_order_relaxed);
+    g_stats.coarse_depth_builds.store(0, std::memory_order_relaxed);
+    g_stats.coarse_depth_reads.store(0, std::memory_order_relaxed);
     g_stats.first_alpha_eq.store(0, std::memory_order_relaxed);
+    g_stats.last_reverse_z.store(1, std::memory_order_relaxed);
     g_stats.logged_initial = g_stats.logged_summary = false;
     g_init_tried = g_init_ok = false;
 }

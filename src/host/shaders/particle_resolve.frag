@@ -23,7 +23,8 @@ float depth_proxy(float z, bool rev) { return rev ? z : (1.0 - z); }
 
 float depth_weight(float zc, float zn) {
     float rel = abs(zc - zn) / max(max(zc, zn), 1e-4);
-    float r = rel * 25.0;  // rel=0.04 -> w=0.5; rel=0.20 -> w=0.038
+    if (rel > 0.025) return 0.0;
+    float r = rel * 80.0;  // rel=0.0125 -> w=0.5; rel>0.025 -> 0 (zero silhouette bleed)
     return 1.0 / (1.0 + r * r);
 }
 
@@ -47,7 +48,7 @@ void main() {
         if (!rev) zd = 1.0 - zd;
         const float zlo = min(min(zd.x, zd.y), min(zd.z, zd.w));
         const float zhi = max(max(zd.x, zd.y), max(zd.z, zd.w));
-        edge = (zhi - zlo) > 0.04 * max(zhi, 1e-4);
+        edge = (zhi - zlo) > 0.01 * max(zhi, 1e-4);
     }
 
     vec4 f0;

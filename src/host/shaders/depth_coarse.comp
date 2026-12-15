@@ -1,0 +1,41 @@
+#version 460
+// Builds a 2x2 farthest-depth copy of the scene depth snapshot for 2x2 VRS soft
+// particles: every pixel in each 2x2 block receives the farthest depth of that
+// block (min in reverse-Z, max in forward-Z), so shared linear samplers cannot
+// pull foreground character or foliage depths into background fog blocks.
+// Compiled offline (tools/build_shaders.sh) into depth_coarse.spv.h.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D src_depth;
+layout(set = 0, binding = 1) uniform sampler unused_smp;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_depth;
+
+layout(push_constant) uniform Params {
+    uint width, height, reverse_z, pad;
+} pc;
+
+void main() {
+    const ivec2 base = ivec2(gl_GlobalInvocationID.xy) * 2;
+    const ivec2 lim = ivec2(int(pc.width) - 1, int(pc.height) - 1);
+    if (base.x > lim.x || base.y > lim.y) return;
+
+    const ivec2 p00 = base;
+    const ivec2 p10 = min(base + ivec2(1, 0), lim);
+    const ivec2 p01 = min(base + ivec2(0, 1), lim);
+    const ivec2 p11 = min(base + ivec2(1, 1), lim);
+
+    const float d00 = texelFetch(sampler2D(src_depth, unused_smp), p00, 0).r;
+    const float d10 = texelFetch(sampler2D(src_depth, unused_smp), p10, 0).r;
+    const float d01 = texelFetch(sampler2D(src_depth, unused_smp), p01, 0).r;
+    const float d11 = texelFetch(sampler2D(src_depth, unused_smp), p11, 0).r;
+
+    const float far_d = pc.reverse_z != 0u
+        ? min(min(d00, d10), min(d01, d11))
+        : max(max(d00, d10), max(d01, d11));
+
+    const vec4 out_v = vec4(far_d, 0.0, 0.0, 1.0);
+    imageStore(dst_depth, p00, out_v);
+    if (base.x + 1 <= lim.x) imageStore(dst_depth, p10, out_v);
+    if (base.y + 1 <= lim.y) imageStore(dst_depth, p01, out_v);
+    if (base.x + 1 <= lim.x && base.y + 1 <= lim.y) imageStore(dst_depth, p11, out_v);
+}

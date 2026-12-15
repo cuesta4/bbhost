@@ -31,6 +31,11 @@ void note_draw_locked(const VkRect2D& scissor, std::uint8_t write_targets, bool 
 // Records a particle pipeline draw that stayed at 1x1 (cutout, depth-write, etc.).
 void note_fallback_locked();
 
+// Returns a 2x2 farthest-depth R32_SFLOAT view of `snap` for 2x2 VRS soft-particle
+// draws, rebuilt at most once per `snap.last_write`. Calls `prepare_dispatch` (which
+// must ensure recording is open and no render pass is active) before dispatching.
+VkImageView coarse_depth_view_locked(const RtImage& snap, bool reverse_z, void (*prepare_dispatch)());
+
 // Resolves the open fx batch into the real targets at 1x1 (RGB-only write mask) and
 // ends the resolve pass. Caller must have ended the fx render pass before calling.
 // Returns the number of real target bases written into `written_bases`.
