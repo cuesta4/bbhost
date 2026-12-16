@@ -39,14 +39,11 @@ struct Slot {
     Img tmp_ao;
     Img hist_ao[2];
     Img hist_depth[2];
-    VkImageView last_out_view = VK_NULL_HANDLE;
     bool prev_init = false;
     bool hist_valid = false;
     bool prev_used_gtao = false;
     int hist_idx = 0;  // index to WRITE this frame; (hist_idx ^ 1) is READ
     std::uint32_t frame_idx = 0;
-    std::uint64_t src_base = 0;
-    std::uint64_t src_write = 0;
     std::uint64_t prev_flip = 0;
     UpscaleCameraState prev_cam{};
     float prev_jx = 0.0f, prev_jy = 0.0f;
@@ -377,6 +374,8 @@ bool camera_cut_check(const UpscaleCameraState& a, const UpscaleCameraState& b) 
 
 }  // namespace
 
+void note_read() { g_stats.reads.fetch_add(1, std::memory_order_relaxed); }
+
 bool enabled() {
     static const bool on = [] {
         const char* e = std::getenv("BBHOST_SSAO_DENOISE");
@@ -392,14 +391,8 @@ bool gtao_enabled() {
     return host_settings().ao_mode == 2;
 }
 
-bool gtao_ready_locked() {
-    if (!gtao_enabled()) return false;
-    UpscaleCameraState cam{};
-    return upscale_ssao_camera_locked(cam);
-}
-
 VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, const RtImage& full_depth, const RtImage& full_normal,
-                           bool reverse_z, float jx, float jy, std::uint64_t flip, void (*prepare_dispatch)()) {
+                           bool reverse_z, float jx, float jy, std::uint64_t flip, bool run_gtao, void (*prepare_dispatch)()) {
     if (!enabled()) return VK_NULL_HANDLE;
     if (!half_ssao.image || !half_ssao.view || !half_ssao.width || !half_ssao.height) return VK_NULL_HANDLE;
     if (!half_depth.image || !half_depth.view || half_depth.width != half_ssao.width || half_depth.height != half_ssao.height)
@@ -413,11 +406,6 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
     const std::uint32_t hw = half_depth.width, hh = half_depth.height;
     const std::uint64_t key = static_cast<std::uint64_t>(w) | (static_cast<std::uint64_t>(h) << 32);
     Slot& slot = g_slots[key];
-    if (slot.last_out_view && slot.src_base == half_ssao.base && slot.src_write == half_ssao.last_write) {
-        g_stats.reads.fetch_add(1, std::memory_order_relaxed);
-        return slot.last_out_view;
-    }
-
     if (!create_img_locked(slot.hist_ao[0], w, h, VK_FORMAT_R16_SFLOAT) ||
         !create_img_locked(slot.hist_ao[1], w, h, VK_FORMAT_R16_SFLOAT) ||
         !create_img_locked(slot.hist_depth[0], w, h, VK_FORMAT_R32_SFLOAT) ||
@@ -429,10 +417,10 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
     const bool full_gtao = render_scale_ao_fullres();
     const std::uint32_t gw = full_gtao ? w : std::max(8u, w / 2u);
     const std::uint32_t gh = full_gtao ? h : std::max(8u, h / 2u);
-    bool run_gtao = gtao_enabled() && cur_cam.valid && gw >= 8 && gh >= 8;
+    if (run_gtao && (!cur_cam.valid || gw < 8 || gh < 8)) return VK_NULL_HANDLE;
     if (run_gtao) {
         if (!create_mip_img_locked(slot.viewz_mips, gw, gh) || !create_img_locked(slot.gtao_ao, gw, gh, VK_FORMAT_R16_SFLOAT))
-            run_gtao = false;
+            return VK_NULL_HANDLE;
     }
     const bool need_upsample = !(run_gtao && full_gtao);
     if (need_upsample && !create_img_locked(slot.tmp_ao, w, h, VK_FORMAT_R16_SFLOAT)) return VK_NULL_HANDLE;
@@ -441,7 +429,9 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
 
     const VkDescriptorSet h_set = need_upsample ? alloc_set_locked(g_h_set_layout) : VK_NULL_HANDLE;
     const VkDescriptorSet t_set = alloc_set_locked(g_t_set_layout);
-    if ((need_upsample && !h_set) || !t_set) return VK_NULL_HANDLE;
+    const VkDescriptorSet mip_set = run_gtao ? alloc_set_locked(g_mip_set_layout) : VK_NULL_HANDLE;
+    const VkDescriptorSet gtao_set = run_gtao ? alloc_set_locked(g_gtao_set_layout) : VK_NULL_HANDLE;
+    if ((need_upsample && !h_set) || !t_set || (run_gtao && (!mip_set || !gtao_set))) return VK_NULL_HANDLE;
 
     const int cur = slot.hist_idx;
     const int prev = cur ^ 1;
@@ -483,11 +473,8 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
 
     VkImageView half_ao_source = half_ssao.view;
     VkImageView half_depth_source = half_depth.view;
-    bool used_gtao = false;
     if (run_gtao) {
-        const VkDescriptorSet mip_set = alloc_set_locked(g_mip_set_layout);
-        const VkDescriptorSet gtao_set = alloc_set_locked(g_gtao_set_layout);
-        if (mip_set && gtao_set) {
+        {
             // Pass 0a: 4-mip sky-safe linear view-Z pyramid directly from full_depth.
             const VkDescriptorImageInfo m_infos[6] = {
                 {VK_NULL_HANDLE, full_depth.view, VK_IMAGE_LAYOUT_GENERAL},
@@ -593,21 +580,20 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
 
             half_ao_source = slot.gtao_ao.view;
             half_depth_source = slot.viewz_mips.mip_view[0];
-            used_gtao = true;
             (full_gtao ? g_stats.gtao_full_frames : g_stats.gtao_half_frames).fetch_add(1, std::memory_order_relaxed);
         }
     }
-    if (!used_gtao) {
+    if (!run_gtao) {
         const bool ssao_full = (hw == w && hh == h);
         (ssao_full ? g_stats.ssao_full_frames : g_stats.ssao_half_frames).fetch_add(1, std::memory_order_relaxed);
     }
 
     const std::uint32_t gx = (w + 7u) / 8u, gy = (h + 7u) / 8u;
     VkImageView temporal_input_view = slot.tmp_ao.view;
-    if (used_gtao && full_gtao) {
+    if (!need_upsample) {
         // Full-res GTAO already matches full_depth: skip Pass 1 (5x5 upsample) completely!
         temporal_input_view = slot.gtao_ao.view;
-    } else if (h_set) {
+    } else {
         // Pass 1: 5x5 depth-aware joint bilateral upsample (half-res -> full-res R16F).
         const VkDescriptorImageInfo h_infos[5] = {
             {VK_NULL_HANDLE, half_ao_source, VK_IMAGE_LAYOUT_GENERAL},
@@ -636,9 +622,9 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
         }
         p1.width = w;
         p1.height = h;
-        p1.half_w = used_gtao ? gw : hw;
-        p1.half_h = used_gtao ? gh : hh;
-        p1.flags = (reverse_z ? 1u : 0u) | (used_gtao ? 2u : 0u);
+        p1.half_w = run_gtao ? gw : hw;
+        p1.half_h = run_gtao ? gh : hh;
+        p1.flags = (reverse_z ? 1u : 0u) | (run_gtao ? 2u : 0u);
 
         rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, g_h_pipe);
         rec().bind_sets(VK_PIPELINE_BIND_POINT_COMPUTE, g_h_pipe_layout, 0, 1, &h_set);
@@ -653,8 +639,6 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
         mid.image = slot.tmp_ao.image;
         mid.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         rec().pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &mid);
-    } else {
-        return VK_NULL_HANDLE;
     }
 
     // Pass 2: 3x3 full-res depth+normal bilateral polish + temporal accumulation -> hist_ao[cur].
@@ -730,20 +714,16 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
     rec().pipeline_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, post);
 
-    slot.last_out_view = slot.hist_ao[cur].view;
-    slot.src_base = half_ssao.base;
-    slot.src_write = half_ssao.last_write;
     slot.prev_cam = cur_cam;
     slot.prev_jx = jx;
     slot.prev_jy = jy;
     slot.prev_flip = flip;
-    slot.prev_used_gtao = used_gtao;
+    slot.prev_used_gtao = run_gtao;
     slot.hist_valid = cur_cam.valid;
     slot.hist_idx = prev;
 
     const std::uint64_t frames = g_stats.frames.fetch_add(1, std::memory_order_relaxed) + 1;
     if (use_temporal) g_stats.temporal_frames.fetch_add(1, std::memory_order_relaxed);
-    g_stats.reads.fetch_add(1, std::memory_order_relaxed);
     if (!g_stats.logged_first) {
         g_stats.logged_first = true;
         log_stats("first frame");
@@ -751,7 +731,7 @@ VkImageView denoise_locked(const RtImage& half_ssao, const RtImage& half_depth, 
         g_stats.logged_100 = true;
         log_stats("100 frames");
     }
-    return slot.last_out_view;
+    return slot.hist_ao[cur].view;
 }
 
 void log_summary() {
@@ -768,7 +748,6 @@ void shutdown_locked() {
         destroy_img(s.hist_ao[1]);
         destroy_img(s.hist_depth[0]);
         destroy_img(s.hist_depth[1]);
-        s.last_out_view = VK_NULL_HANDLE;
     }
     g_slots.clear();
     auto kill_pipe = [](VkPipeline& p, VkPipelineLayout& pl, VkDescriptorSetLayout& sl) {
