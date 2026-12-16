@@ -598,6 +598,7 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
 // False when the window must take the GPU-side write instead
 // (BBHOST_YEBIS_WINDOWS=gpu, or a window that is not in mapped memory).
 bool host_gpu_draw_window(std::uint64_t dst, const void* data, std::uint32_t bytes);
+void host_gpu_discard_draw_windows();
 std::uint64_t host_gpu_guest_copy_targets();  // copy tokens handled as render-target image copies
 // A DMA fill that covers a render target's memory: clears the image (in
 // command order) and returns true; false when no target lives there.

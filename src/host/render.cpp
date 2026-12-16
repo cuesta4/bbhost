@@ -57,6 +57,10 @@
 #include "host/gx_tables_ring.h"
 #include "host/draw_capture.h"
 #include "host/shaders/particleargs.spv.h"
+#include "engine/yebis_bind.h"
+#include "gcn/half.h"
+#include "host/shaders/yebis_coc_frag.spv.h"
+#include "host/shaders/yebis_dof_frag.spv.h"
 #include "host/shaders/gbuffer_flat_frag.spv.h"
 #include "gcn/container.h"
 #include "gcn/gs_vertex.h"
@@ -3407,6 +3411,7 @@ struct DrawState {
     // Not recorded: a recipe's twin with distance a cone but none of the
     // rest is the live form (recipe_file::read).
     bool pixel_cut_live = false;
+    enum AlphaPass { None, Coc, Dof } alpha_pass = None;
     bool grade_output = false;
     // A plugin's draw into the G-buffer (kGxDrawGbuffer): the host's pixel
     // shader in place of the draw's (build_gfx_pipeline), targets 0-5 written
@@ -5779,7 +5784,7 @@ bool recipe_recordable(const DrawState& s) {
     // is recorded with its numbers (recipe_file version 6): left to its draws,
     // every effect's first sight compiled its twin on the command processor -
     // the plugins' hitches as fire, blood and smoke first appeared each start.
-    if (s.host_gbuffer) return false;  // its host pixel shader: not kept
+    if (s.host_gbuffer || s.alpha_pass) return false;  // its host pixel shader: not kept
     if (hlsl_salted(s)) return false;  // its edited shaders' stages: the run's own (DrawState::hlsl_salt)
     if (s.gs) return !t_pipeline_worker || (t_gs_programs[0] && t_gs_programs[1]);  // its ES and copy shader, as tessellation's programs
     if (!recipe_tessellated(s)) return true;
@@ -6529,6 +6534,7 @@ std::atomic<std::uint64_t> g_pixel_cut_twins{0}, g_pixel_cut_refused{0};  // the
 constexpr std::uint64_t kSnapSalt = 0x5a4a9c11ull;
 constexpr std::uint64_t kGbufferSalt = 0x6b0ffe12ull;  // DrawState::host_gbuffer
 constexpr std::uint64_t kPixelCutSalt = 0x7c11ac03ull;  // DrawState::pixel_cut
+constexpr std::uint64_t kAlphaSalt = 0x21fb05ce87159a30ull;
 constexpr std::uint64_t kGradeSalt = 0xc74d4b96d342879bull;
 
 // The map's G-buffer draws mark the stencil, and the lights test it: a
@@ -7656,7 +7662,23 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     // own locations (vs_output_links).
     const bool has_ps = !ps_words.empty();
     std::uint32_t clip_discard = 0;
-    if (has_ps) {
+    if (s.alpha_pass) {
+        auto& host = pl.ps.fresh();
+        if (s.alpha_pass == DrawState::Coc) {
+            host.spirv.assign(std::begin(k_yebis_coc_frag_spv), std::end(k_yebis_coc_frag_spv));
+            host.ps_inputs = {0};
+        } else {
+            host.spirv.assign(std::begin(k_yebis_dof_frag_spv), std::end(k_yebis_dof_frag_spv));
+            host.ps_inputs = {0, 1};
+        }
+        for (unsigned i = 0; i < 3; ++i) {
+            host.images.emplace_back().binding = gcn::kBindingImage0 + i;
+            host.samplers.emplace_back().binding = gcn::kBindingSampler0 + i;
+            host.image_at[i] = host.sampler_at[i] = i;
+        }
+        pl.ps_key = kAlphaSalt + s.alpha_pass;
+        if (!make_module(host.spirv, pl.ps.module)) return fail("YEBIS PS module");
+    } else if (has_ps) {
         t_stage = std::chrono::steady_clock::now();
         // Input k is read at the location of the param register the input map
         // names (ps_input_locations), whatever vertex shader writes it. FLAT_SHADE
@@ -24344,6 +24366,104 @@ static bool grading_inputs(const GpuDraw& d, const DrawState& s, GnmGrading& pai
     return true;
 }
 
+static void upscale_scene_locked(RtImage* scene, RtImage* depth) {
+    auto& u = g_upscale;
+    const bool ran = upscale_pass_run_locked(*scene, *depth, u.jittered ? u.jx : 0.0f, u.jittered ? u.jy : 0.0f,
+                                             u.glow ? find_render_target(u.glow) : nullptr);
+    u.done_write = scene->last_write;
+    if (ran) u.ran_flip = hle_video_flip_count() + 1;
+    ++u.frame;
+    // The jitter's phases follow the ratio of the output to the
+    // render size (render scale), 1:1 otherwise.
+    RenderScale rs;
+    const bool scaled = render_scale_on(&rs) && scene->width == rs.render_w && scene->height == rs.render_h;
+    const int method = upscaler_method();
+    if (scaled)
+        upscaler_jitter_sized(method, rs.render_w, rs.output_w, u.frame, &u.jx, &u.jy);
+    else
+        upscaler_jitter(method, 0, scene->width, scene->height, u.frame, &u.jx, &u.jy);
+    const float amount = upscale_jitter_amount_locked(method);
+    u.jx *= amount;
+    u.jy *= amount;
+    u.jittered = false;
+}
+
+struct YebisAlpha {
+    std::uint64_t token;
+    float params[8];
+};
+
+// Both alpha passes cover the same viewport as their RGB producer. Read
+// constants from the token's pending windows, before the ring is reused.
+static bool yebis_alpha(const DrawState& s, KeyStage& stage, bool coc, bool far_blur, YebisAlpha& alpha) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BBHOST_YEBIS_FUSION");
+        const char* windows = std::getenv("BBHOST_YEBIS_WINDOWS");
+        return !(e && *e == '0') && !std::getenv("BBHOST_CAPTURE_DRAW") && !(windows && !std::strcmp(windows, "gpu"));
+    }();
+    const unsigned count = coc ? 1 : 2;
+    if (!enabled || g.bindless || !gcn::export_rtz_on() || hlsl_salted(s) || !s.color[0] || s.color[1] || s.depth ||
+        s.color_mask[0] != 15 || s.blend[0] || s.color[0]->format != VK_FORMAT_R16G16B16A16_SFLOAT ||
+        stage.images.size() != count || stage.samplers.size() != count) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!stage.images[i].resolved || !stage.samplers[i].resolved || stage.modes[i] ||
+            stage.dims[i].first != spv::Dim2D || stage.dims[i].second || (s.ps_input_cntl[i] & 0x43f) != i) return false;
+    }
+    alpha = {};
+    alpha.token = hle_gnm_next_yebis();
+    GpuDrawInputs in;
+    yebis_bind::Work work{};
+    if (!alpha.token || !hle_gx_peek_yebis(alpha.token, in, work) || in.prim != 6 || in.blend[0] || (in.depth_control & 7) ||
+        (in.target_mask & in.cb_shader_mask) != 8 || (std::uint64_t(in.color[0][0]) << 8) != s.color[0]->base ||
+        std::memcmp(in.vport, s.vport, 4 * sizeof(float))) return false;
+    const auto sc = draw_scissor(in, true);
+    const int w = s.color[0]->width, h = s.color[0]->height;
+    if (s.vport[0] * 2 != w || s.vport[1] * 2 != w || s.vport[2] * -2 != h || s.vport[3] * 2 != h ||
+        sc.x0 || sc.y0 || sc.x1 < w || sc.y1 < h || s.scissor.offset.x || s.scissor.offset.y ||
+        s.scissor.extent.width < unsigned(w) || s.scissor.extent.height < unsigned(h)) return false;
+    const auto matches = [](const std::uint32_t* pgm, const char* name) {
+        auto* p = program_for(0, (std::uint64_t(pgm[1] & 0xff) << 40) | (std::uint64_t(pgm[0]) << 8));
+        return p && p->name == name && (!override_gen() || !program_salt(*p, override_gen()));
+    };
+    if (!matches(in.vs_pgm, coc ? "7d668276" : "4c37ae6d") || !matches(in.ps_pgm, coc ? "fbe7c4b6" : "bf368417")) return false;
+
+    const auto base = [](const std::uint32_t* p) { return p[0] | (std::uint64_t(p[1] & 0xff) << 32); };
+    std::uint32_t table[28];
+    if (!yebis_bind::peek(work, base(in.ps_user + 2), table, coc ? sizeof(table) : 64)) return false;
+    const auto cb = base(table + (coc ? 24 : 12));
+    auto* k = alpha.params;
+    if (coc) {
+        if (!yebis_bind::peek(work, cb, k, 8) || !yebis_bind::peek(work, cb + 4 * 0xc8, k + 2, 4) ||
+            !yebis_bind::peek(work, cb + 4 * 0x44, k + 3, 8)) return false;
+    } else {
+        // The composite's own constants are already in this draw's window.
+        std::uint32_t desc[4];
+        const yebis_bind::Work current{};
+        if (!yebis_bind::peek(current, base(s.ps_user + 2) + 48, desc, sizeof(desc)) ||
+            !yebis_bind::peek(current, base(desc) + 4 * 0x4c, k, 8) ||
+            !yebis_bind::peek(work, cb + 4 * 0x268, k + 2, 4) || !yebis_bind::peek(work, cb + 4 * 0x2e8, k + 3, 4) ||
+            !yebis_bind::peek(work, base(in.vs_user + 8) + 4 * 0x88, k + 4, 8)) return false;
+        k[6] = far_blur ? 1.f : 0.f;
+    }
+    for (unsigned i = count; i < 3; ++i) {
+        const auto* tex = i == count ? in.ps_user + 4 : table + 8;
+        const auto* smp = i == count ? in.ps_user + 12 : table + 20;
+        bool ok, arrayed;
+        std::uint32_t dim;
+        if ((tex[3] >> 28) != 9 || tsharp_kind(tex) || !tsharp_base(tex) || tsharp_base(tex) == s.color[0]->base ||
+            (smp[0] & (1u << 15)) || !texture_view(tex, false, ok, dim, arrayed) || !ok || dim != spv::Dim2D ||
+            arrayed || !sampler_for(smp, false)) return false;
+    }
+    for (unsigned i = count; i < 3; ++i) {
+        auto& tex = stage.images.emplace_back();
+        auto& smp = stage.samplers.emplace_back();
+        std::memcpy(tex.w, i == count ? in.ps_user + 4 : table + 8, 32);
+        std::memcpy(smp.w, i == count ? in.ps_user + 12 : table + 20, 16);
+        tex.resolved = smp.resolved = true;
+    }
+    return true;
+}
+
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
     t_draw_pipeline = nullptr;
@@ -25069,6 +25189,16 @@ static bool draw_impl(const GpuDraw& d) {
     if (const std::uint32_t v = velo_variant(ps_name)) key = fnv1a(&v, sizeof(v), key);
     // Edited shaders: a pipeline per set of the programs' sources.
     if (hlsl_salted(s)) key = fnv1a(s.hlsl_salt, sizeof(s.hlsl_salt), key ^ kHlslOverrideSalt);
+    YebisAlpha alpha;
+    s.alpha_pass = DrawState::None;
+    if ((d.index_count == 3 || d.index_count == 6) && !part && !(run && run->list) && d.instance_count == 1) {
+        const bool coc = d.index_count == 6 && s.prim == 4 && vs_name == "0b0acf50" && ps_name == "ccbf44a6";
+        const bool dof = d.index_count == 3 && s.prim == 6 && vs_name == "d3ca03f3" && (ps_name == "9e1cb278" || ps_name == "111fce32");
+        if ((coc || dof) && yebis_alpha(s, key_stages[1], coc, ps_name == "9e1cb278", alpha)) {
+            s.alpha_pass = coc ? DrawState::Coc : DrawState::Dof;
+            key ^= kAlphaSalt + s.alpha_pass;
+        }
+    }
     GnmGrading grading;
     s.grade_output = d.index_count == 3 && !part && vs_name == "1ea5a07e" && (ps_name == "ccb08339" || ps_name == "5e67d866") &&
                      grading_inputs(d, s, grading, key_stages[1]);
@@ -25228,13 +25358,20 @@ static bool draw_impl(const GpuDraw& d) {
         }
         if (built && built->building) return gs_refuse("its pipeline is being built");
     }
-    const bool layout_only = !tess_native && !gs_native && lean_first && g_layout_from_lean && !gfx_lookup(key);
+    const bool layout_only = !s.alpha_pass && !tess_native && !gs_native && lean_first && g_layout_from_lean && !gfx_lookup(key);
     if (layout_only) g_fallbacks_deferred.fetch_add(1, std::memory_order_relaxed);
     const auto pipeline = [&]() -> GfxPipeline& {
         return gfx_pipeline(s, key, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
                             tess_native || gs_native, vertex_plan, tess_native || gs_native || !lean_first, layout_only);
     };
     GfxPipeline* selected = &pipeline();
+    if (s.alpha_pass && selected->failed) {
+        key ^= kAlphaSalt + s.alpha_pass;
+        s.alpha_pass = DrawState::None;
+        key_stages[1].images.resize(ps_dims.size());
+        key_stages[1].samplers.resize(ps_sampler_modes.size());
+        selected = &pipeline();
+    }
     if (s.grade_output && (selected->failed || !ps_paths ||
                            (!std::atomic_ref<bool>(selected->paths_checked).load(std::memory_order_acquire) &&
                             !key_stage_matches(selected->ps.meta(), *ps_paths, true)))) {
@@ -25244,6 +25381,8 @@ static bool draw_impl(const GpuDraw& d) {
         key_stages[1].samplers.pop_back();
         selected = &pipeline();
     }
+    // Fused bindings include another token's textures, outside the first GX record.
+    if (s.alpha_pass) gx_stage[1] = nullptr;
     GfxPipeline& pl = *selected;
     pipeline_timer.next(kPhaseBind);
     if (tess_native && (pl.failed || !pl.tess_native || !ready(pl))) return tess_native_refuse("its native pipeline was not built");
@@ -25314,7 +25453,7 @@ static bool draw_impl(const GpuDraw& d) {
         if (!std::atomic_ref<bool>(pl.paths_checked).load(std::memory_order_acquire)) {
             if (run_part_stop(kRunStopPipeline)) return false;
             pl.paths_match[0] = key_stage_matches(pl.vs.meta(), vs_paths);
-            pl.paths_match[1] = s.grade_output || (ps_paths ? key_stage_matches(pl.ps.meta(), *ps_paths)
+            pl.paths_match[1] = s.alpha_pass || s.grade_output || (ps_paths ? key_stage_matches(pl.ps.meta(), *ps_paths)
                                                             : pl.ps.meta().images.empty() && pl.ps.meta().samplers.empty());
             std::atomic_ref<bool>(pl.paths_checked).store(true, std::memory_order_release);
         }
@@ -25372,7 +25511,7 @@ static bool draw_impl(const GpuDraw& d) {
         t_resolve_site = kSiteBuffers;
     }
     // Phase 2 B1: an exact point copy left undrawn, a pending copy in its place (in order only).
-    if (!part && g_elide_draws && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
+    if (!part && g_elide_draws && !s.alpha_pass && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
     draw_stamp.to(kRenderCostPrefetch);
     // Render scale (engine/render_scale.cpp): the scene is the render size and
     // YEBIS's copy of it - the post chain's first pass, at the output size -
@@ -25383,7 +25522,13 @@ static bool draw_impl(const GpuDraw& d) {
     if (g_upscale.scene && pl.name == "0b0acf50+ccbf44a6" && upscaler_method()) {
         for (StageImages::Image& im : stage_images[1].images) {
             if (!im.resolved || image_base(im) != g_upscale.scene) continue;
-            if (const RtImage* scene = find_render_target(g_upscale.scene)) {
+            if (RtImage* scene = find_render_target(g_upscale.scene)) {
+                // A fused CoC needs this frame's DLSS depth before descriptor selection.
+                if (s.alpha_pass == DrawState::Coc && upscaler_method() == 1 && scene->last_write != g_upscale.done_write &&
+                    (scene->format == VK_FORMAT_R16G16B16A16_SFLOAT || scene->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                     scene->format == VK_FORMAT_R32G32B32A32_SFLOAT)) {
+                    if (auto* depth = find_render_target(g_upscale.depth); depth && depth->depth) upscale_scene_locked(scene, depth);
+                }
                 if (const VkImageView picture = upscale_pass_output_view_locked(scene->width, scene->height)) {
                     im.view = picture;
                     im.slot = 0;
@@ -25394,7 +25539,7 @@ static bool draw_impl(const GpuDraw& d) {
     }
     // YEBIS writes the circle of confusion into the resolved scene's alpha.
     // Only b17 is scene depth. The lens table at b18 is also R32F.
-    if (pl.name == "7d668276+fbe7c4b6" && s.color[0] && g_upscale.ran_flip && upscaler_method() == 1 &&
+    if ((s.alpha_pass == DrawState::Coc || pl.name == "7d668276+fbe7c4b6") && s.color[0] && g_upscale.ran_flip && upscaler_method() == 1 &&
         hle_video_flip_count() + 1 - g_upscale.ran_flip <= 1) {
         const auto& bindings = pl.ps.meta().images;
         auto& images = stage_images[1].images;
@@ -26882,6 +27027,10 @@ static bool draw_impl(const GpuDraw& d) {
                 }
             }
         }
+        if (st == 1 && s.alpha_pass) {
+            static_assert(offsetof(gcn::StageParams, vertex_formats) == 288);
+            std::memcpy(params.vertex_formats, alpha.params, sizeof(alpha.params));
+        }
         // Bindless, the stage's views and samplers are slots in
         // the global set, named in its params block before it is placed.
         static thread_local std::vector<VkImageView> views;
@@ -27795,24 +27944,7 @@ static bool draw_impl(const GpuDraw& d) {
                     run_part_stop(kRunStopOrder);
                     return false;
                 }
-                const bool ran = upscale_pass_run_locked(*scene, *depth, u.jittered ? u.jx : 0.0f, u.jittered ? u.jy : 0.0f,
-                                                         u.glow ? find_render_target(u.glow) : nullptr);
-                u.done_write = scene->last_write;
-                if (ran) u.ran_flip = hle_video_flip_count() + 1;
-                ++u.frame;
-                // The jitter's phases follow the ratio of the output to the
-                // render size (render scale), 1:1 otherwise.
-                RenderScale rs;
-                const bool scaled = render_scale_on(&rs) && scene->width == rs.render_w && scene->height == rs.render_h;
-                const int method = upscaler_method();
-                if (scaled)
-                    upscaler_jitter_sized(method, rs.render_w, rs.output_w, u.frame, &u.jx, &u.jy);
-                else
-                    upscaler_jitter(method, 0, scene->width, scene->height, u.frame, &u.jx, &u.jy);
-                const float amount = upscale_jitter_amount_locked(method);
-                u.jx *= amount;
-                u.jy *= amount;
-                u.jittered = false;
+                upscale_scene_locked(scene, depth);
             }
         }
     }
@@ -29005,6 +29137,7 @@ static bool draw_impl(const GpuDraw& d) {
                      static_cast<unsigned long long>(s.depth ? s.depth->base : 0), d.index_va ? " indexed" : "");
         }
     }
+    if (s.alpha_pass) hle_gnm_consume_yebis(alpha.token);
     if (s.grade_output) hle_gnm_consume_grading(grading);
     return true;
 }
@@ -33248,6 +33381,8 @@ void stage_manifest_save_async(const std::string& path) {
 }  // namespace gpu
 
 std::string host_gpu_ps_wave_report() { return gpu::ps_wave_census(true); }
+
+void host_gpu_discard_draw_windows() { t_given_windows.clear(); }
 
 bool host_gpu_draw_window(std::uint64_t dst, const void* data, std::uint32_t bytes) {
     static const bool gpu_writes = [] {

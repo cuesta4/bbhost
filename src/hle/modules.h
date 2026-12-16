@@ -363,6 +363,11 @@ void hle_gx_dispatch_check(const GpuDispatch& regs, const GpuDispatchWriters* wr
 void hle_gx_scaleform_check(std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type, std::uint32_t instances,
                             std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx);
 void hle_gx_copy_token(std::uint64_t id, bool consumed = false);
+namespace yebis_bind { struct Work; }
+bool hle_gx_peek_yebis(std::uint64_t id, GpuDrawInputs& in, yebis_bind::Work& work);
+std::uint64_t hle_gnm_next_yebis();
+void hle_gnm_consume_yebis(std::uint64_t id);
+
 struct GnmGrading {
     std::uint64_t copy = 0, draw = 0, fill = 0;
 };
