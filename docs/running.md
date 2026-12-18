@@ -12,13 +12,18 @@ bbhost contains no game data. You bring:
    keeps a game library. bbhost then reads every file the update has from
    there and the rest from the game folder, as the console applies an update;
    the log names the folder (`FS update=`).
-2. **The 1.09 eboot**, decrypted to an ELF. Its SHA-256 must be
-   `941f887a562aae054fac35af8cc8f27cf075f3d4cc2e029fb5ae2a663aaa5ae7`. Every
-   patch, hook and engine layout in bbhost is an address in that build, so any
-   other eboot stops at start with its hash and the version its dump reports.
-   A dump without the update carries the 1.00 eboot, which will not do. When
-   `paths.eboot` is not set, the game's own `eboot.bin` is used if it is
-   decrypted already (a dump made for shadPS4), the update folder's first.
+2. **The 1.09 eboot**: a decrypted ELF, or the SELF as it ships in a dump
+   (its segments are stored plain, so bbhost unpacks the ELF from them at
+   load). The reference build's ELF SHA-256 is
+   `941f887a562aae054fac35af8cc8f27cf075f3d4cc2e029fb5ae2a663aaa5ae7`;
+   another region's 1.09 dump (CUSA03173 included) runs as well: the 1.09
+   builds share one code layout, and bbhost recognizes them by TITLE_ID and
+   APP_VER from the dump's param.sfo. Every patch, hook and engine layout in
+   bbhost is an address in that layout, so an eboot of another version stops
+   at start with its hash and the version its dump reports. A dump without
+   the update carries the 1.00 eboot, which will not do. When
+   `paths.eboot` is not set, the game's own `eboot.bin` is used (ELF or SELF,
+   a dump made for shadPS4 qualifies), the update folder's first.
 
 Both must come from a copy of the game you own.
 
@@ -41,10 +46,13 @@ And a PC with:
 
 ## First run
 
-Started without a configuration, bbhost opens its setup window: pick the game
-folder and the eboot (both are checked as you go), choose the online server
-and account if you want to play online, and press Play. The window writes the
-per-user `bbhost.toml` and starts the game. `bbhost --setup` opens it again.
+Started without a configuration, bbhost does not open a window: it ends,
+saying which `eboot.bin` it looked for beside the executable. Run it with
+`-launcher` for the setup window: pick the game folder and the eboot (both
+are checked as you go), choose the online server and account if you want to
+play online, and press Play. The window writes the per-user `bbhost.toml`
+and starts the game. `-launcher` (or `--setup`) opens it again anytime; a
+plain start goes straight to the game.
 Over Play, on every page, **Discord** opens the community's Discord invite and
 **Website** opens thehuntersdream.com, each in your browser.
 
@@ -246,7 +254,7 @@ Leave it on when reporting a problem.
 ## Troubleshooting
 
 **The eboot is refused.** It is not the 1.09 build. Use the update's
-`eboot.bin`, decrypted; the message says what the dump's `param.sfo` reports.
+`eboot.bin` (ELF or SELF); the message says what the dump's `param.sfo` reports.
 
 **The game stops at start in `FileTransferTask.cpp(865)`, or the log says
 `patch: old-hunters skipped`.** The game folder holds files older than the

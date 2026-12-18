@@ -1536,9 +1536,11 @@ struct ListNotes {
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED, stencil_fmt = VK_FORMAT_UNDEFINED;
     bool formats_ok = false;
     bool full = false;  // more to note than fits: not committed
+    bool stores = false;  // it stores through a shader (GfxPipeline::stores: the lazy barriers' hazards)
     void clear() {
         params.n = 0;
         pass_key = 0;
+        stores = false;
         ncolor = 0;
         depth_fmt = stencil_fmt = VK_FORMAT_UNDEFINED;
         formats_ok = false;

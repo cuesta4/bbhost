@@ -9,6 +9,7 @@
 #include "engine/lua_events.h"
 #include "engine/menu_pointer.h"
 #include "host/bindings.h"
+#include "host/dlss_trace.h"
 #include "engine/world_chr.h"
 #include "host/gpu.h"
 #include "host/options.h"
@@ -375,7 +376,9 @@ void test_requests(std::uint64_t display_va, std::uint64_t count) {
     }
     for (const TestRequest& r : todo) {
         const std::string &verb = r.verb, &arg = r.arg, &arg2 = r.arg2;
-        if (verb == "dump" && !arg.empty()) {
+        if (verb == "dlss_trace" && dlss_trace::dir) {
+            dlss_trace::requested = true;
+        } else if (verb == "dump" && !arg.empty()) {
             const bool ok = display_va && host_gpu_dump_display(display_va, arg.c_str());
             host_log("test: frame dump at flip %llu to %s%s", static_cast<unsigned long long>(count), arg.c_str(), ok ? "" : " failed");
         } else if (verb == "dumpseq" && !arg.empty()) {

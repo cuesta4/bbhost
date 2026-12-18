@@ -2593,6 +2593,7 @@ void DrawCmds::blend_constants(const float c[4]) {
 // offset with first_index 0, as before.
 IndexWindow index_window(const Located& loc, std::uint64_t bytes, std::uint32_t elem_size) {
     IndexWindow w{loc.offset, 0};
+    if (!sparse_mirror::active()) return w;
     if (!loc.buffer || !bytes || bytes > loc.avail || !elem_size || loc.offset % elem_size) return w;
     if (loc.offset + bytes < loc.offset) return w;  // the range wraps the buffer's address space
     if (loc.buffer == g.sink.buffer) return w;      // the stand-in page: not a real offset into it

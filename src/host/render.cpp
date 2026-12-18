@@ -26,6 +26,7 @@
 #include "host/scene_look.h"
 #include "host/settings.h"
 #include "host/upscaler.h"
+#include "host/dlss_trace.h"
 #include "host/pixel_cutaway.h"
 #include "host/vertex_cutaway.h"
 #include "host/vertex_snap.h"
@@ -61,6 +62,8 @@
 #include "gcn/half.h"
 #include "host/shaders/yebis_coc_frag.spv.h"
 #include "host/shaders/yebis_dof_frag.spv.h"
+#include "host/shaders/yebis_glare_frag.spv.h"
+#include "host/shaders/yebis_down_frag.spv.h"
 #include "host/shaders/gbuffer_flat_frag.spv.h"
 #include "gcn/container.h"
 #include "gcn/gs_vertex.h"
@@ -371,6 +374,9 @@ struct GfxPipeline {
     std::shared_ptr<const ObjectDraw> objects;
     std::shared_ptr<const ObjectDraw> fx_objects;  // 2x2 VRS premultiplied accumulation into private RGBA16F field
     ShaderStage vs, ps, gs;
+    // A stage stores through a shader (image_store, buffer_store): the lazy
+    // pass barriers pay the barrier around its passes. -1: not looked at yet.
+    std::int8_t stores = -1;
     bool particle = false;
     std::uint8_t fx_write_targets = 0;  // bit t: writes RGB of target t in the filtered particle VRS path
     bool fx_writes_scene_alpha = false;  // target 0 mask includes alpha with a non-identity alpha blend
@@ -557,6 +563,7 @@ struct Pass {
     VkExtent2D extent{};
     std::uint64_t targets[9] = {};  // its attachments' bases (lazy pass barriers)
     int ntargets = 0;
+    bool stores = false;  // a draw of it stored through a shader (GfxPipeline::stores)
     bool profiled = false;  // BBHOST_GPU_PROFILE=3: a timestamp pair is open around it
     // Its attachments a draw of it has written so far: bit t colour slot t, bit
     // 8 depth or stencil (the feedback census, note_feedback_loops).
@@ -625,6 +632,7 @@ struct PassHazards {
     bool owed = false;
     std::unordered_set<std::uint64_t> written;  // attachment bases written since the last barrier
     std::unordered_set<std::uint64_t> sampled;  // texture bases sampled since the last barrier
+    bool stores = false;  // a pass ended since then stored through a shader: what it wrote is not tracked, the next pass pays
 };
 PassHazards g_hazards;
 std::atomic<std::uint64_t> g_barriers_paid{0}, g_barriers_skipped{0}, g_barriers_mid_pass{0};
@@ -3411,7 +3419,7 @@ struct DrawState {
     // Not recorded: a recipe's twin with distance a cone but none of the
     // rest is the live form (recipe_file::read).
     bool pixel_cut_live = false;
-    enum AlphaPass { None, Coc, Dof } alpha_pass = None;
+    enum AlphaPass { None, Coc, Dof, Glare, Down } alpha_pass = None;
     bool grade_output = false;
     // A plugin's draw into the G-buffer (kGxDrawGbuffer): the host's pixel
     // shader in place of the draw's (build_gfx_pipeline), targets 0-5 written
@@ -7667,11 +7675,17 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         if (s.alpha_pass == DrawState::Coc) {
             host.spirv.assign(std::begin(k_yebis_coc_frag_spv), std::end(k_yebis_coc_frag_spv));
             host.ps_inputs = {0};
+        } else if (s.alpha_pass == DrawState::Glare) {
+            host.spirv.assign(std::begin(k_yebis_glare_frag_spv), std::end(k_yebis_glare_frag_spv));
+            host.ps_inputs = {0};
+        } else if (s.alpha_pass == DrawState::Down) {
+            host.spirv.assign(std::begin(k_yebis_down_frag_spv), std::end(k_yebis_down_frag_spv));
+            host.ps_inputs = {0};
         } else {
             host.spirv.assign(std::begin(k_yebis_dof_frag_spv), std::end(k_yebis_dof_frag_spv));
             host.ps_inputs = {0, 1};
         }
-        for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned i = 0; i < (s.alpha_pass >= DrawState::Glare ? 1u : 3u); ++i) {
             host.images.emplace_back().binding = gcn::kBindingImage0 + i;
             host.samplers.emplace_back().binding = gcn::kBindingSampler0 + i;
             host.image_at[i] = host.sampler_at[i] = i;
@@ -12797,7 +12811,7 @@ void pay_pass_barrier_locked() {
         if (DrawCmds* c = DrawCmds::open(); !c || !c->pass_barrier()) rec().pass_barrier();
         g_barriers_paid.fetch_add(1, std::memory_order_relaxed);
     }
-    g_hazards.owed = false;
+    g_hazards.owed = g_hazards.stores = false;
     if (!g_hazards.written.empty()) g_hazards.written.clear();  // clear() of an empty set still walks its buckets
     if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
 }
@@ -12817,7 +12831,7 @@ void flush_particle_vrs_locked(bool end_barrier) {
     const std::uint32_t nw = particle_vrs::resolve_locked(end_barrier, written, sampled_depth, set_depth_read_only_cb);
     ::run_forget_recorded_locked();
     if (end_barrier) {
-        g_hazards.owed = false;
+        g_hazards.owed = g_hazards.stores = false;
         if (!g_hazards.written.empty()) g_hazards.written.clear();
         if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
     } else {
@@ -12832,6 +12846,7 @@ void flush_particle_vrs_locked(bool end_barrier) {
 // A pass ended for the next draw's pass: its barrier owed (lazy pass barriers).
 void end_pass_for_draw_locked() {
     if (!g_pass.active) return;
+    if (g_pass.stores) g_hazards.stores = g_hazards.owed = true;
     if (g_pass.fx) {
         g_pass.active = false;
         g_pass.fx = false;
@@ -12870,7 +12885,7 @@ bool begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false, bool
     end_pass_for_draw_locked();
     home_copies_flush_locked();  // stage 4b.3a(i): the copy-backs into twin homes since the last pass, before this one
     if (g_hazards.owed) {
-        bool need = hazard;
+        bool need = hazard || g_hazards.stores;
         for (int t = 0; t < 8 && !need; ++t) {
             if (s.color[t]) need = g_hazards.written.count(s.color[t]->base) || g_hazards.sampled.count(s.color[t]->base);
         }
@@ -13029,6 +13044,7 @@ bool begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false, bool
     g_pass.extent = extent;
     g_pass.ntargets = 0;
     g_pass.written = 0;
+    g_pass.stores = false;
     for (int t = 0; t < 8; ++t) {
         if (s.color[t]) g_pass.targets[g_pass.ntargets++] = s.color[t]->base;
     }
@@ -13870,7 +13886,7 @@ void render_end_pass_locked() {
             profile_end_locked();
             g_pass.profiled = false;
         }
-        g_hazards.owed = false;  // this barrier covers every pass before it too
+        g_hazards.owed = g_hazards.stores = false;  // this barrier covers every pass before it too
         if (!g_hazards.written.empty()) g_hazards.written.clear();
         if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
         copy_versions_pass_end_locked();  // the copy-backs this pass's draws read from their copies, into place
@@ -24393,22 +24409,65 @@ struct YebisAlpha {
     float params[8];
 };
 
-// Both alpha passes cover the same viewport as their RGB producer. Read
-// constants from the token's pending windows, before the ring is reused.
-static bool yebis_alpha(const DrawState& s, KeyStage& stage, bool coc, bool far_blur, YebisAlpha& alpha) {
+// A YEBIS draw a host pixel shader can take: one half-float target, its
+// `count` images 2D and read at the inputs of the same number.
+static bool yebis_host_stage(const DrawState& s, const KeyStage& stage, unsigned count,
+                             VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT) {
     static const bool enabled = [] {
         const char* e = std::getenv("BBHOST_YEBIS_FUSION");
         const char* windows = std::getenv("BBHOST_YEBIS_WINDOWS");
         return !(e && *e == '0') && !std::getenv("BBHOST_CAPTURE_DRAW") && !(windows && !std::strcmp(windows, "gpu"));
     }();
-    const unsigned count = coc ? 1 : 2;
     if (!enabled || g.bindless || !gcn::export_rtz_on() || hlsl_salted(s) || !s.color[0] || s.color[1] || s.depth ||
-        s.color_mask[0] != 15 || s.blend[0] || s.color[0]->format != VK_FORMAT_R16G16B16A16_SFLOAT ||
+        s.color_mask[0] != 15 || s.blend[0] || s.color[0]->format != format ||
         stage.images.size() != count || stage.samplers.size() != count) return false;
     for (unsigned i = 0; i < count; ++i) {
         if (!stage.images[i].resolved || !stage.samplers[i].resolved || stage.modes[i] ||
             stage.dims[i].first != spv::Dim2D || stage.dims[i].second || (s.ps_input_cntl[i] & 0x43f) != i) return false;
     }
+    return true;
+}
+
+// 4eb5a42f's bright pass (yebis_glare.frag), with the constants of this draw's
+// own window: dwords 0x268 (scale) and 0x26c (tint), 0x273 (threshold) and
+// 0x344 (curve) of its constant buffer. The tint takes the curve's gain.
+static bool yebis_glare(const DrawState& s, const KeyStage& stage, YebisAlpha& alpha) {
+    if (!yebis_host_stage(s, stage, 1)) return false;
+    const auto base = [](const std::uint32_t* p) { return p[0] | (std::uint64_t(p[1] & 0xff) << 32); };
+    const yebis_bind::Work current{};
+    std::uint32_t desc[4];
+    float scale[8], curve[4];
+    alpha = {};
+    float* k = alpha.params;
+    if (!yebis_bind::peek(current, base(s.ps_user + 2), desc, sizeof(desc)) ||
+        !yebis_bind::peek(current, base(desc) + 4 * 0x268, scale, sizeof(scale)) ||
+        !yebis_bind::peek(current, base(desc) + 4 * 0x273, k + 3, 4) ||
+        !yebis_bind::peek(current, base(desc) + 4 * 0x344, curve, sizeof(curve))) return false;
+    for (int i = 0; i < 3; ++i) {
+        k[i] = scale[i];
+        k[4 + i] = scale[4 + i] * curve[3];
+    }
+    k[7] = curve[0];
+    return true;
+}
+
+// 4b766f62's 2:1 reduction into a glare level (B10G11R11; the scene's own
+// reduction to 1280x720 is half float and stays the game's) as
+// yebis_down.frag, with its scale: dwords 0x268 of its constant buffer.
+static bool yebis_down(const DrawState& s, const KeyStage& stage, YebisAlpha& alpha) {
+    if (!yebis_host_stage(s, stage, 1, VK_FORMAT_B10G11R11_UFLOAT_PACK32)) return false;
+    const auto base = [](const std::uint32_t* p) { return p[0] | (std::uint64_t(p[1] & 0xff) << 32); };
+    std::uint32_t desc[4];
+    alpha = {};
+    return yebis_bind::peek({}, base(s.ps_user + 2), desc, sizeof(desc)) &&
+           yebis_bind::peek({}, base(desc) + 4 * 0x268, alpha.params, 4 * sizeof(float));
+}
+
+// Both alpha passes cover the same viewport as their RGB producer. Read
+// constants from the token's pending windows, before the ring is reused.
+static bool yebis_alpha(const DrawState& s, KeyStage& stage, bool coc, bool far_blur, YebisAlpha& alpha) {
+    const unsigned count = coc ? 1 : 2;
+    if (!yebis_host_stage(s, stage, count)) return false;
     alpha = {};
     alpha.token = hle_gnm_next_yebis();
     GpuDrawInputs in;
@@ -25194,8 +25253,16 @@ static bool draw_impl(const GpuDraw& d) {
     if ((d.index_count == 3 || d.index_count == 6) && !part && !(run && run->list) && d.instance_count == 1) {
         const bool coc = d.index_count == 6 && s.prim == 4 && vs_name == "0b0acf50" && ps_name == "ccbf44a6";
         const bool dof = d.index_count == 3 && s.prim == 6 && vs_name == "d3ca03f3" && (ps_name == "9e1cb278" || ps_name == "111fce32");
+        const bool glare = d.index_count == 3 && s.prim == 6 && vs_name == "7d668276" && ps_name == "4eb5a42f";
         if ((coc || dof) && yebis_alpha(s, key_stages[1], coc, ps_name == "9e1cb278", alpha)) {
             s.alpha_pass = coc ? DrawState::Coc : DrawState::Dof;
+            key ^= kAlphaSalt + s.alpha_pass;
+        } else if (glare && yebis_glare(s, key_stages[1], alpha)) {
+            s.alpha_pass = DrawState::Glare;
+            key ^= kAlphaSalt + s.alpha_pass;
+        } else if (d.index_count == 3 && s.prim == 6 && vs_name == "4c37ae6d" && ps_name == "4b766f62" &&
+                   yebis_down(s, key_stages[1], alpha)) {
+            s.alpha_pass = DrawState::Down;
             key ^= kAlphaSalt + s.alpha_pass;
         }
     }
@@ -25382,7 +25449,7 @@ static bool draw_impl(const GpuDraw& d) {
         selected = &pipeline();
     }
     // Fused bindings include another token's textures, outside the first GX record.
-    if (s.alpha_pass) gx_stage[1] = nullptr;
+    if (s.alpha_pass == DrawState::Coc || s.alpha_pass == DrawState::Dof) gx_stage[1] = nullptr;
     GfxPipeline& pl = *selected;
     pipeline_timer.next(kPhaseBind);
     if (tess_native && (pl.failed || !pl.tess_native || !ready(pl))) return tess_native_refuse("its native pipeline was not built");
@@ -27660,6 +27727,18 @@ static bool draw_impl(const GpuDraw& d) {
     // since the last barrier, and noted for the passes after it.
     bool sample_hazard = false;
     if (g.lazy_barriers) {
+        // The open pass's targets join g_hazards.written only when it ends: a
+        // draw in another pass that samples one (a chain where each draw reads
+        // the last one's target) ends it here and owes the barrier before it.
+        // (Its own pass's target is a feedback loop, which no barrier serves.)
+        const std::uint64_t pk = !(run && run->list) && g_pass.active ? pass_key(s) : 0;
+        const bool open_pass_ends = pk && g_pass.key != pk && g_pass.key != (pk ^ kFxPassSalt);
+        const auto open_target = [&](std::uint64_t base) {
+            for (int t = 0; t < g_pass.ntargets; ++t) {
+                if (g_pass.targets[t] == base) return true;
+            }
+            return false;
+        };
         for (int st = 0; st < 2; ++st) {
             for (const StageImages::Image& im : stage_images[st].images) {
                 if (!im.resolved) continue;
@@ -27668,10 +27747,32 @@ static bool draw_impl(const GpuDraw& d) {
                     run->list->note_sampled(base);
                     continue;
                 }
-                if (g_hazards.owed && g_hazards.written.count(base)) sample_hazard = true;
+                if ((g_hazards.owed && g_hazards.written.count(base)) || (open_pass_ends && open_target(base))) sample_hazard = true;
                 // A run part's draw notes it for its join (BBHOST_RUN_COMMIT).
                 if (part) run_note_sampled(*run, base);
                 else g_hazards.sampled.insert(base);
+            }
+        }
+        // Shader stores are not tracked by address: a storing draw pays what is
+        // owed before it (what it stores to may be read or written there), and
+        // its pass pays the barrier after it (Pass::stores).
+        std::atomic_ref<std::int8_t> pl_stores(pl.stores);  // (stage 4b.1b's list-mode draws run on its workers)
+        if (pl_stores.load(std::memory_order_relaxed) < 0) {
+            const auto stores = [](const gcn::TranslateResult& m) {
+                return std::any_of(m.buffers.begin(), m.buffers.end(), [](const auto& b) { return b.written; }) ||
+                       std::any_of(m.images.begin(), m.images.end(), [](const auto& i) { return i.storage; });
+            };
+            pl_stores.store(stores(pl.vs.meta()) || stores(pl.ps.meta()) || stores(pl.gs.meta()) || stores(pl.gs_es.meta()) ||
+                                stores(pl.tess_ls.meta()) || stores(pl.tess_hs),
+                            std::memory_order_relaxed);
+        }
+        if (pl_stores.load(std::memory_order_relaxed) > 0) {
+            if (run && run->list) {
+                run->list->stores = true;
+            } else if (part) {
+                if (run_part_stop(kRunStopOrder)) return false;  // (its join would not carry the stores to the pass)
+            } else if (g_hazards.owed || open_pass_ends) {
+                sample_hazard = true;
             }
         }
         if (sample_hazard && run_part_stop(kRunStopOrder)) return false;
@@ -27856,6 +27957,52 @@ static bool draw_impl(const GpuDraw& d) {
     // frames (plugin API 27, host/render_hooks.h) the same call with no
     // upscaler - but never the velocity map's work.
     const bool upscale_motion = upscale_motion_on();
+    // Diagnostic: while the F8 HDR trace runs, every frame's glare chain draws -
+    // the image each draws into and, per bound image, whether its view is of
+    // the render target at its base (the image the draw before wrote).
+    if (dlss_trace::hdr_active && !part &&
+        (pl.name == "4c37ae6d+4b766f62" || pl.name == "086c6a72+483f5dc1" || pl.name == "d7407513+474f0123" ||
+         pl.name == "16f68017+3c2b7974" || pl.name == "7d668276+4eb5a42f" || pl.name == "7d668276+554225f5" ||
+         pl.name == "7d668276+955b20c9" || pl.name == "1ea5a07e+5e67d866")) {
+        std::string line;
+        char buf[160];
+        for (const auto& im : stage_images[1].images) {
+            const std::uint64_t b = im.resolved ? image_base(im) : 0;
+            ViewRecord rec;
+            const bool known = im.view && describe_view_locked(im.view, rec);
+            const RtImage* rt = b ? find_render_target(b) : nullptr;
+            std::snprintf(buf, sizeof(buf), " | 0x%llx view %p img %p %s", static_cast<unsigned long long>(b), (void*)im.view,
+                          known ? (void*)rec.image : nullptr,
+                          !rt ? "no-rt" : !known ? "view-unknown" : rec.image == rt->image ? "rt" : "OTHER-IMAGE");
+            line += buf;
+        }
+        const RtImage* out = s.color[0];
+        host_log("glare-binds: flip %llu serial %llu %s into 0x%llx img %p%s", static_cast<unsigned long long>(hle_video_flip_count()),
+                 static_cast<unsigned long long>(g.record_serial), pl.name.c_str(),
+                 static_cast<unsigned long long>(out ? out->base : 0), out ? (void*)out->image : nullptr, line.c_str());
+    }
+    if (dlss_trace::hdr_active) {
+        for (unsigned i = 2; i < std::size(dlss_trace::hdr_stages); ++i) {
+            const auto& stage = dlss_trace::hdr_stages[i];
+            if (pl.name != stage.consumer) continue;
+            if (part) {
+                run_part_stop(kRunStopOrder);
+                return false;
+            }
+            const auto& images = stage_images[1].images;
+            if (images.size() > stage.slot && images[stage.slot].resolved) {
+                if (auto* rt = find_render_target(image_base(images[stage.slot]))) gpu::hdr_yebis_locked(*rt, i);
+            }
+        }
+    }
+    if (dlss_trace::focus && pl.name == "1ea5a07e+5e67d866" && stage_images[1].images.size() > 2) {
+        if (part) {
+            run_part_stop(kRunStopOrder);
+            return false;
+        }
+        const auto& im = stage_images[1].images[2];
+        if (im.resolved) dlss_trace::glare = image_base(im);
+    }
     if (upscale_motion || render_hooks_on()) {
         // The velocity map, before the frame's first pass of it draws (its
         // clear, when no camera pass covers it) and before the motion blur's
@@ -28106,6 +28253,7 @@ static bool draw_impl(const GpuDraw& d) {
         const bool want_fx = fx_target_ok && !capture && ready(*bind_pl) && bind_pl->fx_objects != nullptr;
         g_pass_profile_name = &bind_pl->profile_name;
         use_fx = begin_pass(s, pass_key(s), sample_hazard, want_fx, fx_reverse_z);
+        g_pass.stores |= std::atomic_ref<std::int8_t>(pl.stores).load(std::memory_order_relaxed) > 0;
         if (!use_fx && fx_target_ok && pl.particle && ready(*bind_pl)) particle_vrs::note_fallback_locked();
         if (feedback_census_on()) note_feedback_loops(s, stage_images, 2, bind_pl->name);
         if (copy_census::on()) census_draw_locked(s, stage_images, pl.name, *bind_pl, d, use_vertex_input ? &vertex_input : nullptr);
@@ -28418,9 +28566,17 @@ static bool draw_impl(const GpuDraw& d) {
     if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && scene_3d_target(s) && upscale_jitter_on() &&
         g_upscale.ran_flip &&
         hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8 && upscaler_method()) {
+        const float old_x = vp.x, old_y = vp.y;
         vp.x += upscale_jitter_sign() * g_upscale.jx;
         vp.y += upscale_jitter_sign() * g_upscale.jy;
         g_upscale.jittered = true;
+        if (dlss_trace::dir) {
+            dlss_trace::shifted.fetch_add(1, std::memory_order_relaxed);
+            if (std::abs(vp.x - old_x - g_upscale.jx) > 0.001f || std::abs(vp.y - old_y - g_upscale.jy) > 0.001f)
+                dlss_trace::mismatch.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (dlss_trace::dir && s.depth && s.depth->base == g_upscale.depth && !s.rect && scene_3d_target(s)) {
+        dlss_trace::unshifted.fetch_add(1, std::memory_order_relaxed);
     }
     // The G-buffer's viewport, the jitter in it: the characters' capture
     // draws their motion through it (upscale_pass.cpp).
@@ -29137,7 +29293,7 @@ static bool draw_impl(const GpuDraw& d) {
                      static_cast<unsigned long long>(s.depth ? s.depth->base : 0), d.index_va ? " indexed" : "");
         }
     }
-    if (s.alpha_pass) hle_gnm_consume_yebis(alpha.token);
+    if (s.alpha_pass == DrawState::Coc || s.alpha_pass == DrawState::Dof) hle_gnm_consume_yebis(alpha.token);
     if (s.grade_output) hle_gnm_consume_grading(grading);
     return true;
 }
@@ -30305,6 +30461,7 @@ bool host_gpu_splice(std::uint64_t id) {
     // What it samples: no hazard (written since the last barrier), no owed clear.
     const ListNotes& n = c.notes;
     if (g.lazy_barriers && g_hazards.owed) {
+        if (n.stores) return fall(kSwHazard);  // a storing draw pays what is owed (draw_impl)
         for (std::uint32_t k = 0; k < n.nsampled; ++k) {
             if (g_hazards.written.count(n.sampled[k])) return fall(kSwHazard);
         }
@@ -30381,6 +30538,7 @@ bool host_gpu_splice(std::uint64_t id) {
     }
     // What a run's join adds where the draws share it.
     for (std::uint32_t k = 0; k < n.nsampled; ++k) g_hazards.sampled.insert(n.sampled[k]);
+    g_pass.stores |= n.stores;
     if (GfxPipeline* const p = static_cast<GfxPipeline*>(c.drew)) {
         ++p->draws;
         if (c.drew_gx) ++p->gx_draws;
@@ -30735,6 +30893,7 @@ struct Segment {
     std::uint64_t pass_key = 0;
     // The members' notes, merged.
     std::vector<std::uint64_t> sampled;
+    bool stores = false;
     struct View {
         std::uint32_t id;
         std::uint8_t flags;
@@ -31086,6 +31245,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     seen.clear();
     sg.count = n;
     sg.sampled.clear();
+    sg.stores = false;
     sg.views.clear();
     sg.sets.clear();
     sg.homes.clear();
@@ -31104,6 +31264,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         const ListNotes& ln = c.notes;
         sg.ids[k] = r.id[m0 + k];
         sg.flip = std::min(sg.flip, c.flip);
+        sg.stores |= ln.stores;
         std::uint32_t v = 0;
         for (std::uint32_t i = 0; i < ln.nsampled; ++i) {
             if (!seen.find_or_put(ln.sampled[i] ^ (1ull << 63), v)) sg.sampled.push_back(ln.sampled[i]);
@@ -31388,6 +31549,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     if (!g_pass.active || g_pass.key != sg.pass_key) return fall(kSfPass);
     // What its members sample: no hazard, no owed clear; their views as in order; their sets, homes, arenas.
     if (g.lazy_barriers && g_hazards.owed) {
+        if (sg.stores) return fall(kSfHazard);  // a storing draw pays what is owed (draw_impl)
         for (const std::uint64_t b : sg.sampled) {
             if (g_hazards.written.count(b)) return fall(kSfHazard);
         }
@@ -31468,6 +31630,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     }
     // What the members' joins add where the draws share it.
     for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
+    g_pass.stores |= sg.stores;
     for (const Segment::Pipe& p : sg.pipes) {
         p.p->draws += p.draws;
         p.p->gx_draws += p.gx;
@@ -31727,7 +31890,7 @@ std::string capture_dir_shown(const std::string& dir) {
 // there is one (the packages' run-bbhost writes its logs there), else
 // build/; BBHOST_CAPTURE_DIR names another place. Made at the key press, so
 // a folder that cannot be made is in the log then.
-std::string new_capture_dir() {
+std::string new_capture_dir(const char* pattern = "f12-%Y%m%d-%H%M%S") {
     std::error_code ec;
     std::string base;
     if (const char* e = std::getenv("BBHOST_CAPTURE_DIR"); e && e[0]) {
@@ -31743,7 +31906,7 @@ std::string new_capture_dir() {
     localtime_r(&now, &tm);
 #endif
     char name[40];
-    std::strftime(name, sizeof(name), "f12-%Y%m%d-%H%M%S", &tm);
+    std::strftime(name, sizeof(name), pattern, &tm);
     std::string dir = base + "/" + name;
     for (int k = 2; std::filesystem::exists(dir, ec) && k < 100; ++k) dir = base + "/" + name + "-" + std::to_string(k);
     std::filesystem::create_directories(dir, ec);
@@ -31752,6 +31915,8 @@ std::string new_capture_dir() {
 }
 
 }  // namespace
+
+std::string dlss_trace::hdr_directory() { return new_capture_dir("hdr-%Y%m%d-%H%M%S"); }
 
 void host_gpu_request_dump() {
     std::lock_guard<std::mutex> lk(g_capture_mu);

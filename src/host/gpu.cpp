@@ -4571,7 +4571,7 @@ bool init_locked() {
              one_queue && one_queue[0] == '1' ? " (BBHOST_VK_QUEUES=1)" : "");
     std::vector<const char*> dext = {"VK_EXT_external_memory_host"};
     VkPhysicalDeviceMaintenance5FeaturesKHR fm5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
-    const bool want_mirror = ::sparse_mirror::wanted(g.phys);
+    const bool want_mirror = ::sparse_mirror::wanted();
     if (usable[static_cast<std::size_t>(chosen)].maint5 && want_mirror) {
         VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         q.pNext = &fm5;
@@ -4802,7 +4802,7 @@ bool init_locked() {
         const bool demote = q13.shaderDemoteToHelperInvocation == VK_TRUE && !(e && e[0] == '0');
         if (demote) f13.shaderDemoteToHelperInvocation = VK_TRUE;
         gcn::set_clip_demote(demote);
-        // User SGPRs as push constants (BBHOST_USER_PUSH, on unless 0; the
+        // User SGPRs as push constants (BBHOST_USER_PUSH=1; the
         // A/B switch for the draws and dispatches that push them): eligible
         // stages read them from push constants instead of the params block
         // (gcn::user_push_eligible). Needs the 128 bytes every Vulkan device
@@ -4812,7 +4812,7 @@ bool init_locked() {
             VkPhysicalDeviceProperties up{};
             vkGetPhysicalDeviceProperties(g.phys, &up);
             const char* ue = std::getenv("BBHOST_USER_PUSH");
-            const bool on = !(ue && ue[0] == '0') && up.limits.maxPushConstantsSize >= gcn::kUserPushTotal;
+            const bool on = ue && ue[0] == '1' && up.limits.maxPushConstantsSize >= gcn::kUserPushTotal;
             g.user_push = on;
             gcn::set_user_push(on);
             host_log("gpu: user SGPR push constants %s (BBHOST_USER_PUSH=%s, device push constants %u bytes)",

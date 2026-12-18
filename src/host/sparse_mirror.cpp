@@ -466,13 +466,9 @@ int pick_chunk() {
 
 }  // namespace
 
-bool wanted(VkPhysicalDevice phys) {
+bool wanted() {
     const char* e = std::getenv("BBHOST_SPARSE_MIRROR");
-    if (e && *e) return e[0] == '1';
-    // Same tested driver family as the buffer shadow's sparse bindings.
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(phys, &props);
-    return props.vendorID == 0x10de;
+    return e && e[0] == '1';
 }
 
 bool capable(VkPhysicalDevice phys, std::uint32_t family) {

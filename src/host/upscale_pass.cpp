@@ -78,6 +78,8 @@
 #include "host/scene_look.h"
 #include "host/settings.h"
 #include "host/upscaler.h"
+#include "host/dlss_trace.h"
+#include <thread>
 #include "host/view_block.h"
 #include "log.h"
 
@@ -407,6 +409,7 @@ void record_motion(VkCommandBuffer cb, VkImageView depth_view, VkImageLayout dep
         g_jitter_speed = 0.f;
     p[4] = jx;
     p[5] = jy;
+    p[6] = upscaler_method() == 1 ? 1.f : 0.f;
     const VkDescriptorSet set = alloc_set_locked(g_motion_set_layout);
     if (!set) return;
     const VkDescriptorImageInfo depth_info{VK_NULL_HANDLE, depth_view, depth_layout};
@@ -711,7 +714,8 @@ void record_capture(VkCommandBuffer cb, std::uint32_t w, std::uint32_t h) {
         drop(g_cap.map);
         drop(g_cap.zbuf);
         g_cap.map_w = g_cap.map_h = 0;
-        if (!make(g_cap.map, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, w, h) ||
+        if (!make(g_cap.map, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  (dlss_trace::focus ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0), w, h) ||
             !make(g_cap.zbuf, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, w, h, VK_IMAGE_ASPECT_DEPTH_BIT)) {
             drop(g_cap.map);
             drop(g_cap.zbuf);
@@ -1184,7 +1188,7 @@ bool ember_pipeline_locked() {
     static bool tried = false;
     if (tried) return g_ember_pipeline != VK_NULL_HANDLE;
     tried = true;
-    const VkDescriptorSetLayoutBinding binds[5] = {
+    const VkDescriptorSetLayoutBinding binds[6] = {
         {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1972,6 +1976,8 @@ void upscale_velo_copy_locked(RtImage& velo) {
 
 namespace {
 
+#include "host/dlss_readback.inl"
+
 bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow, HookFrame& hf) {
     const int method = upscaler_method();
     // Frame generation with no upscaler running (Upscaling off, or one this
@@ -2041,9 +2047,9 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
                                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                    g_ow, g_oh)) ||
-            !make(g_motion, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            !make(g_motion, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | trace_usage(),
                   g_w, g_h) ||
-            !make(g_depth_r32, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, g_w, g_h)) {
+            !make(g_depth_r32, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | trace_usage(), g_w, g_h)) {
             host_log("upscaler: no images of %ux%u and %ux%u for it; not upscaled", g_ow, g_oh, g_w, g_h);
             drop(g_output);
             drop(g_motion);
@@ -2133,11 +2139,14 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     const int velo_mode = !velo_env ? 0 : host_opt_motion_rebuilt_bits() ? 3 : velo_env;
     VkImageView velo = VK_NULL_HANDLE;
     std::uint32_t velo_w = 0, velo_h = 0;
+    const bool trace_camera = g_cam_noted, trace_pending = g_reset;
+    bool trace_gap = false, trace_cut = false;
     if (method == 1) {
         static std::chrono::steady_clock::time_point last;
         const auto now = std::chrono::steady_clock::now();
-        if (g_reset || !g_cam_noted || now - last > std::chrono::milliseconds(250) ||
-            (g_cam_prev_ok && camera_cut(g_cam_now, g_cam_prev))) g_cam_prev_ok = false;
+        trace_gap = now - last > std::chrono::milliseconds(250);
+        trace_cut = !g_reset && g_cam_noted && !trace_gap && g_cam_prev_ok && camera_cut(g_cam_now, g_cam_prev);
+        if (g_reset || !g_cam_noted || trace_gap || trace_cut) g_cam_prev_ok = false;
         last = now;
     }
     if (velo_mode && g_velo_cam_seen && (g_velo_mesh_known || velo_mode == 3) && g_cam_prev_ok) {
@@ -2172,6 +2181,7 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     float taa_motion[40];
     motion_params(taa_motion, g_w, g_h, false, VK_NULL_HANDLE, 0, 0, 0, false);
     VkImageView taa_velo = VK_NULL_HANDLE;
+    const bool trace_prev = g_cam_prev_ok;
     if (g_cam_noted && motion_mode != 0 && motion_pipeline_locked()) {
         if (capture_env()) capture_ready_locked();
         profile_begin_locked(&g_prof_motion);
@@ -2265,6 +2275,8 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     c.depth_inverted = g_terms.inverted;
     c.output = {g_output.image, g_output.view, VK_FORMAT_R16G16B16A16_SFLOAT,
                 g_output.initialised ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED};
+    dlss_trace::evaluated = false;
+    if (method == 1) hdr.begin(cb, c);
     profile_begin_locked(method == kUpscaleTaa ? &g_prof_taa : &g_prof_bridge);
     const bool ok = method == kUpscaleTaa
                         ? taa && record_taa(cb, scene, g_depth_view, depth_layout, jitter_x, jitter_y, c.reset,
@@ -2274,6 +2286,9 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
     profile_end_locked();
     // The bridge's binds are gone from cb: the next draw binds all of its own.
     ::run_forget_recorded_locked();
+    if (method == 1 && ok && dlss_trace::hdr_active) hdr.copy(cb, 1, c.output.image, c.output.format, g_ow, g_oh);
+    if (dlss_trace::dir && method == 1 && (!dlss_trace::focus || !ok))
+        trace_dlss(cb, c, ok, trace_camera, trace_prev, trace_pending, trace_gap, trace_cut, velo != VK_NULL_HANDLE, nullptr);
     if (!ok) return false;
     g_output.initialised = true;
     g_reset = false;
@@ -2299,6 +2314,8 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
         picture_p = &g_embers;
     profile_end_locked();
     const OwnImage& picture = *picture_p;
+    if (dlss_trace::focus && method == 1)
+        trace_dlss(cb, c, ok, trace_camera, trace_prev, trace_pending, trace_gap, trace_cut, velo != VK_NULL_HANDLE, &picture);
     record_dof_depth(cb, c);
     g_picture_view = picture.view;
     // The plugins' render hooks on the final picture (plugin API 27): what
@@ -2340,6 +2357,16 @@ bool upscale_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter
 }
 
 }  // namespace
+
+void hdr_yebis_locked(const RtImage& image, unsigned stage) {
+    // YEBIS reuses the reduction shader for smaller levels of the bloom pyramid.
+    if (hdr.frames[hdr.index].regions[stage].width) return;
+    if (stage == 2 && (image.width != g_ow || image.height != g_oh)) return;
+    if (!image.initialised || image.depth || image.view_clear || image.managed_layout) return;
+    begin_recording_locked();
+    render_end_pass_locked();
+    hdr.copy(g_cmd(), stage, image.image, image.format, image.width, image.height);
+}
 
 bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow) {
     HookFrame hf;

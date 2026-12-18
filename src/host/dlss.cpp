@@ -1,6 +1,7 @@
 // Vulkan NGX interface used by GOW3decomp. The driver exports the core,
 // the feature runtime lives beside the game. No SDK or C++ ABI dependency.
 #include "host/dlss.h"
+#include "host/dlss_trace.h"
 #include "core/config.h"
 #include "log.h"
 
@@ -219,13 +220,13 @@ void attach(VkInstance instance, VkPhysicalDevice gpu, VkDevice device, uint32_t
         int i{};
         unsigned u{};
         float f{};
-        void* address{};
+        // No void* probe parameter: Nsight Graphics' capture layer rejects NGX
+        // void* parameters ("Unexpected NGX void* type") and blocks the capture.
         set(p, "bbhost.i", 123);
         set(p, "bbhost.u", 77u);
         set(p, "bbhost.f", 1.25f);
-        set(p, "bbhost.p", p);
         if (!get<integer>(p, "bbhost.i", i) || i != 123 || !get<number>(p, "bbhost.u", u) || u != 77 ||
-            !get<real>(p, "bbhost.f", f) || f != 1.25f || !get<ptr>(p, "bbhost.p", address) || address != p)
+            !get<real>(p, "bbhost.f", f) || f != 1.25f)
             caps.dlss_reason = "incompatible NGX parameter interface";
         else if (!get<integer>(p, "SuperSampling.Available", i) || !i)
             caps.dlss_reason = get<integer>(p, "SuperSampling.NeedsUpdatedDriver", i) && i ? "update the NVIDIA driver" :
@@ -328,6 +329,9 @@ bool evaluate(VkCommandBuffer cb, const UpscaleCall& c) {
     set(p, "DLSS.Render.Subrect.Dimensions.Height", c.render_h);
     set(p, "Sharpness", 0.f);
     set(p, "Reset", int(create || c.reset));
+    dlss_trace::created = create;
+    dlss_trace::reset = create || c.reset;
+    dlss_trace::evaluated = true;
     transition();
     const Result r = n.evaluate(cb, n.active.handle, p, nullptr);
     for (auto& b : barriers) {

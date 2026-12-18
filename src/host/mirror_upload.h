@@ -8,7 +8,7 @@
 // included, which the tracker hash-compares instead of sending to host
 // memory for good - and leaves every other range to the shadow and the
 // imports exactly as before. Off unless the sparse mirror is active
-// (default on capable NVIDIA devices) and the tracker is enabled
+// (BBHOST_SPARSE_MIRROR=1) and the tracker is enabled
 // (BBHOST_MIRROR_TRACK != 0); BBHOST_SPARSE_MIRROR_UPLOAD=0 turns this
 // consumer off alone, whatever the backend and tracker do.
 //

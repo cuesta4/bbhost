@@ -1682,7 +1682,8 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
     // guest memory as every route does.
     Located mirror_loc;
     bool in_mirror = false, mirror_direct = false;
-    if (g_gpu_untile == 1 && g_untile_vram && !g_untile_check && sf.base != tex_probe_base() && !sf.gpu_written &&
+    if (::sparse_mirror::active() && g_gpu_untile == 1 && g_untile_vram && !g_untile_check &&
+        sf.base != tex_probe_base() && !sf.gpu_written &&
         !gpu_writes_pending_locked(sf.base, sf.total_src) && !homes_meet_locked(sf.base, sf.total_src) &&
         untile_gpu_available_locked()) {
         std::vector<UntileGpuPass> probe;

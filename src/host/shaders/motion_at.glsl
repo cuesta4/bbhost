@@ -83,6 +83,14 @@ vec2 motion_at(const ivec2 xy, const float raw) {
             const vec2 v = raw - 0.5;
             // What the camera's pass wrote for this motion: (uv now - uv then) x its scale.
             const vec2 cam = -mv / size * velo_k.xy;
+#ifdef MOTION_COMPOSED
+            // Some meshes already carry the camera delta in the mesh encoding.
+            // Compare in UNORM space so the tolerance follows the map's quantization.
+            if (mode == 1 && viewport_shift.z > 0.5) {
+                const vec2 mesh_cam = -mv / size * velo_k.zw;
+                if (all(lessThanEqual(abs(v - mesh_cam), vec2(velo_size.w)))) return mv;
+            }
+#endif
             if (mode == 2 || any(greaterThan(abs(v - cam), vec2(velo_size.w)))) {
                 const vec2 own = -v / velo_k.zw * size;
                 // The encoding is clamped to 0..1: a whole motion past it is

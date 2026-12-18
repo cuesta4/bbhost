@@ -2219,6 +2219,7 @@ MirrorEntry* mirror_entry_for(std::uint64_t block_canon, std::uint64_t block_phy
 // unarmed pages go back to their watches, and the stamp memo goes with
 // the generation bump so no ensured range survives being re-read.
 void mirror_rearm_all_locked() {
+    if (g_mirror_entries.empty()) return;
     ::mirror_tracking::MirrorTracker& tr = mirror_tracker();
     for (auto& kv : g_mirror_entries) {
         tr.rearm(kv.second.id, 0, 0);

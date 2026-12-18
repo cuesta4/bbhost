@@ -1,4 +1,5 @@
 #include "host/window.h"
+#include "host/dlss_trace.h"
 #include "host/plugin_panel.h"
 #include "core/host_clock.h"
 #include "core/portable.h"
@@ -3059,7 +3060,15 @@ bool host_window_pump() {
                     g_ime_test_reopen.store(true, std::memory_order_relaxed);
                     break;
                 }
+                if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F8) {
+                    dlss_trace::hdr_requested = true;
+                    break;
+                }
                 if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_F12) {
+                    if (dlss_trace::focus && (e.key.mod & SDL_KMOD_SHIFT)) {
+                        dlss_trace::requested = true;
+                        break;
+                    }
                     host_gpu_request_dump();  // it logs the capture's folder
                     break;
                 }
