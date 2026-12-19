@@ -163,7 +163,7 @@ Upscaling and frame generation
       only; licence in licenses\\dlss. bbhost is not sponsored or endorsed by
       NVIDIA or AMD.
     - upscaler_bridge.dll: the Upscaler Bridge by Numity1504 (MIT licence, in
-      licenses\\upscaler_bridge), which bbhost calls FSR and DLSS through.
+      licenses\\upscaler_bridge), used for FSR 4 on AMD. DLSS uses the NVIDIA driver directly.
   TAA is bbhost's own and needs none of them. Without them, FSR, DLSS and
   frame generation stay off.
 

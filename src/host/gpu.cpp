@@ -14,6 +14,9 @@
 #include "host/draw_capture.h"
 #include "host/gpu_catch_up.h"
 #include "host/gpu_internal.h"
+#include "host/shader_objects.h"
+#include "host/particle_vrs.h"
+#include "host/ssao_denoise.h"
 #include "host/gpu_markers.h"
 #include "host/gxvk.h"
 #include "host/gxvk_table.h"
@@ -29,6 +32,8 @@
 #include "host/shaders/gpu_stall.spv.h"
 #include "host/shader_bundles.h"
 #include "host/shader_overrides.h"
+#include "host/sparse_mirror.h"
+#include "host/mirror_upload.h"  // gpu::mirror_read_locked / mirror_written_locked / mirror_forget_locked (under g.mu)
 #include "host/translation_cache.h"
 #include "host/twin_filter.h"
 #include "host/cb_capture.h"
@@ -3216,7 +3221,7 @@ static void shader_caches_check_build() {
     } else {
         std::uintmax_t freed = 0;
         int removed = 0;
-        for (const std::string& path : {pipelines, translation_cache_path()}) {
+        for (const std::string& path : {pipelines, translation_cache_path(), dir + "vulkan-shader-objects.bin"}) {
             const std::uintmax_t bytes = std::filesystem::file_size(path, ec);
             if (ec) continue;
             if (std::filesystem::remove(path, ec)) freed += bytes, ++removed;
@@ -3751,6 +3756,7 @@ struct Candidate {
     std::uint32_t family = 0, queues = 0;
     bool sparse = false, maint8 = false, maint7 = false, swapchain = false, push = false, fault = false, checkpoints = false, buffer_marker = false;
     bool memory_fd = false, dma_buf = false;
+    bool maint5 = false;
     bool address_report = false;  // VK_EXT_device_address_binding_report (BBHOST_VA_TRACE=2)
     int type_rank = 0;
     VkDeviceSize local = 0;
@@ -3785,6 +3791,7 @@ int choose_device(VkInstance instance, bool say, std::vector<Candidate>& usable)
             if (std::strcmp(e.extensionName, "VK_EXT_external_memory_host") == 0) host_import = true;
             if (std::strcmp(e.extensionName, "VK_EXT_memory_budget") == 0) memory_budget = true;
             if (std::strcmp(e.extensionName, "VK_KHR_maintenance8") == 0) c.maint8 = true;
+            if (std::strcmp(e.extensionName, "VK_KHR_maintenance5") == 0) c.maint5 = true;
             if (std::strcmp(e.extensionName, "VK_KHR_maintenance7") == 0) c.maint7 = true;
             if (std::strcmp(e.extensionName, "VK_KHR_push_descriptor") == 0) c.push = true;
             if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) c.swapchain = true;
@@ -4091,8 +4098,7 @@ bool init_locked() {
     ici.ppEnabledExtensionNames = iext.data();
     ici.enabledLayerCount = static_cast<std::uint32_t>(layers.size());
     ici.ppEnabledLayerNames = layers.data();
-    // The upscaler bridge (host/upscaler.h) adds what DLSS needs to the
-    // instance and the device; without it, or when that fails, ours as asked.
+    // NGX uses the regular Vulkan instance. Device extensions are negotiated below.
     upscaler_open();
     const VkInstanceCreateInfo* ici_use = upscaler_prepare_instance(&ici);
     VkResult ir = vkCreateInstance(ici_use, nullptr, &g.instance);
@@ -4307,8 +4313,7 @@ bool init_locked() {
     }() && props.limits.timestampComputeAndGraphics;
     g.profile_gaps = g.profile && std::getenv("BBHOST_GPU_PROFILE")[0] == '2';
     // =3: a timestamp pair around each render pass, named by its first draw's
-    // pipeline. A barrier ends every pass (BBHOST_PASS_BARRIERS=full, the
-    // default), so a pass's pair is its own GPU time; draws' pairs overlap.
+    // pipeline. Use BBHOST_PASS_BARRIERS=full to time passes without overlap.
     g.profile_passes = g.profile && std::getenv("BBHOST_GPU_PROFILE")[0] == '3';
     // =3, or =1 with BBHOST_GPU_PROFILE_STATS=1: pipeline statistics beside
     // the pairs (gpu_internal.h profile_stats).
@@ -4348,6 +4353,13 @@ bool init_locked() {
                      stages, subp.supportedOperations);
         }
     }
+    bool mesh_supported = false;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    VkPhysicalDevicePresentIdFeaturesKHR present_id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, nullptr, VK_FALSE};
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, &present_id, VK_FALSE};
+#if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
+    VkPhysicalDevicePresentTimingFeaturesEXT timing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT, nullptr, 0, 0, 0};
+#endif
     {
         // Shader-level compile paths: D3D11 titles compile
         // each stage once when it is created and keep state separate; these are
@@ -4362,6 +4374,51 @@ bool init_locked() {
             }
             return false;
         };
+        const char* feedback = std::getenv("BBHOST_PRESENT_WAIT");
+#if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
+        const char* schedule = std::getenv("BBHOST_PRESENT_TIMING");
+        if (g_want_present && has_swapchain && surface_caps2 && (!schedule || *schedule != '0') &&
+            has(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) && has(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
+            std::any_of(exts.begin(), exts.end(), [](const VkExtensionProperties& e) {
+                return e.specVersion >= 3 && std::strcmp(e.extensionName, VK_EXT_PRESENT_TIMING_EXTENSION_NAME) == 0;
+            })) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timing, {}};
+            vkGetPhysicalDeviceFeatures2(g.phys, &query);
+        }
+#endif
+        if (g_want_present && has_swapchain && (!feedback || *feedback != '0') &&
+            has(VK_KHR_PRESENT_ID_EXTENSION_NAME) && has(VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &present_wait, {}};
+            vkGetPhysicalDeviceFeatures2(g.phys, &query);
+        }
+        const char* particles = std::getenv("BBHOST_PARTICLE_VRS");
+        const char* lighting = std::getenv("BBHOST_LIGHTING_VRS");
+        g.particle_vrs = !(particles && *particles == '0');
+        g.lighting_vrs = lighting && *lighting == '1';  // off: 2x2 lighting visibly degrades the image
+        if (has(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) && (g.particle_vrs || g.lighting_vrs)) {
+            VkPhysicalDeviceFragmentShadingRateFeaturesKHR rates{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &rates};
+            vkGetPhysicalDeviceFeatures2(g.phys, &query);
+            const auto get_rates = reinterpret_cast<PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR>(
+                vkGetInstanceProcAddr(g.instance, "vkGetPhysicalDeviceFragmentShadingRatesKHR"));
+            std::uint32_t count = 0;
+            if (rates.pipelineFragmentShadingRate && get_rates && get_rates(g.phys, &count, nullptr) == VK_SUCCESS && count) {
+                std::vector<VkPhysicalDeviceFragmentShadingRateKHR> sizes(count, VkPhysicalDeviceFragmentShadingRateKHR{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR});
+                if (get_rates(g.phys, &count, sizes.data()) == VK_SUCCESS)
+                    for (const auto& rate : sizes)
+                        if (rate.fragmentSize.width == 2 && rate.fragmentSize.height == 2 && (rate.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+                            vrs.pipelineFragmentShadingRate = VK_TRUE;
+            }
+        }
+        const char* objects = std::getenv("BBHOST_SHADER_OBJECTS");
+        if (has(VK_EXT_SHADER_OBJECT_EXTENSION_NAME) && !(objects && *objects == '0')) {
+            VkPhysicalDeviceShaderObjectFeaturesEXT so{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT};
+            VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &so};
+            vkGetPhysicalDeviceFeatures2(g.phys, &query);
+            g.shader_objects = so.shaderObject;
+            mesh_supported = has(VK_NV_MESH_SHADER_EXTENSION_NAME) || has(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        }
         const bool gpl = has("VK_EXT_graphics_pipeline_library") && has("VK_KHR_pipeline_library");
         VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gplp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
         if (gpl) {
@@ -4513,6 +4570,14 @@ bool init_locked() {
                                    : ", the presents on it too",
              one_queue && one_queue[0] == '1' ? " (BBHOST_VK_QUEUES=1)" : "");
     std::vector<const char*> dext = {"VK_EXT_external_memory_host"};
+    VkPhysicalDeviceMaintenance5FeaturesKHR fm5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    const bool want_mirror = ::sparse_mirror::wanted();
+    if (usable[static_cast<std::size_t>(chosen)].maint5 && want_mirror) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        q.pNext = &fm5;
+        vkGetPhysicalDeviceFeatures2(g.phys, &q);
+        if (fm5.maintenance5) dext.push_back("VK_KHR_maintenance5");
+    }
     if (g.has_maint8) dext.push_back("VK_KHR_maintenance8");
     if (g.has_maint7 && !segments_secondary()) g.has_maint7 = false;  // (asked only for stage 4b.2's secondaries)
     if (g.has_maint7) dext.push_back("VK_KHR_maintenance7");
@@ -4578,6 +4643,10 @@ bool init_locked() {
     // sample's offset moves its coordinates instead
     // (gcn::set_runtime_sample_offsets, below).
     VkPhysicalDeviceMaintenance8FeaturesKHR fm8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR};
+    if (fm5.maintenance5) {
+        fm5.pNext = f13.pNext;
+        f13.pNext = &fm5;
+    }
     if (g.has_maint8) {
         VkPhysicalDeviceMaintenance8FeaturesKHR q8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR};
         VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -4694,6 +4763,22 @@ bool init_locked() {
         f13.pNext = &flatest;
     }
 #endif
+    if (present_wait.presentWait && present_id.presentId) {
+        dext.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+        dext.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+        present_id.pNext = f13.pNext;
+        f13.pNext = &present_wait;
+    }
+#if defined(_WIN32) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
+    if (timing.presentAtRelativeTime) {
+        dext.push_back(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+        dext.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+        dext.push_back(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+        timing.presentTiming = timing.presentAtAbsoluteTime = VK_FALSE;
+        timing.pNext = f13.pNext;
+        f13.pNext = &timing;
+    }
+#endif
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
     {
@@ -4717,6 +4802,22 @@ bool init_locked() {
         const bool demote = q13.shaderDemoteToHelperInvocation == VK_TRUE && !(e && e[0] == '0');
         if (demote) f13.shaderDemoteToHelperInvocation = VK_TRUE;
         gcn::set_clip_demote(demote);
+        // User SGPRs as push constants (BBHOST_USER_PUSH=1; the
+        // A/B switch for the draws and dispatches that push them): eligible
+        // stages read them from push constants instead of the params block
+        // (gcn::user_push_eligible). Needs the 128 bytes every Vulkan device
+        // promises; checked here, before the first translation and before
+        // the translation cache snapshots its switches.
+        {
+            VkPhysicalDeviceProperties up{};
+            vkGetPhysicalDeviceProperties(g.phys, &up);
+            const char* ue = std::getenv("BBHOST_USER_PUSH");
+            const bool on = ue && ue[0] == '1' && up.limits.maxPushConstantsSize >= gcn::kUserPushTotal;
+            g.user_push = on;
+            gcn::set_user_push(on);
+            host_log("gpu: user SGPR push constants %s (BBHOST_USER_PUSH=%s, device push constants %u bytes)",
+                     on ? "on" : "off", ue ? ue : "unset", up.limits.maxPushConstantsSize);
+        }
         // BBHOST_ROBUST_IMAGES=1: robust image access (also required by 1.3).
         // GCN gives 0 for an image load outside the image and drops a store
         // there; the translation and the lift load and store at the
@@ -4749,6 +4850,8 @@ bool init_locked() {
     // The buffer shadow's mirrors are sparse buffers with a 64 KiB device page
     // bound per guest page actually copied (buffer_shadow.cpp): a full 1 GiB
     // block per guest chunk cost 4-5 GiB of VRAM an instance.
+    bool mirror_features = false;  // the sparse guest mirror's features are in f2 (restored on a failed create)
+    VkBool32 sparse_binding_was = VK_FALSE, sparse_residency_was = VK_FALSE;
     {
         VkPhysicalDeviceFeatures sp{};
         vkGetPhysicalDeviceFeatures(g.phys, &sp);
@@ -4768,6 +4871,18 @@ bool init_locked() {
         else if (!(e && e[0] == '1') && !tested) g.has_sparse = false;
         f2.features.sparseBinding = g.has_sparse || g.dmabuf_sparse ? VK_TRUE : VK_FALSE;
         f2.features.sparseResidencyBuffer = g.has_sparse ? VK_TRUE : VK_FALSE;
+        sparse_binding_was = f2.features.sparseBinding;
+        sparse_residency_was = f2.features.sparseResidencyBuffer;
+        g.sparse_mirror = want_mirror && ::sparse_mirror::capable(g.phys, g.family);
+        if (g.sparse_mirror) {
+            f2.features.sparseBinding = VK_TRUE;
+            f2.features.sparseResidencyBuffer = VK_TRUE;
+            mirror_features = true;
+        }
+        host_log("gpu: sparse guest mirror %s",
+                 mirror_features ? "features on"
+                 : want_mirror ? "off (this device or its queue lacks sparse residency, bufferDeviceAddress or a SPARSE_BINDING queue)"
+                                             : "not requested (BBHOST_SPARSE_MIRROR=1 turns it on)");
         if (!buffer_shadow_on())
             host_log("gpu: buffer shadow off (%s): draws read vertex and index data from the imports",
                      std::getenv("BBHOST_BUFFER_SHADOW") ? "BBHOST_BUFFER_SHADOW=0"
@@ -4873,6 +4988,14 @@ bool init_locked() {
             f12.samplerMirrorClampToEdge = VK_TRUE;
             g.mirror_clamp = true;
         }
+        if (q12.samplerFilterMinmax) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(g.phys, VK_FORMAT_R32_SFLOAT, &fp);
+            if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT) {
+                f12.samplerFilterMinmax = VK_TRUE;
+                g.has_sampler_minmax = true;
+            }
+        }
         if (supported.shaderInt16) f2.features.shaderInt16 = VK_TRUE;
         g.has_f16_math = q12.shaderFloat16 && supported.shaderInt16;
         gcn::set_native_half_rtz(native);
@@ -4883,6 +5006,8 @@ bool init_locked() {
         dp.pNext = &drv;
         vkGetPhysicalDeviceProperties2(g.phys, &dp);
         g.driver_id = drv.driverID;
+        const char* barriers = std::getenv("BBHOST_PASS_BARRIERS");
+        g.lazy_barriers = barriers ? std::strcmp(barriers, "lazy") == 0 : g.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
         gcn::set_legacy_mul_select(drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || drv.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE);
         host_log("gpu: legacy multiplies' zero rule as %s", gcn::legacy_mul_plain() ? "nothing (BBHOST_LEGACY_MUL=plain)"
                                                              : gcn::legacy_mul_min_form() ? "min(|a|, |b|) == 0" : "a == 0 || b == 0");
@@ -4928,6 +5053,18 @@ bool init_locked() {
             host_log("gpu: bindless asked for, but the device lacks descriptor indexing or push descriptors; off");
         }
     }
+    // GOW3decomp saw device loss on pre-Turing proprietary NVIDIA drivers.
+    if (g.pipeline_stats || (g.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY && !mesh_supported)) g.shader_objects = false;
+    VkPhysicalDeviceShaderObjectFeaturesEXT objects{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT, f2.pNext, VK_TRUE};
+    if (g.shader_objects) {
+        f2.pNext = &objects;
+        dext.push_back(VK_EXT_SHADER_OBJECT_EXTENSION_NAME);
+    }
+    if (vrs.pipelineFragmentShadingRate) {
+        vrs.pNext = f2.pNext;
+        f2.pNext = &vrs;
+        dext.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+    }
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
@@ -4938,7 +5075,35 @@ bool init_locked() {
     VkResult dr = vkCreateDevice(g.phys, dci_use, nullptr, &g.device);
     upscaler_device_done(dr);
     if (dr != VK_SUCCESS && dci_use != &dci) dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    if (dr != VK_SUCCESS && vrs.pipelineFragmentShadingRate) {
+        f2.pNext = vrs.pNext;
+        vrs.pipelineFragmentShadingRate = VK_FALSE;
+        --dci.enabledExtensionCount;
+        dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    }
+    if (dr != VK_SUCCESS && g.shader_objects) {
+        host_log("gpu: device creation with shader objects failed (%d), retrying without them", int(dr));
+        g.shader_objects = false;
+        f2.pNext = objects.pNext;
+        --dci.enabledExtensionCount;
+        dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    }
+    if (dr != VK_SUCCESS && mirror_features) {
+        // Capability fallback: the sparse features were reported supported, so this should not
+        // happen; the mirror is opt-in and must never cost the device. Restore the shadow's
+        // bits and retry without the mirror's.
+        host_log("gpu: device creation with the sparse guest mirror's features failed (%d), retrying without them; the mirror stays off", int(dr));
+        mirror_features = false;
+        g.sparse_mirror = false;
+        f2.features.sparseBinding = sparse_binding_was;
+        f2.features.sparseResidencyBuffer = sparse_residency_was;
+        dr = vkCreateDevice(g.phys, &dci, nullptr, &g.device);
+    }
     if (dr == VK_SUCCESS) upscaler_attach(g.instance, g.phys, g.device, kSlots + 2);
+    if (dr == VK_SUCCESS && vrs.pipelineFragmentShadingRate)
+        g.set_fragment_rate = reinterpret_cast<PFN_vkCmdSetFragmentShadingRateKHR>(vkGetDeviceProcAddr(g.device, "vkCmdSetFragmentShadingRateKHR"));
+    if (dr == VK_SUCCESS && fm5.maintenance5)
+        g.bind_index2 = reinterpret_cast<PFN_vkCmdBindIndexBuffer2KHR>(vkGetDeviceProcAddr(g.device, "vkCmdBindIndexBuffer2KHR"));
     if (dr == VK_SUCCESS && g.has_push_descriptor) {
         g.cmd_push_descriptor_set =
             reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(g.device, "vkCmdPushDescriptorSetKHR"));
@@ -5072,6 +5237,11 @@ bool init_locked() {
     // The driver ignores data from another device or driver version; another
     // translator throws it away itself (and its translations with it).
     shader_caches_check_build();
+    if (g.shader_objects) g.shader_objects = init_shader_objects(pipeline_cache_path());
+    host_log("gpu: graphics shader objects %s", g.shader_objects ? "enabled" : "off, using pipelines");
+    host_log("gpu: particle shading %s, lighting shading %s, pass barriers %s",
+             g.shader_objects && g.set_fragment_rate && g.particle_vrs ? "2x2 (filtered RGB)" : "1x1",
+             g.set_fragment_rate && g.lighting_vrs ? "2x2" : "1x1", g.lazy_barriers ? "lazy" : "full");
     std::vector<char> cache_data;
     if (const std::string path = pipeline_cache_path(); !path.empty()) {
         std::ifstream in(path, std::ios::binary);
@@ -5150,20 +5320,58 @@ bool init_locked() {
                                             p12.maxDescriptorSetUpdateAfterBindSamplers);
         if (!g.bindless) g.gfx_set_layout = g.set_layout;
     }
+    // BBHOST_USER_PUSH: the user SGPRs' slots (translate.h) - graphics'
+    // vertex slot at 0 and fragment slot at 64, compute's at 0. Declared on
+    // every graphics layout whether a stage reads them or not; a stage that
+    // falls back simply never has them pushed for it.
+    const VkPushConstantRange gfx_ranges[2] = {{VK_SHADER_STAGE_VERTEX_BIT, gcn::kUserPushOffsetVertex, gcn::kUserPushBytes},
+                                               {VK_SHADER_STAGE_FRAGMENT_BIT, gcn::kUserPushOffsetPixel, gcn::kUserPushBytes}};
+    const VkPushConstantRange cs_range{VK_SHADER_STAGE_COMPUTE_BIT, gcn::kUserPushOffsetCompute, gcn::kUserPushBytes};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = 1;
     plci.pSetLayouts = &g.set_layout;
     vkCreatePipelineLayout(g.device, &plci, nullptr, &g.pipe_layout);
+    if (g.user_push) {
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &cs_range;
+        if (vkCreatePipelineLayout(g.device, &plci, nullptr, &g.pipe_layout_push) != VK_SUCCESS) g.pipe_layout_push = VK_NULL_HANDLE;
+        plci.pushConstantRangeCount = 0;
+        plci.pPushConstantRanges = nullptr;
+    }
     if (cb_push_on()) {  // ComputeLean: set 0 as above, its buffers pushed in set 1
         const VkDescriptorSetLayout cs_sets[2] = {g.set_layout, g.cb_push_layout};
         plci.setLayoutCount = 2;
         plci.pSetLayouts = cs_sets;
         if (vkCreatePipelineLayout(g.device, &plci, nullptr, &g.cs_buffers_layout) != VK_SUCCESS) g.cs_buffers_layout = VK_NULL_HANDLE;
+        if (g.user_push) {
+            plci.pushConstantRangeCount = 1;
+            plci.pPushConstantRanges = &cs_range;
+            if (vkCreatePipelineLayout(g.device, &plci, nullptr, &g.cs_buffers_layout_push) != VK_SUCCESS)
+                g.cs_buffers_layout_push = VK_NULL_HANDLE;
+            plci.pushConstantRangeCount = 0;
+            plci.pPushConstantRanges = nullptr;
+        }
     }
     VkDescriptorSetLayout four[4] = {g.gfx_set_layout, g.gfx_set_layout, g.cb_push_layout, g.bindless_layout};
     plci.setLayoutCount = g.bindless ? 4 : cb_push_on() ? 3 : 2;
     plci.pSetLayouts = four;
-    vkCreatePipelineLayout(g.device, &plci, nullptr, &g.gfx_pipe_layout);
+    if (g.user_push && g.pipe_layout_push && (!cb_push_on() || g.cs_buffers_layout_push)) {
+        plci.pushConstantRangeCount = 2;
+        plci.pPushConstantRanges = gfx_ranges;
+    }
+    VkResult gfx_layout_r = vkCreatePipelineLayout(g.device, &plci, nullptr, &g.gfx_pipe_layout);
+    if (plci.pushConstantRangeCount && gfx_layout_r != VK_SUCCESS) {
+        plci.pushConstantRangeCount = 0;
+        plci.pPushConstantRanges = nullptr;
+        gfx_layout_r = vkCreatePipelineLayout(g.device, &plci, nullptr, &g.gfx_pipe_layout);
+    }
+    if (g.user_push && !plci.pushConstantRangeCount) {
+        // Still before any translation: no stage has taken its user data from
+        // push constants yet, so turning it off here is whole.
+        host_log("gpu: a user SGPR push layout was not created; user SGPR push constants off");
+        g.user_push = false;
+        gcn::set_user_push(false);
+    }
     // Allocating a set consumes every binding the layout declares, bound or not.
     // kSpareSets: room for the sets alloc_set_locked allocates ahead.
     constexpr std::uint32_t kSpareSets = 1024;
@@ -5321,6 +5529,10 @@ bool init_locked() {
     if (const char* root = hle_fs_data_root(); root && *root) hlsl_set_folders(std::string(root) + "/bbhost");
     hlsl_set_name_lookup(&shader_bundle_file_name);
     translation_cache_load(translation_cache_path());
+    // The sparse guest mirror (host/sparse_mirror.h), after the device, its queue and the
+    // video-memory budget it sizes itself from are all ready, and before g.ok so no consumer
+    // can race it. Inactive on any failure; never fails this init.
+    ::sparse_mirror::init_locked();
     g.ok = true;
     start_submit_thread();
     start_hang_watchdog();
@@ -5747,6 +5959,7 @@ std::uint64_t compute_key(std::uint64_t code_hash, std::uint32_t rsrc1, std::uin
         key = fnv1a(&dm.second, 1, key);
     }
     for (bool mode : modes) key = fnv1a(&mode, sizeof(mode), key);
+    if (gcn::user_push_on()) key ^= 0x7573686373ull;  // its stage reads its user SGPRs from push constants
     return key;
 }
 
@@ -5786,14 +5999,28 @@ bool cs_lift_buffers_on() {
 }
 // The variant's key for the optimizer (ComputeLean), beside its pipeline's.
 constexpr std::uint64_t kCsBuffersTag = 0xcb55b0f0e5000000ull;
+// The direct-mirror variant's (ComputeDirect), beside both: XORed with
+// kCsBuffersTag for the lean composition, so the four keys (walking, lean,
+// direct, direct-lean) stay distinct.
+constexpr std::uint64_t kCsDirectTag = 0x31d1ec7000000001ull;
+// One resolved read or store range of a direct dispatch: past this the
+// dispatch falls back (the span cap the window imports use).
+constexpr std::uint64_t kDirectMirrorMaxBytes = 64ull << 20;
 std::atomic<std::uint64_t> g_cs_lean_built{0}, g_cs_lean_none{0}, g_cs_lean_failed{0}, g_cs_lean_dispatches{0}, g_cs_lean_fallbacks{0},
     g_cs_lean_lifted{0}, g_cs_lean_lift_refused{0};
+std::atomic<std::uint64_t> g_cs_direct_built{0}, g_cs_direct_none{0}, g_cs_direct_failed{0}, g_cs_direct_dispatches{0},
+    g_cs_direct_fallbacks{0}, g_cs_direct_lift_refused{0};
+// Direct sparse-mirror addressing (ComputeDirect) is offered only while the
+// mirror is active (BBHOST_SPARSE_MIRROR on a capable device); off, every
+// pipeline is built and run exactly as before.
+bool cs_direct_on() { return ::sparse_mirror::active(); }
 
 // `buffers`: the ComputeLean translation.
 gcn::TranslateOptions compute_options(std::uint32_t rsrc1, std::uint32_t rsrc2, const std::uint32_t* threads,
                                       const std::vector<std::pair<std::uint32_t, bool>>& dims, const std::vector<bool>& modes,
-                                      bool buffers = false) {
+                                      bool buffers = false, bool direct = false) {
     gcn::TranslateOptions o;
+    o.direct_mirror = direct;
     o.stage = gcn::Stage::Compute;
     o.gds_counters = host_gpu_gds_counters();
     o.gds_subgroup = host_gpu_gds_subgroup();
@@ -5813,6 +6040,17 @@ gcn::TranslateOptions compute_options(std::uint32_t rsrc1, std::uint32_t rsrc2, 
         o.cb_bias_zero = cb_exact_bindings();  // each at its V# base, as a draw's (resolve_stage_buffers)
     }
     return o;
+}
+
+// The compute pipeline layout for a stage that does (`push`) or does not
+// take its user SGPRs from push constants (BBHOST_USER_PUSH), with its
+// constant buffers pushed into set 1 (`buffers`, ComputeLean) or not. The
+// push layout is null whenever the feature is off, and then `push` (which
+// the caller asks the translator the same way, gcn::user_push_eligible) is
+// false too.
+VkPipelineLayout compute_layout_for(bool push, bool buffers) {
+    if (buffers) return push && g.cs_buffers_layout_push ? g.cs_buffers_layout_push : g.cs_buffers_layout;
+    return push && g.pipe_layout_push ? g.pipe_layout_push : g.pipe_layout;
 }
 
 // The ComputeLean beside a pipeline of `key`, translated from the same
@@ -5898,7 +6136,7 @@ std::shared_ptr<ComputeLean> build_compute_lean(const gcn::Program& prog, std::u
                 why = "shader module";
             } else {
                 lean->pipeline = first_compute_pipeline(lean->module, key ^ kCsBuffersTag, name, lean->meta.spirv, lean->standin,
-                                                        name + " (buffers pushed)", g.cs_buffers_layout);
+                                                        name + " (buffers pushed)", compute_layout_for(gcn::user_push_on(), true));
                 if (!lean->pipeline) why = "pipeline";
             }
             std::vector<std::uint32_t> lift;
@@ -5921,6 +6159,137 @@ std::shared_ptr<ComputeLean> build_compute_lean(const gcn::Program& prog, std::u
     g_cs_lean_built.fetch_add(1, std::memory_order_relaxed);
     if (lean->lifted) g_cs_lean_lifted.fetch_add(1, std::memory_order_relaxed);
     return lean;
+}
+
+// The ComputeDirect beside a pipeline of `key`: the same program with
+// TranslateOptions::direct_mirror, composed with the lean translation
+// (`lean_meta` given: its buffers, bound by the dispatch exactly as the
+// lean variant's) or plain. Null when the mirror is off, when the direct
+// translation converts no site, when any access is untraced or any pointer
+// read is unbounded (dynamic_pointer, or a pointer no known load bounds) -
+// a mirror dispatch must be able to bound and stage every byte it can
+// touch - or when it binds images, samplers, counters or LDS otherwise
+// than `regular`, or buffers otherwise than the lean beside it. A lifted
+// program's variant is the lift of the direct translation, whose reference
+// must carry the same direct_mirror setting (gcn/lift.h).
+std::shared_ptr<ComputeDirect> build_compute_direct(const gcn::Program& prog, std::uint32_t rsrc1, std::uint32_t rsrc2,
+                                                    const std::uint32_t* threads,
+                                                    const std::vector<std::pair<std::uint32_t, bool>>& dims,
+                                                    const std::vector<bool>& modes, const gcn::TranslateResult& regular,
+                                                    const gcn::TranslateResult* lean_meta, std::uint64_t key, const std::string& name,
+                                                    bool lift, std::uint64_t salt = 0) {
+    // Writes still target guest storage. Avoid compiling a second shader
+    // when the reference already rules out a bounded read-only variant.
+    const auto& ref = lean_meta ? *lean_meta : regular;
+    if (!cs_direct_on() || ref.read_buffers.empty() || !ref.store_buffers.empty() ||
+        ref.untraced_reads || ref.untraced_stores) return nullptr;
+    auto dir = std::make_shared<ComputeDirect>();
+    dir->buffers = lean_meta != nullptr;
+    const gcn::TranslateOptions options = compute_options(rsrc1, rsrc2, threads, dims, modes, dir->buffers, true);
+    dir->meta = translate_cached(prog, options);
+    const auto same = [&] {
+        const gcn::TranslateResult& m = dir->meta;
+        if (m.images.size() != regular.images.size() || m.samplers.size() != regular.samplers.size() ||
+            m.gds_counters != regular.gds_counters || m.lds_bytes != regular.lds_bytes) {
+            return false;
+        }
+        for (std::size_t k = 0; k < m.images.size(); ++k) {
+            const gcn::ImageBinding& a = m.images[k];
+            const gcn::ImageBinding& b = regular.images[k];
+            if (a.path.str() != b.path.str() || a.binding != b.binding || a.storage != b.storage || a.r128 != b.r128 ||
+                a.dim != b.dim || a.arrayed != b.arrayed || a.depth != b.depth || a.cube != b.cube || a.kind != b.kind) {
+                return false;
+            }
+        }
+        for (std::size_t k = 0; k < m.samplers.size(); ++k) {
+            const gcn::SamplerBinding& a = m.samplers[k];
+            const gcn::SamplerBinding& b = regular.samplers[k];
+            if (a.path.str() != b.path.str() || a.binding != b.binding || a.compare != b.compare) return false;
+        }
+        if (dir->buffers) {
+            if (m.buffers.size() != lean_meta->buffers.size()) return false;
+            for (std::size_t k = 0; k < m.buffers.size(); ++k) {
+                const gcn::BufferBinding& a = m.buffers[k];
+                const gcn::BufferBinding& b = lean_meta->buffers[k];
+                if (a.path.str() != b.path.str() || a.binding != b.binding || a.pointer != b.pointer || a.written != b.written ||
+                    a.max_dw != b.max_dw) {
+                    return false;
+                }
+            }
+        } else if (!m.buffers.empty()) {
+            return false;
+        }
+        return true;
+    };
+    std::string why;
+    if (!dir->meta.ok()) {
+        why = "translation: " + dir->meta.errors[0];
+    } else if (!dir->meta.direct_mirror || !dir->meta.walks.empty()) {
+        why = "walks remain";
+    } else if (!dir->meta.mirror_loads || dir->meta.read_buffers.empty() || dir->meta.mirror_stores ||
+               dir->meta.mirror_atomics || !dir->meta.store_buffers.empty() || (!dir->buffers && !dir->meta.buffers.empty())) {
+        g_cs_direct_none.fetch_add(1, std::memory_order_relaxed);  // nothing for the mirror to convert
+        return nullptr;
+    } else if (dir->meta.untraced_reads || dir->meta.untraced_stores) {
+        why = "untraced accesses";
+    } else {
+        for (const gcn::TranslateResult::BufferRead& r : dir->meta.read_buffers) {
+            if (!r.path.immediate || r.dynamic_pointer || (r.pointer && !r.max_dw)) {
+                why = "an unbounded pointer read";
+                break;
+            }
+        }
+        if (why.empty() && !same()) why = "images, samplers, counters, LDS or buffers differ";
+    }
+    if (why.empty() && lift) {
+        hlsl_name_next(name, salt);
+        gcn::LiftResult l = lift_compute_cached(prog, options, dir->meta);
+        if (l.ok()) {
+            dir->meta.spirv = std::move(l.spirv);
+            dir->lifted = true;
+        } else {
+            g_cs_direct_lift_refused.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
+    }
+    if (why.empty()) {
+        if (const char* e = std::getenv("BBHOST_DUMP_SPIRV"); e && e[0] == '1') {
+            host_mkdir("build/spv");
+            if (FILE* f = std::fopen(("build/spv/" + name + "-cs-direct.spv").c_str(), "wb")) {
+                std::fwrite(dir->meta.spirv.data(), 4, dir->meta.spirv.size(), f);
+                std::fclose(f);
+            }
+        }
+        const std::uint64_t opt_key = key ^ kCsDirectTag ^ (dir->buffers ? kCsBuffersTag : 0);
+        for (bool own = false;;) {
+            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            smci.codeSize = dir->meta.spirv.size() * 4;
+            smci.pCode = dir->meta.spirv.data();
+            if (vkCreateShaderModule(g.device, &smci, nullptr, &dir->module) != VK_SUCCESS) {
+                dir->module = VK_NULL_HANDLE;
+                why = "shader module";
+            } else {
+                dir->pipeline = first_compute_pipeline(dir->module, opt_key, name, dir->meta.spirv, dir->standin,
+                                                       name + " (direct mirror)", compute_layout_for(gcn::user_push_on(), dir->buffers));
+                if (!dir->pipeline) why = "pipeline";
+            }
+            std::vector<std::uint32_t> lift_spv;
+            if (why.empty() || !dir->lifted || own || !hlsl_lift_of(dir->meta.spirv, lift_spv)) break;
+            hlsl_note_override_refused(dir->meta.spirv);
+            if (dir->module) vkDestroyShaderModule(g.device, dir->module, nullptr);
+            dir->module = VK_NULL_HANDLE;
+            dir->meta.spirv = std::move(lift_spv);
+            own = true;
+            why.clear();
+        }
+    }
+    if (!why.empty()) {
+        g_cs_direct_failed.fetch_add(1, std::memory_order_relaxed);
+        if (dir->module) vkDestroyShaderModule(g.device, dir->module, nullptr);
+        return nullptr;
+    }
+    g_cs_direct_built.fetch_add(1, std::memory_order_relaxed);
+    return dir;
 }
 
 // BBHOST_LIFT_COMPUTE: compute shaders run as their typed lifts
@@ -6012,6 +6381,7 @@ struct PrecompiledCompute {
         VkPipeline pipeline = VK_NULL_HANDLE;
         bool standin = false;  // unoptimized, the optimized one queued (first_compute_pipeline)
         std::shared_ptr<ComputeLean> lean;  // build_compute_lean
+        std::shared_ptr<ComputeDirect> direct;  // build_compute_direct
         bool lifted = false;   // ComputePipeline::lifted, lift_why
         std::string lift_why;
         std::uint64_t us = 0;  // translation and compile
@@ -6320,7 +6690,7 @@ VkPipeline first_compute_pipeline(VkShaderModule module, std::uint64_t opt_key, 
     if (g.pipeline_stats && compute_pipeline_stats_wanted(name)) {
         static std::mutex mu;
         static std::set<std::string> done;
-        const std::string file = name + (layout ? "-cs-buffers" : "-cs");  // the variant with its buffers pushed (ComputeLean)
+        const std::string file = name + ((layout && (layout == g.cs_buffers_layout || layout == g.cs_buffers_layout_push)) ? "-cs-buffers" : "-cs");  // the variant with its buffers pushed (ComputeLean)
         bool first;
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -6527,6 +6897,7 @@ Precompiled take_precompiled_compute(std::uint64_t key, const GpuDispatch& d, co
     pl.pipeline = e.pipeline;
     pl.standin = e.standin;
     pl.lean = std::move(e.lean);
+    pl.direct = std::move(e.direct);
     pl.lifted = e.lifted;
     pl.lift_why = std::move(e.lift_why);
     e.failed = true;  // taken
@@ -6559,6 +6930,10 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
             if (have.lean && have.lean->standin) {
                 adopt_optimized_compute(key ^ kCsBuffersTag, have.lean->pipeline, have.lean->standin, have.lean->opt_seen);
             }
+            if (have.direct && have.direct->standin) {
+                adopt_optimized_compute(key ^ kCsDirectTag ^ (have.direct->buffers ? kCsBuffersTag : 0), have.direct->pipeline,
+                                        have.direct->standin, have.direct->opt_seen);
+            }
             return have;
         }
         // A worker's build not waited for: skipped until it is done, then
@@ -6571,6 +6946,7 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
     }
     ComputePipeline& pl = g.pipelines[key];
     pl.name = name;
+    pl.user_push = gcn::user_push_on();  // compute_options: a plain compute stage pushes (translate.h)
     const gcn::Program prog = gcn::decode(words.data(), words.size());
     if (!prog.errors.empty()) {
         host_log("gpu: shader %s: decode error at %06x: %s", name.c_str(), prog.errors[0].offset, prog.errors[0].what.c_str());
@@ -6641,7 +7017,8 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
         } else if (hlsl_test_refused_compute(pl.meta.spirv)) {
             failed = "pipeline creation";
         } else {
-            pl.pipeline = first_compute_pipeline(pl.module, key, name, pl.meta.spirv, pl.standin, name + " (at its dispatch)");
+            pl.pipeline = first_compute_pipeline(pl.module, key, name, pl.meta.spirv, pl.standin, name + " (at its dispatch)",
+                                                 compute_layout_for(gcn::user_push_on(), false));
             if (!pl.pipeline) failed = "pipeline creation";
         }
         if (from_lift) {
@@ -6677,6 +7054,8 @@ ComputePipeline& pipeline_for(const GpuDispatch& d, std::uint64_t key, const std
     // lift of that translation a lifted one's (BBHOST_LIFT_CS_BUFFERS) - its
     // walking lift when a buffer does not bind.
     pl.lean = build_compute_lean(prog, d.rsrc1, d.rsrc2, d.threads, dims, sampler_modes, pl.meta, key, name, pl.lifted, salt);
+    pl.direct = build_compute_direct(prog, d.rsrc1, d.rsrc2, d.threads, dims, sampler_modes, pl.meta,
+                                     pl.lean ? &pl.lean->meta : nullptr, key, name, pl.lifted, salt);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     g.translated.fetch_add(1);
     static const char* trace_name = std::getenv("BBHOST_TRACE_DISPATCH");
@@ -6811,7 +7190,8 @@ bool precompile_compute_key(const std::string& name, const std::vector<std::uint
             } else if (hlsl_test_refused_compute(e.meta.spirv)) {
                 why = "pipeline";
             } else {
-                e.pipeline = first_compute_pipeline(e.module, key, name, e.meta.spirv, e.standin, name);
+                e.pipeline = first_compute_pipeline(e.module, key, name, e.meta.spirv, e.standin, name,
+                                                    compute_layout_for(gcn::user_push_on(), false));
                 if (!e.pipeline) why = "pipeline";
             }
             if (from_lift) {
@@ -6840,6 +7220,9 @@ bool precompile_compute_key(const std::string& name, const std::vector<std::uint
         }
     }
     if (why.empty()) e.lean = build_compute_lean(prog, rsrc1, rsrc2, threads, dims, modes, e.meta, key, name, e.lifted);  // as in pipeline_for
+    if (why.empty())
+        e.direct = build_compute_direct(prog, rsrc1, rsrc2, threads, dims, modes, e.meta, e.lean ? &e.lean->meta : nullptr, key, name,
+                                        e.lifted);
     e.us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     e.done = true;
     e.failed = !why.empty();
@@ -6954,6 +7337,14 @@ void compute_precompile_report() {
                  static_cast<unsigned long long>(g_cs_lean_lift_refused.load()), static_cast<unsigned long long>(g_cs_lean_none.load()),
                  static_cast<unsigned long long>(g_cs_lean_failed.load()), static_cast<unsigned long long>(g_cs_lean_dispatches.load()),
                  static_cast<unsigned long long>(g_cs_lean_fallbacks.load()));
+    }
+    if (g_cs_direct_built.load() || g_cs_direct_none.load() || g_cs_direct_failed.load() || g_cs_direct_lift_refused.load()) {
+        host_log("gpu: compute shaders with direct sparse-mirror addressing: %llu built, %llu with none to convert, %llu not built, %llu lifts refused; "
+                 "dispatches %llu with it, %llu falling back per dispatch",
+                 static_cast<unsigned long long>(g_cs_direct_built.load()), static_cast<unsigned long long>(g_cs_direct_none.load()),
+                 static_cast<unsigned long long>(g_cs_direct_failed.load()), static_cast<unsigned long long>(g_cs_direct_lift_refused.load()),
+                 static_cast<unsigned long long>(g_cs_direct_dispatches.load()),
+                 static_cast<unsigned long long>(g_cs_direct_fallbacks.load()));
     }
     if (!compute_precompile_enabled()) return;
     compute_compiling_report();  // anything still in the driver's compiler at exit
@@ -10321,6 +10712,61 @@ GpuDispatchClass host_gpu_last_dispatch_class(const char** program) {
     return t_dispatch_class;
 }
 
+// Whether this dispatch may run the direct-mirror variant (ComputeDirect):
+// every read and store of the variant resolves from this dispatch's user
+// data, is bounded (a pointer by its known max_dw, a V# by its extent,
+// either at most kDirectMirrorMaxBytes), is mapped, is inside the mirror
+// (a GPU-alias base is not), is held by no twin, home or pending copy
+// version, meets neither this dispatch's indirect arguments nor a GDS
+// counter word it counts in (both are written through their imports before
+// the dispatch, and the mirror staging here runs in the uploads before
+// them, so a mirror copy of either would be stale), and stages into the
+// mirror at its identity offset through mirror_read_locked, which rejects
+// GPU-owned ranges. The lean composition additionally needs the lean
+// variant's buffers all bound (`lean_bound`, from resolve_dispatch_buffers
+// on the lean beside it, whose buffers the direct meta matched at build).
+bool direct_mirror_dispatch_ok(const GpuDispatch& d, const ComputeDirect& dir, bool lean_bound, bool gds_bound) {
+    if (dir.buffers && !lean_bound) return false;
+    if (!cs_direct_on()) return false;
+    const std::uint64_t base_lo = ::sparse_mirror::guest_lo();
+    const auto range_ok = [&](std::uint64_t base, std::uint64_t bytes) {
+        if (!base || !bytes || bytes > kDirectMirrorMaxBytes) return false;
+        if (!::sparse_mirror::covers(base, bytes)) return false;
+        if (!hle_kernel_va_mapped(base, static_cast<std::size_t>(bytes))) return false;
+        if (twin_covers_locked(base, bytes) || twin_holds_live_locked(base, bytes)) return false;
+        if (gxvk_homes::bind_on() && homes_meet_locked(base, bytes)) return false;
+        if (copy_versions_overlap_locked(base, base + bytes)) return false;
+        if (d.indirect_va && base < d.indirect_va + 12 && d.indirect_va < base + bytes) return false;
+        if (gds_bound) {
+            for (const GpuDispatch::GdsCounter& c : d.gds) {
+                if (c.word && c.word >= base && c.word < base + bytes) return false;
+            }
+        }
+        Located loc;
+        if (!gpu::mirror_read_locked(base, bytes, loc)) return false;  // stages CPU data; rejects GPU-owned
+        return loc.buffer == ::sparse_mirror::buffer() && loc.offset == base - base_lo && loc.avail >= bytes &&
+               ::sparse_mirror::resident(base, bytes);
+    };
+    const auto v_extent = [](const std::uint32_t* v) {
+        const std::uint32_t stride = (v[1] >> 16) & 0x3fff;
+        return stride ? std::uint64_t{v[2]} * stride : std::uint64_t{v[2]} * 4;
+    };
+    for (const gcn::TranslateResult::BufferRead& r : dir.meta.read_buffers) {
+        std::uint32_t v[4]{};
+        if (!resolve_resource(r.path, d.user_data, r.pointer ? 2 : 4, v)) return false;
+        std::uint64_t base, bytes;
+        if (r.pointer) {
+            base = v[0] | (std::uint64_t{v[1]} << 32);
+            bytes = std::uint64_t{r.max_dw} * 4;
+        } else {
+            base = v[0] | (std::uint64_t{v[1] & 0xff} << 32);
+            bytes = std::max(std::max(v_extent(v), std::uint64_t{r.max_dw} * 4), std::uint64_t{16});
+        }
+        if (!range_ok(base, bytes)) return false;
+    }
+    return true;
+}
+
 bool host_gpu_dispatch(const GpuDispatch& d_in) {
     t_dispatch_user_reads = 0xffff;
     t_dispatch_class = kDcFailed;
@@ -10763,6 +11209,21 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
             g_cs_lean_dispatches.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    // The direct-mirror variant when this dispatch binds and stages every
+    // range it touches (direct_mirror_dispatch_ok); otherwise the lean or
+    // walking pipeline above. Not under a capture, which records the
+    // walking translation's options. Its params block's l1_table is the
+    // mirror's adjusted base (base + guest_va), not the L1 table's.
+    const ComputeDirect* direct = nullptr;
+    if (!capture && pl.direct && pl.direct->pipeline) {
+        if (direct_mirror_dispatch_ok(d, *pl.direct, lean != nullptr, gds_bound)) {
+            direct = pl.direct.get();
+            g_cs_direct_dispatches.fetch_add(1, std::memory_order_relaxed);
+            params.l1_table = ::sparse_mirror::base();
+        } else {
+            g_cs_direct_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     // Window imports: what the variant that runs reads through the page
     // table - every buffer of the walking one; of the lean one, whose buffers
     // bound above (a copy as recorded, or a binding's own import), only the
@@ -10781,8 +11242,8 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
             const std::uint64_t bytes = pointer ? 0 : stride ? std::uint64_t{v[2]} * stride : v[2];
             if (base) twins_release_locked(base, std::min<std::uint64_t>(std::max(bytes, min_bytes), 64ull << 20), store ? 3 : 0);
         };
-        const gcn::TranslateResult& walks = lean ? lean->meta : pl.meta;
-        if (!lean) {
+        const gcn::TranslateResult& walks = direct ? direct->meta : lean ? lean->meta : pl.meta;
+        if (!lean && !direct) {
             for (const gcn::BufferBinding& b : pl.meta.buffers) release(b.path, b.pointer, std::max<std::uint64_t>(b.max_dw * 4ull, 16), b.written);
             for (const gcn::ResourcePath& p : pl.meta.store_buffers) release(p, false, 16, true);
         }
@@ -10791,13 +11252,13 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         }
     }
     if (!imports_whole()) {
-        const gcn::TranslateResult& walks = lean ? lean->meta : pl.meta;
-        if (!lean) {
+        const gcn::TranslateResult& walks = direct ? direct->meta : lean ? lean->meta : pl.meta;
+        if (!lean && !direct) {
             const ImportSite site("a walking dispatch's buffers");
             for (const gcn::BufferBinding& b : pl.meta.buffers) import_path(b.path, b.pointer, std::max<std::uint64_t>(b.max_dw * 4ull, 16));
             // (Its stores too: a twin they would have gone to was let go above.)
             for (const gcn::ResourcePath& p : pl.meta.store_buffers) import_path(p, false, 16);
-        } else {
+        } else if (lean) {
             const ImportSite site("a dispatch's stores");
             for (const gcn::ResourcePath& p : lean->meta.store_buffers) import_path(p, false, 16);
         }
@@ -10846,9 +11307,10 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         if (!g_render_min) indirect_clamp_locked(loc.buffer, loc.offset, d.indirect_va, name, args_buffer, args_offset);
     }
     stamp.to(kDpSet);
-    rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, lean ? lean->pipeline : pl.pipeline);
+    rec().bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, direct ? direct->pipeline : lean ? lean->pipeline : pl.pipeline);
     const std::uint32_t params_offset = static_cast<std::uint32_t>(ubi.offset);
-    const VkPipelineLayout layout = lean ? g.cs_buffers_layout : g.pipe_layout;
+    const VkPipelineLayout layout =
+        compute_layout_for(direct ? gcn::user_push_on() : lean ? gcn::user_push_on() : pl.user_push, direct ? direct->buffers : lean != nullptr);
     rec().bind_sets(VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, set_cache_on() ? 1 : 0, &params_offset);
     if (lean) {
         std::uint32_t bindings[gcn::kMaxBuffers];
@@ -10856,6 +11318,10 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         for (std::uint32_t k = 0; k < n; ++k) bindings[k] = lean->meta.buffers[k].binding;
         rec().push_buffers(VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1, n, bindings, lean_infos.data());
     }
+    // BBHOST_USER_PUSH: the stage's user SGPRs (the params block carries them
+    // too, for the walking translation's sake - this dispatch runs one).
+    if (direct ? gcn::user_push_on() : lean ? gcn::user_push_on() : pl.user_push)
+        rec().push_constants(layout, VK_SHADER_STAGE_COMPUTE_BIT, gcn::kUserPushOffsetCompute, gcn::kUserPushBytes, params.user_sgpr);
     CapturePtr capture_session;
     if (capture) {
         CaptureDispatch cd;
@@ -10884,6 +11350,7 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
         cd.translate.set("rsrc2", json::hex(d.rsrc2));
         cd.translate.set("gds_counters", host_gpu_gds_counters());
         cd.translate.set("gds_subgroup", host_gpu_gds_subgroup());
+        cd.translate.set("user_push", pl.user_push);  // its user SGPRs come from push constants, not the params block
         cd.translate.set("exec_known", g.exec_known);
         cd.translate.set("max_lds_bytes", g.max_lds_bytes);
         cd.translate.set("lifted", pl.lifted);  // the captured module is the program's lift (gcn::lift_compute_shader)
@@ -10937,7 +11404,8 @@ bool host_gpu_dispatch(const GpuDispatch& d_in) {
                      static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), stride, v[2]);
         }
         // (A live twin takes the stores: guest memory stays as it was until
-        // the twin is copied back, which notes its own write.)
+        // the twin is copied back, which notes its own write.) shadow_written
+        // also excludes these pages from the read-only sparse mirror.
         if (!twin_holds_live_locked(base, bytes)) shadow_written_locked(base, bytes, true);
     }
     if (pl.meta.untraced_stores && !pl.untraced_stores_logged) {
@@ -11317,6 +11785,21 @@ void host_gpu_save_pipeline_cache() {
 }
 
 void host_gpu_save_pipeline_cache_at_exit() {
+    {
+        // The sparse guest mirror's teardown (host/sparse_mirror.h): the device is never
+        // destroyed in this process, so this exit path is where its buffer and chunks go.
+        // Bounded try: an exit path that somehow already holds the lock must not deadlock
+        // (and a skipped teardown at exit only leaves the driver to reclaim at process end).
+        bool got = false;
+        for (int tries = 0; tries < 100 && !got; ++tries) {
+            got = g.mu.try_lock();
+            if (!got) host_sleep_us(10000);
+        }
+        if (got) {
+            ::sparse_mirror::shutdown_locked();
+            g.mu.unlock();
+        }
+    }
     if (!g.ok || g.cache == VK_NULL_HANDLE) return;
     const std::string path = pipeline_cache_path();
     if (path.empty()) return;
@@ -11335,6 +11818,9 @@ void host_gpu_save_pipeline_cache_at_exit() {
         g_cache_divert.store(false);
     }
     save_pipeline_cache_now(path, false);  // the flag stays set: no save after this one
+    if (g.shader_objects) save_shader_objects();
+    particle_vrs::log_summary();
+    ssao_denoise::log_summary();
     stage_manifest_save(stage_manifest_path());
     pipeline_manifest_save(pipeline_manifest_path());
     translation_cache_save(translation_cache_path(), true);
@@ -11691,7 +12177,8 @@ bool twin_fill_locked(std::uint64_t memory, std::uint64_t bytes, VkBuffer twin, 
     if (!cmd) return false;
     VkBuffer src = VK_NULL_HANDLE;
     VkDeviceSize so = 0;
-    if (!imports_whole() && !gpu_writes_pending_locked(memory, bytes) && hle_kernel_va_mapped(memory, bytes)) {
+    if (!imports_whole() && !gpu_writes_pending_locked(memory, bytes) &&
+        hle_kernel_va_mapped(memory, bytes)) {
         DevBuffer sb;
         if (acquire_staging_locked(sb, bytes, so)) {
             std::memcpy(sb.map, reinterpret_cast<const void*>(static_cast<std::uintptr_t>(memory)), bytes);  // sb.map: the placement's own
@@ -13002,6 +13489,14 @@ void host_gpu_texture_retire(std::uint64_t base, std::size_t bytes, std::uint64_
     textures_retire(base, bytes, after_submitted, gen);  // its own lock: callable from the kernel's unmap
 }
 
+// The kernel's map paths call this with no lock held (after the map lock is
+// released, never under g.mu, whose holder never maps): take g.mu here.
+void host_gpu_mirror_forget(std::uint64_t va, std::uint64_t bytes) {
+    if (!::sparse_mirror::active()) return;
+    std::lock_guard<GpuMutex> lock(g.mu);
+    gpu::mirror_forget_locked(va, bytes);
+}
+
 void host_gpu_targets_rebuild(bool on) {
     textures_rebuild_window(on);
     if (on) return;
@@ -13051,6 +13546,7 @@ bool host_gpu_mem_fill(std::uint64_t va, std::uint32_t value, std::size_t bytes)
     transfer_order_locked(VK_NULL_HANDLE, 0, loc.buffer, loc.offset, bytes, true);
     rec().fill_buffer(loc.buffer, loc.offset, bytes, value);
     transfer_end_locked();
+    if (!twin_holds_live_locked(va, bytes)) shadow_written_locked(va, bytes, true);  // (a twin's fill leaves guest memory)
     return true;
 }
 
@@ -13073,6 +13569,7 @@ bool host_gpu_mem_copy(std::uint64_t dst, std::uint64_t src, std::size_t bytes) 
     VkBufferCopy region{sr.offset, d.offset, bytes};
     rec().copy_buffer(sr.buffer, d.buffer, 1, &region);
     transfer_end_locked();
+    if (!twin_holds_live_locked(dst, bytes)) shadow_written_locked(dst, bytes, true);  // (a twin's copy leaves guest memory)
     return true;
 }
 

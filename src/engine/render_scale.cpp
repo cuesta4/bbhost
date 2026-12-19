@@ -631,6 +631,14 @@ bool render_scale_retarget(std::uint32_t output_w, std::uint32_t output_h, std::
         }
         blur_shift = k;
     }
+    // Bloodborne's own SSAO target sizes follow the same full/half internal-res
+    // policy as XeGTAO: full internal res while an upscaler downscales 3D
+    // (avoiding double downscaling), half-res at native resolution.
+    if (const bool ao_full = render_scale_ao_fullres(); patch_manifest_live_state("ssao-scale").applied != ao_full) {
+        bool changed = false;
+        std::string why;
+        patch_manifest_refresh_live("ssao-scale", ao_full, &changed, &why);
+    }
     if (before) *before = was;
     if (after) *after = rs;
     const bool scaled = rs.render_w != rs.output_w || rs.render_h != rs.output_h;
@@ -660,4 +668,25 @@ bool render_scale_on(RenderScale* out) {
         *out = g_now;
     }
     return true;
+}
+
+static int ao_fullres_override() {
+    static const int mode = [] {
+        const char* e = std::getenv("BBHOST_GTAO_FULLRES");
+        if (!e || !*e) return -1;
+        return *e == '0' ? 0 : 1;
+    }();
+    return mode;
+}
+
+bool render_scale_ao_fullres() {
+    const int ov = ao_fullres_override();
+    return ov >= 0 ? (ov != 0) : render_scale_on();
+}
+
+bool render_scale_ao_fullres_planned() {
+    const int ov = ao_fullres_override();
+    if (ov >= 0) return ov != 0;
+    RenderScale rs{};
+    return render_scale_plan(&rs) && (rs.render_w != rs.output_w || rs.render_h != rs.output_h);
 }

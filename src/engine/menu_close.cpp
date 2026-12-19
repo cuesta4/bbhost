@@ -101,7 +101,7 @@ bool env_on(const char* name) {
 }  // namespace
 
 void menu_close_install(ElfImage* image) {
-    if (!image || image->sha256 != kEboot109Sha256) return;
+    if (!image || !image->known_109) return;
     g_slide = image->mem.slide;
     const auto at = [](std::uint64_t a) { return g_slide + (a - kPreferredGuestSlide); };
     g_log = env_on("BBHOST_MENU_LOG");

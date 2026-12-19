@@ -1181,6 +1181,11 @@ int main(int argc, char** argv) {
     legacy_cpu_install_handler();        // BMI1/MOVBE left unrewritten, and the int3s of rewritten ones, first in line
     SetConsoleCtrlHandler(on_console_ctrl, TRUE);
     host_log("bbhost %s (%s, Windows x86-64)", BBHOST_VERSION, BBHOST_GIT_REV);
+    // The NVIDIA manifest's per-process opt-out, before the first Vulkan instance.
+    const char* native = std::getenv("BBHOST_NATIVE_PRESENT");
+    if ((!native || *native != '0') && !std::getenv("DISABLE_LAYER_NV_PRESENT_1") &&
+        SetEnvironmentVariableW(L"DISABLE_LAYER_NV_PRESENT_1", L"1"))
+        host_log("present: requested native Vulkan without VK_LAYER_NV_present (BBHOST_NATIVE_PRESENT=0 for driver defaults)");
     log_cpu();
     if (!legacy_cpu_check_floor()) return 4;  // below AVX, SSE4.2 and POPCNT: said, and nothing runs
     legacy_cpu_log();
@@ -1317,7 +1322,7 @@ int main(int argc, char** argv) {
         decide_log(true);  // what is wrong is said whatever the setting
         host_log("%s", err.c_str());
         host_log("usage: %s [--config bbhost.toml] [--app0 DIR] [--data DIR] [--eboot FILE]"
-                 " [--write-config PATH] [--headless] [--setup] [eboot]",
+                 " [--write-config PATH] [--headless] [-launcher] [eboot]",
                  argv[0]);
         host_log("docs/running.md: where the configuration is looked for and what to put in it");
         return 2;
@@ -1325,22 +1330,19 @@ int main(int argc, char** argv) {
     decide_log(cfg.tooling);  // the lines so far written or dropped, and the console, as the configuration says
 #if defined(BBHOST_HAVE_SDL3)
     {
-        // The setup window (host/launcher.h): when the game's paths are
-        // missing or wrong, when asked for (--setup), or at every start
-        // (startup.setup_window). Play saves and goes on with what it saved;
-        // closing it ends the run.
-        // Also for plugins the player turned on whose settings they have not
-        // seen yet (or plugins.show_settings): it opens on the Plugins tab.
+        // The setup window (host/launcher.h): only when asked for, with
+        // -launcher (or --setup, its earlier spelling). A plain start goes
+        // straight to the game: no window for missing paths, a release
+        // build's startup.setup_window, plugins unseen or settings moved to
+        // their new folder (core/config_move.h) - those are -launcher's
+        // pages, and the missing-eboot error below names the way. Play
+        // saves and goes on with what it saved; closing it ends the run.
+        // Asked for with plugins the player turned on whose settings they
+        // have not seen yet (or plugins.show_settings), it opens on the
+        // Plugins tab.
         const std::string help = config_setup_help(cfg);
-        const bool plugins_tab = !cfg.headless && help.empty() && !cfg.setup_requested && plugin_ui_wants_attention();
-        // The settings moved to their new folder (core/config_move.h): the
-        // window opens to say so until it is dismissed - not for a harness,
-        // which keeps it shut (BBHOST_SETUP_WINDOW=0), nor for the game the
-        // window starts while it stays open (--no-setup).
-        const char* setup_env = std::getenv("BBHOST_SETUP_WINDOW");
-        const bool moved = !(setup_env && std::strcmp(setup_env, "0") == 0) && !config_moves_to_show().empty();
-        if (!compile_session && !cfg.headless && !cfg.setup_skip &&
-            (cfg.setup_requested || cfg.setup_always || !help.empty() || plugins_tab || moved)) {
+        const bool plugins_tab = !cfg.headless && help.empty() && cfg.launcher_requested && plugin_ui_wants_attention();
+        if (!compile_session && !cfg.headless && !cfg.setup_skip && cfg.launcher_requested) {
             std::string reason = help.substr(0, help.find('\n'));
             if (reason.rfind("bbhost: ", 0) == 0) reason = reason.substr(8);
             if (launcher_run(cfg, reason, plugins_tab) == LauncherResult::Quit) return help.empty() ? 0 : 2;
@@ -1352,6 +1354,32 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // Direct launch (no -launcher): an eboot nobody named must be beside
+    // this executable - config_load already preferred <exe dir>/eboot.bin -
+    // never one the fallback search found in the working directory or the
+    // game folder. Name the path looked for, and end (no window opens).
+    if (!cfg.launcher_requested && !cfg.eboot_explicit) {
+        const std::string dir = config_exe_dir();
+        const auto beside_exe = [&](const std::string& p) {
+            std::string q = p;
+            for (char& ch : q)
+                if (ch == '\\') ch = '/';
+            const std::size_t slash = q.find_last_of('/');
+            const std::string at = slash == std::string::npos ? std::string() : q.substr(0, slash);
+            const std::string name = slash == std::string::npos ? q : q.substr(slash + 1);
+            return at == dir && (name == "eboot.bin" || name == "eboot-109-decrypted.bin" || name == "eboot.elf");
+        };
+        if (!beside_exe(cfg.eboot)) {
+            decide_log(true);
+            host_log("bbhost: eboot.bin not found beside the executable: %s", (dir + "/eboot.bin").c_str());
+            if (!cfg.eboot.empty()) host_log("the eboot found elsewhere (%s) is not used on a direct launch", cfg.eboot.c_str());
+            host_log("put the decrypted 1.09 eboot.bin beside the executable, set paths.eboot in a bbhost.toml beside it "
+                     "(or the per-user one), pass --eboot FILE, or run with -launcher to choose it");
+            host_log("docs/running.md: where the configuration is looked for and what to put in it");
+            return 2;
+        }
+        host_log("eboot: %s (beside the executable)", cfg.eboot.c_str());
+    }
     // Nothing about the machine this was built on is compiled in: both paths
     // come from bbhost.toml or the command line. Say plainly what to set when
     // they are missing, and write a template when there is no file at all.
@@ -1435,12 +1463,22 @@ int main(int argc, char** argv) {
     if (!load_orbis_elf(eboot, &image, legacy_cpu_arena_size())) {
         return 1;
     }
+    {
+        const App0Version v = config_app0_version(cfg.app0);
+        image.title_id = v.title_id;
+        image.app_ver = v.app_ver;
+        image.known_109 = eboot_known_109(image.sha256, image.title_id, image.app_ver);
+        if (image.known_109 && image.sha256 != kEboot109Sha256) {
+            host_log("eboot: %s APP_VER %s is a known 1.09 build; the 1.09 patches apply",
+                     image.title_id.c_str(), image.app_ver.c_str());
+        }
+    }
     // Only the 1.09 build runs: every patch, hook and engine layout is an
     // address in it, and another version fails far from the cause. A tester's
     // eboot of another version (2026-09-29) died before its first frame, on a
     // path pointer of 0xffffffff in the file layer. BBHOST_ANY_EBOOT=1 starts one
     // anyway, without the patches.
-    if (image.sha256 != kEboot109Sha256) {
+    if (!image.known_109) {
         const char* any = std::getenv("BBHOST_ANY_EBOOT");
         if (!(any && any[0] == '1')) {
             const std::string help = config_eboot_help(cfg, image.sha256, kEboot109Sha256);

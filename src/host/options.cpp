@@ -204,7 +204,7 @@ struct Row {
 Setting g_set[kSettingCount] = {
     // Borderless was this setting's Fullscreen until 2026-11-04 (an older
     // file's Fullscreen reads as Borderless: host_options_load).
-    {"window_mode", "Window mode", {"Windowed", "Borderless", "Fullscreen"}, 0,
+    {"window_mode", "Window mode", {std::begin(kHostWindowModes), std::end(kHostWindowModes)}, 0,
 #if defined(_WIN32)
      "Windowed is a window you can move and resize. Borderless fills the screen at the desktop's resolution and "
      "switches away at once; the graphics driver may still make it exclusive fullscreen (Stay borderless keeps it a "
@@ -231,12 +231,13 @@ Setting g_set[kSettingCount] = {
     // (engine/frame_rate.cpp) and the presenter's (host/window.cpp). A file
     // from before Variable was a choice here keeps vsync = "On" with vrr = "On"
     // beside it, and reads as Variable (host_options_load).
-    {"vsync", "V-Sync", {"Off", "On", "Variable"}, 1,
+    {"vsync", "V-Sync", {std::begin(kHostVsyncLabels), std::end(kHostVsyncLabels)}, 1,
      "Off presents as soon as a frame is ready, and can tear. On waits for the display's refresh; with frame generation "
      "the shown rate is one that divides the refresh rate (60 a second at 180 Hz shows 90). Variable: for a FreeSync, "
      "G-Sync or VRR display - frames go up as they are ready and the display follows them, so frame generation shows "
      "twice your frame rate (60 becomes 120). On also acts as Variable once the display is seen following the frames. "
-     "Keep the frame rate below the display's refresh rate.", false},
+     "Keep the frame rate below the display's refresh rate. Mailbox shows the newest queued frame at refresh. "
+     "FIFO Relaxed can tear when a frame is late. Both fall back to FIFO when unavailable.", false},
     // The game's own pace (engine/frame_rate.h), the same eleven the game's
     // Frame Rate pick list offers (engine/option_menu.cpp). The key is the old
     // Frame cap's, so a file keeps its 30 or 60; a file older than version 3
@@ -367,9 +368,10 @@ Setting g_set[kSettingCount] = {
      "How far out the right stick counts as pushed all the way: lower turns the camera at full speed sooner. "
      "100% is the stick's own edge.", false},
     // The post-processing switches. They follow their settings live
-    // (engine/graphics_patch.cpp, host/shader_patch.h).
-    {"ssao", "Ambient occlusion", {"Off", "On"}, 1,
-     "Screen-space ambient occlusion. Off is faster.", false},
+    // (engine/graphics_patch.cpp, host/shader_patch.h, host/ssao_denoise.cpp).
+    {"ssao", "Ambient occlusion", {"Off", "SSAO", "GTAO"}, 2,
+     "Screen-space ambient occlusion: Off (fastest), SSAO (game's own pass with denoiser), or GTAO (horizon-based AO). Runs at internal resolution with upscalers and half resolution natively. Changes at once.",
+     false},
     // Not a byte patch: the blur shader passes every pixel through
     // (host/shader_patch.h).
     {"motion_blur", "Motion blur", {"Off", "On"}, 1,
@@ -513,14 +515,14 @@ Setting g_set[kSettingCount] = {
     {"upscaler", "Upscaling", {"Off", "TAA", "FSR 3", "FSR 4", "DLSS"}, 0,
 #if defined(_WIN32)
      "TAA (bbhost's own temporal anti-aliasing, any GPU), FSR 4 (AMD's newest, where the GPU and driver offer it), FSR 3 "
-     "(any GPU) or DLSS (NVIDIA RTX) in place of the game's own anti-aliasing. FSR and DLSS need upscaler_bridge.dll and "
-     "AMD's FidelityFX files beside bbhost.exe, and for DLSS nvngx_dlss.dll; without them they stay off. FSR 4 runs as "
+     "(any GPU) or DLSS (NVIDIA RTX) in place of the game's own anti-aliasing. DLSS uses the NVIDIA driver and "
+     "nvngx_dlss.dll beside bbhost.exe. FSR needs FidelityFX and FSR 4 also needs upscaler_bridge.dll. FSR 4 runs as "
      "FSR 3 where it cannot run. Changes at once.",
 #else
      // (host/upscaler.h upscaler_offered: FSR 3 and DLSS where they run, never FSR 4.)
      "TAA (bbhost's own temporal anti-aliasing, any GPU), FSR 3 (AMD's, any GPU: the same FSR 3.1.6 as on Windows) or "
      "DLSS (an NVIDIA RTX card with NVIDIA's driver) in place of the game's own anti-aliasing. FSR 3 needs "
-     "libbbhost_fidelityfx_vk.so beside bbhost, DLSS libbbhost_ngx_bridge.so and NVIDIA's libnvidia-ngx-dlss.so, as the "
+     "libbbhost_fidelityfx_vk.so beside bbhost, DLSS needs NVIDIA's libnvidia-ngx-dlss.so, as the "
      "packages have them. FSR 4 and frame generation run on Windows only. Changes at once.",
 #endif
      false},
@@ -544,13 +546,17 @@ Setting g_set[kSettingCount] = {
      "The menus, the HUD and the post effects stay at the Resolution. Changes at once.",
      false},
     // DLSS's render preset (NGX's DLSS_Hint_Render_Preset for every quality;
-    // needs upscaler_bridge 1.1.0 and nvngx_dlss 310 or newer): K the
+    // needs nvngx_dlss 310 or newer): K the
     // transformer model and NVIDIA's own for DLAA, Quality and Balanced, J
     // like it with less ghosting and more flicker, L made for Ultra
-    // Performance, M for Performance.
-    {"dlss_preset", "DLSS preset", {"K", "J", "L", "M"}, 0,
-     "Which of DLSS's models runs. K (recommended): the transformer model, the sharpest. J: like K, a little less "
-     "ghosting, a little more flicker. L: made for the lowest render sizes. M: made for Performance. DLSS only.",
+    // Performance, M for Performance, Automatic NGX's own default per
+    // quality (preset 0). Appended last so a saved K, J, L or M keeps its
+    // meaning and the default stays K.
+    {"dlss_preset", "DLSS model preset", {"K", "J", "L", "M", "Automatic"}, 0,
+     "Which of DLSS's models bbhost asks NGX for, at every DLSS quality. K (recommended): the transformer model, the "
+     "sharpest. J: like K, a little less ghosting, a little more flicker. L: made for the lowest render sizes. M: made "
+     "for Performance. Automatic: NGX picks its default for the render size. It is a hint - a runtime older than "
+     "nvngx_dlss 310 may ignore it. DLSS only. Changes at once.",
      false},
     // RCAS over the upscaler's picture (host/upscale_pass.cpp): FSR 3 and 4
     // through the bridge and DLSS do no sharpening of their own. 0% none, the
@@ -784,10 +790,13 @@ const Row g_rows[] = {
     {Row::Option, nullptr, kResolution},
     {Row::Option, nullptr, kUpscaler},
     {Row::Option, nullptr, kTaaStrength},  // (shown with TAA only: row_hidden)
-    // The preset row (preset_row): for FSR its preset - the Upscaling quality
-    // setting, which has no row of its own - for DLSS that quality and DLSS's
-    // preset, greyed with Upscaling off. The Resolution the upscaler brings the
-    // 3D back to above them, Sharpness over the upscaler's picture below.
+    // The upscaler's quality row (quality_row): FSR's preset (the Upscaling
+    // quality setting) or DLSS's quality, hidden with Upscaling off or on
+    // TAA (row_hidden). DLSS's model preset has its own row right below it,
+    // shown with DLSS only, so the two are never one control. The Resolution
+    // the upscaler brings the 3D back to above them, Sharpness over the
+    // upscaler's picture below.
+    {Row::Option, nullptr, kUpscaleQuality},
     {Row::Option, nullptr, kDlssPreset},
     {Row::Option, nullptr, kSharpness},
     {Row::Option, nullptr, kCharMotion},  // (shown while an upscaler or frame generation takes the motion: row_hidden)
@@ -836,7 +845,7 @@ bool g_dirty = false;  // something changed since the last save
 // when it was read, or it was set since (set_index); the rest keep their
 // defaults, the table's or bbhost.toml's. For host_opt_saved, and save's
 // Effect timing.
-std::array<bool, kSettingCount> g_saved{};
+std::array<std::atomic<bool>, kSettingCount> g_saved{};
 
 // What every setting starts with: the table's own indices, taken before
 // anything is loaded over them, then whatever bbhost.toml sets for it - the
@@ -1240,7 +1249,7 @@ void apply(int id) {
             break;
         }
         case kStayBorderless: host_window_set_stay_borderless(reads_on(s, s.index)); break;
-        case kVsync: host_window_set_vsync(reads_on(s, s.index)); break;
+        case kVsync: host_window_set_vsync(static_cast<VSyncMode>(s.index)); break;
         case kFrameGeneration: {
             // AMD's swapchain made or dropped at the presenter's next frame
             // (host/framegen.h reads the setting as it makes the swapchain);
@@ -1313,9 +1322,9 @@ void apply(int id) {
             // with one and a smaller Resolution): Fullscreen's display mode
             // follows it, as it follows the Resolution - chosen in the setup
             // window, it stayed the Resolution's.
-            if (id == kUpscaler && g_set[kWindowMode].index == 2) {
+            if (id == kUpscaler && g_set[kWindowMode].index >= 2) {
                 unsigned w = 0, h = 0;
-                if (output_of(&w, &h)) host_window_set_mode(2, static_cast<int>(w), static_cast<int>(h));
+                if (output_of(&w, &h)) host_window_set_mode(g_set[kWindowMode].index, static_cast<int>(w), static_cast<int>(h));
             }
             break;
         }
@@ -1377,7 +1386,7 @@ void apply(int id) {
                 else
                     live_resolution_request(w, h, g_res_prev >= 0 && !g_res_reverting);
                 // Fullscreen's display mode follows the game's size.
-                if (g_set[kWindowMode].index == 2) host_window_set_mode(2, static_cast<int>(w), static_cast<int>(h));
+                if (g_set[kWindowMode].index >= 2) host_window_set_mode(g_set[kWindowMode].index, static_cast<int>(w), static_cast<int>(h));
             }
             break;
         }
@@ -1504,12 +1513,15 @@ HostSettingsStore& settings_store() {
 bool on_of(int id) { return reads_on(g_set[id], g_set[id].index); }
 int index_of(int id) { return g_set[id].index; }
 
+// The game's menu reads on the game thread. Only the window pump writes settings.
+std::array<std::atomic<int>, kSettingCount> g_native_indices{};
 void rebuild_settings() {
+    for (int id = 0; id < kSettingCount; ++id) g_native_indices[id].store(g_set[id].index, std::memory_order_relaxed);
     HostSettings h;
     h.fullscreen = index_of(kWindowMode) != 0;  // Borderless or Fullscreen
     h.stay_borderless = on_of(kStayBorderless);
-    h.vsync = on_of(kVsync);  // On or Variable
-    h.vrr = index_of(kVsync) == 2;
+    h.vsync = on_of(kVsync);
+    h.vrr = static_cast<VSyncMode>(index_of(kVsync)) == VSyncMode::Variable;
     h.frame_cap = frame_rate_now();
     h.frame_clock = on_of(kFrameClock);
     h.effect_timing = kEffectTimingValues[std::clamp(index_of(kEffectTiming), 0, kEffectTimingCount - 1)];
@@ -1556,7 +1568,8 @@ void rebuild_settings() {
     h.stick_outer[0] = static_cast<float>(50 + std::max(index_of(kLeftStickOuter), 0)) / 100.0f;
     h.stick_inner[1] = static_cast<float>(std::max(index_of(kRightStickInner), 0)) / 100.0f;
     h.stick_outer[1] = static_cast<float>(50 + std::max(index_of(kRightStickOuter), 0)) / 100.0f;
-    h.ssao = on_of(kSsao);
+    h.ao_mode = std::clamp(index_of(kSsao), 0, 2);
+    h.ssao = h.ao_mode != 0;
     h.motion_blur = on_of(kMotionBlur);
     h.anti_alias = on_of(kAntiAlias);
     h.depth_of_field = on_of(kDepthOfField);
@@ -1585,8 +1598,8 @@ void rebuild_settings() {
         const int u = index_of(kUpscaler);
         h.upscaler = u == 1 ? 4 : u == 2 ? 3 : u == 3 ? 2 : u == 4 ? 1 : 0;  // the menu's TAA, FSR 3, FSR 4, DLSS
         h.upscale_quality = 3 - std::clamp(index_of(kUpscaleQuality), 0, 3);  // the menu runs Performance to Native AA
-        static constexpr int kPresets[] = {11, 10, 12, 13};  // the menu's K, J, L, M
-        h.dlss_preset = kPresets[std::clamp(index_of(kDlssPreset), 0, 3)];
+        static constexpr int kPresets[] = {11, 10, 12, 13, 0};  // the menu's K, J, L, M, Automatic (NGX's default)
+        h.dlss_preset = kPresets[std::clamp(index_of(kDlssPreset), 0, 4)];
         h.sharpness = static_cast<float>(std::clamp(index_of(kSharpness), 0, 100)) / 100.0f;
         h.taa_strength = static_cast<float>(std::clamp(index_of(kTaaStrength), 0, 100)) / 100.0f;
         h.frame_generation = on_of(kFrameGeneration);
@@ -1814,6 +1827,8 @@ void host_options_load() {
             }
             // HD motion blur quality's were Quarter, Half and Full until 2026-11-05.
             if (key == "hd_motion_blur_res") val = val == "Quarter" ? "Low" : val == "Half" ? "Medium" : val == "Full" ? "High" : val;
+            // Ambient occlusion was Off/On until GTAO was added as a choice.
+            if (key == "ssao" && val == "On") val = "GTAO";
             // Texture quality's entries were 1.0x, 0.5x and 0.25x until 2026-11-05.
             if (key == "texture_quality") val = val == "1.0x" ? "High" : val == "0.5x" ? "Medium" : val == "0.25x" ? "Low" : val;
             // Display-Limited was called Uncapped until 2026-10-28.
@@ -1938,9 +1953,13 @@ void host_options_load() {
     if (const char* e = std::getenv("BBHOST_MOUSE_MENU"); e && e[0]) {
         g_set[kMouseMenu].index = e[0] == '0' ? 0 : 1;
     }
-    // The post-processing switches, for A/B runs: BBHOST_SSAO=0 and friends.
-    for (const auto& [env, id] : {std::pair<const char*, int>{"BBHOST_SSAO", kSsao},
-                                  {"BBHOST_MOTION_BLUR", kMotionBlur},
+    // The post-processing switches, for A/B runs: BBHOST_SSAO=0|ssao|gtao and friends.
+    if (const char* e = std::getenv("BBHOST_SSAO"); e && e[0]) {
+        if (e[0] == '0') g_set[kSsao].index = 0;
+        else if (std::strcmp(e, "ssao") == 0 || std::strcmp(e, "SSAO") == 0) g_set[kSsao].index = 1;
+        else g_set[kSsao].index = 2;
+    }
+    for (const auto& [env, id] : {std::pair<const char*, int>{"BBHOST_MOTION_BLUR", kMotionBlur},
                                   {"BBHOST_ANTI_ALIAS", kAntiAlias},
                                   {"BBHOST_DEPTH_OF_FIELD", kDepthOfField},
                                   {"BBHOST_CHROMATIC_ABERRATION", kChromaticAberration}}) {
@@ -2103,7 +2122,7 @@ void change(int id, int index) {
 // starts says so under its label (the resolution only when it cannot change
 // now).
 // `label` and `note`, when given, stand for the setting's own: one row can
-// show another face (the upscaler's preset row, preset_row).
+// show another face (the upscaler's quality row, quality_row).
 // `names`, when given, are what the choices show in place of the setting's
 // own values (n of them; what is saved stays the value).
 // Each choice's own tooltip, for the rows whose choices need saying apart:
@@ -2139,6 +2158,7 @@ const char* const* value_tips(int id, bool dlss) {
         "J: like K, with a little less ghosting and a little more flicker.",
         "L: made for the lowest render sizes (Ultra Performance).",
         "M: made for Performance.",
+        "Automatic: NGX's default preset for this render size - the driver picks. bbhost only asks (a hint).",
     };
     static const char* const kHdBlurTips[] = {
         "Low: a quarter of the render size each way. The cheapest, the coarsest blur.",
@@ -2288,12 +2308,13 @@ const char* const kResolutionAspects[] = {
 const std::vector<const char*>& resolution_labels(const Setting& s) {
     static std::vector<std::string> text;
     static std::vector<const char*> labels;
-    if (labels.empty()) {
+    static std::once_flag once;
+    std::call_once(once, [&s] {
         constexpr std::size_t kAspects = sizeof(kResolutionAspects) / sizeof(kResolutionAspects[0]);
         for (std::size_t v = 0; v < s.values.size(); ++v)
             text.push_back(s.values.size() == kAspects ? std::string("(") + kResolutionAspects[v] + ") " + s.values[v] : s.values[v]);
         for (const std::string& t : text) labels.push_back(t.c_str());
-    }
+    });
     return labels;
 }
 
@@ -2375,16 +2396,18 @@ void setting_row(int id, const char* label = nullptr, const char* note = nullptr
     } else if (id == kResolution || id == kMenuTextSize || id == kTextScale) {
         ImGui::SetNextItemWidth(cw);
         ui::combo("##v", &want, id == kResolution ? resolution_labels(s).data() : s.values.data(), n);
-    } else if (n <= 4 || id == kShadowResolution || id == kUpscaler || id == kAnisotropicFiltering) {
-        // Shadow resolution's six sizes and Upscaling's five (Off, TAA, FSR 3,
-        // FSR 4, DLSS - a slider once TAA made five) as buttons too, as wide as
-        // a slider so their names fit.
+    } else if (id == kDlssPreset && !g_setup_page) {
+        static const char* const presets[] = {"Preset K", "Preset J", "Preset L", "Preset M", "Automatic"};
+        ImGui::SetNextItemWidth(cw);
+        ui::combo("##v", &want, presets, n, value_tips(id, true));
+    } else if (n <= 4 || id == kShadowResolution || id == kUpscaler || id == kDlssPreset || id == kAnisotropicFiltering) {
         const char* const* tips = id == kShaders ? kHostShaderModeTips : value_tips(id, names != nullptr);
         const char* const* labels = names ? names : s.values.data();
         // Upscaling: the choices this platform offers, and the one made (host/upscaler.h upscaler_offered).
         const char* up_labels[5];
         const char* up_tips[5];
         int up_of[5], m = n, pick = want;
+        if (id == kDlssPreset) m = 4;  // The setup window keeps its original K/J/L/M buttons.
         if (id == kUpscaler) {
             m = 0;
             for (int v = 0; v < n && m < 5; ++v) {
@@ -2402,7 +2425,8 @@ void setting_row(int id, const char* label = nullptr, const char* note = nullptr
             bw = std::min(std::round(520 * sc), w * 0.62f);
             ImGui::SetCursorScreenPos(ImVec2(p.x + w - bw, p.y));
         }
-        ui::segmented("##v", &pick, labels, m, bw, tips, id == kShaders ? "Applies at the next start." : nullptr);
+        const bool navigation = !g_setup_page && (id == kUpscaler || id == kUpscaleQuality);
+        ui::segmented("##v", &pick, labels, m, bw, tips, id == kShaders ? "Applies at the next start." : nullptr, navigation);
         want = id == kUpscaler ? up_of[std::clamp(pick, 0, m - 1)] : pick;
     } else {
         // A scale: the slider shows the step's own name (+10%, x1.4, 5).
@@ -2574,13 +2598,14 @@ const char* host_options_page_blurb(int page) {
     return page >= 0 && page < host_options_page_count() ? pages()[static_cast<std::size_t>(page)].blurb : "";
 }
 
-// The upscaler's preset row, which shows what the chosen upscaler takes:
-// for FSR 4 and FSR 3 the render size against the Resolution (Native AA,
-// Quality, Balanced, Performance - Upscaling quality, upscale_quality), for
-// DLSS that render size and then DLSS's model (K, J, L, M); with Upscaling
-// off, DLSS's model, greyed. A change of the render size rebuilds the scene at
-// once (engine/render_scale.cpp).
-void preset_row() {
+// The upscaler's quality row, which shows what the chosen upscaler takes for
+// its render size against the Resolution (Native AA, Quality, Balanced,
+// Performance - Upscaling quality, upscale_quality): "FSR preset" for FSR 4
+// and FSR 3, "DLSS quality" for DLSS. DLSS's model preset is its own row
+// below (kDlssPreset, DLSS only), never a second half of this one. A change
+// of the render size rebuilds the scene at once
+// (engine/render_scale.cpp).
+void quality_row() {
     const int u = shown_index(kUpscaler);  // the menu's Off, TAA, FSR 3, FSR 4, DLSS
     // DLSS at the full size is DLAA: its last choice says so.
     static const char* const kDlssQualityNames[4] = {"Performance", "Balanced", "Quality", "DLAA"};
@@ -2599,11 +2624,7 @@ void preset_row() {
         setting_row(kUpscaleQuality, "FSR preset", quality_note("FSR"));
         return;
     }
-    if (u == 4) {
-        setting_row(kUpscaleQuality, "DLSS quality", quality_note("DLSS"), kDlssQualityNames);
-        row_rule();
-    }
-    setting_row(kDlssPreset);
+    if (u == 4) setting_row(kUpscaleQuality, "DLSS quality", quality_note("DLSS"), kDlssQualityNames);
 }
 
 // The plugin that does the anti-aliasing itself (plugin API 27,
@@ -2637,42 +2658,20 @@ const char* upscaler_note() {
     // is bbhost's own: it always runs.)
     if (u <= 1 || g_setup_page) return g_set[kUpscaler].note;
     const UpscalerCaps caps = upscaler_caps();
-    const bool dlss = u == 4;
-#if !defined(_WIN32)
-    // Linux: FSR 3 through bbhost's FidelityFX library, DLSS through the NGX bridge, no FSR 4 (a Windows choice kept
-    // runs FSR 3).
-    if (!dlss && !caps.fsr_loaded) {
-        note = "Not running: libbbhost_fidelityfx_vk.so did not load (it belongs beside bbhost, as the packages have it). The game's "
-               "own anti-aliasing runs instead.";
-    } else if (!dlss && !caps.fsr) {
-        note = "FSR 3 is not available here" + (caps.fsr_reason.empty() ? std::string() : " (" + caps.fsr_reason + ")") +
-               ": the game's own anti-aliasing runs instead.";
-    } else if (!dlss && u == 3) {
-        note = "FSR 4 runs on Windows only: FSR 3 runs here instead.";
-    } else if (!dlss) {
-        return g_set[kUpscaler].note;
-    } else if (!caps.loaded) {
-        note = "Not running: libbbhost_ngx_bridge.so did not load (it and NVIDIA's libnvidia-ngx-dlss.so belong beside "
-               "bbhost, as the Linux package has them). The game's own anti-aliasing runs instead.";
-    } else if (!caps.dlss) {
-        note = "DLSS is not available here" + (caps.dlss_reason.empty() ? std::string() : " (" + caps.dlss_reason + ")") +
-               ": the game's own anti-aliasing runs instead.";
+    if (u == 4) {
+        if (caps.dlss) return g_set[kUpscaler].note;
+        note = "DLSS unavailable";
+        if (!caps.dlss_reason.empty()) note += " (" + caps.dlss_reason + ")";
+        note += ". The game's anti-aliasing runs instead.";
+    } else if (!caps.fsr) {
+        note = "FSR unavailable";
+        if (!caps.fsr_reason.empty()) note += " (" + caps.fsr_reason + ")";
+        note += ". The game's anti-aliasing runs instead.";
+    } else if (u == 3 && !caps.fsr4) {
+        note = "FSR 4 is unavailable on this device. FSR 3 runs instead.";
     } else {
         return g_set[kUpscaler].note;
     }
-#else
-    if (!caps.loaded) {
-        note = "Not running: upscaler_bridge.dll did not load (it and AMD's FidelityFX files belong beside bbhost.exe). The "
-               "game's own anti-aliasing runs instead; Frame generation works without it.";
-    } else if (dlss ? !caps.dlss : !caps.fsr) {
-        const std::string why = dlss ? caps.dlss_reason : caps.fsr_reason;
-        note = std::string(dlss ? "DLSS" : "FSR") + " is not available here" + (why.empty() ? "" : " (" + why + ")") +
-               ": the game's own anti-aliasing runs instead. Frame generation works without it." +
-               (dlss ? " On an AMD or Intel GPU choose FSR 4 or FSR 3." : "");
-    } else {
-        return g_set[kUpscaler].note;
-    }
-#endif
     return note.c_str();
 }
 
@@ -2692,12 +2691,14 @@ const char* anti_alias_note() {
 }
 
 // Rows that only mean something under another setting, left out while it is
-// off: the upscaler's preset with Upscaling off, the motion vectors and
-// Character motion with Upscaling and Frame generation both off, HD motion
-// blur quality with HD motion blur off.
+// off: the upscaler's quality with Upscaling off or on TAA, DLSS's model
+// preset without DLSS, the motion vectors and Character motion with
+// Upscaling and Frame generation both off, HD motion blur quality with HD
+// motion blur off.
 bool row_hidden(int id) {
     if (id == kHdMotionBlurRes) return !reads_on(g_set[kHdMotionBlur], shown_index(kHdMotionBlur));
-    if (id == kDlssPreset) return shown_index(kUpscaler) <= 1;  // (Off, TAA: no preset)
+    if (id == kUpscaleQuality) return shown_index(kUpscaler) <= 1;  // (Off, TAA: no preset or quality)
+    if (id == kDlssPreset) return shown_index(kUpscaler) != 4;      // (DLSS's model: DLSS only)
     if (id == kTaaStrength) return shown_index(kUpscaler) != 1;  // (TAA's alone)
     if (id == kMotionVectors || id == kCharMotion)
         return shown_index(kUpscaler) == 0 && !reads_on(g_set[kFrameGeneration], shown_index(kFrameGeneration));
@@ -2707,7 +2708,9 @@ bool row_hidden(int id) {
 
 // Rows shown but not to be changed while the setting they need is off.
 bool row_greyed(int id) {
-    return id == kSsrQuality && !reads_on(g_set[kSsr], shown_index(kSsr));
+    if (id == kSsrQuality && !reads_on(g_set[kSsr], shown_index(kSsr))) return true;
+    if (id == kAoStrength && shown_index(kSsao) == 0) return true;
+    return false;
 }
 
 void host_options_draw_page(int page) {
@@ -2723,7 +2726,9 @@ void host_options_draw_page(int page) {
         first = false;
         const bool greyed = row_greyed(g_rows[r].setting);
         if (greyed) ImGui::BeginDisabled();
-        if (g_rows[r].setting == kDlssPreset) preset_row();
+        if (g_rows[r].setting == kUpscaleQuality) quality_row();
+        else if (g_setup_page && g_rows[r].setting == kDlssPreset)
+            setting_row(kDlssPreset, shown_index(kDlssPreset) == 4 ? "DLSS preset (Automatic)" : "DLSS preset");
         else if (g_rows[r].setting == kUpscaler) setting_row(kUpscaler, nullptr, upscaler_note());
         else if (g_rows[r].setting == kAntiAlias) setting_row(kAntiAlias, nullptr, anti_alias_note());
         else setting_row(g_rows[r].setting);
@@ -2819,6 +2824,46 @@ int setting_id(const char* key) {
 
 std::uint64_t host_opt_serial() { return settings_store().now().serial; }
 
+int host_option_rate_limit() { return fg_limit(g_native_indices[kFrameGeneration].load() != 0); }
+
+void host_option_restore(const char* const* keys, int count) {
+    // The tab's keys have static storage. Apply the whole page before writing the profile.
+    host_options_post([keys, count] {
+        for (int i = 0; i < count && keys[i]; ++i) {
+            const int id = setting_id(keys[i]);
+            if (id >= 0 && (g_set[id].index != g_default_index[id] || id == kEffectTiming))
+                set_index(id, g_default_index[id], false);
+        }
+        save();
+    });
+}
+
+HostOptionRow host_option_row(const char* key) {
+    const int id = setting_id(key);
+    if (id < 0) return {};
+    const Setting& s = g_set[id];
+    auto index = [](int i) { return g_native_indices[i].load(std::memory_order_relaxed); };
+    const int u = index(kUpscaler), cur = index(id);
+    const bool disabled = (id == kStayBorderless && index(kWindowMode) != 1) ||
+                          (id == kFrameCapCustomFps && !index(kFrameCapCustom)) ||
+                          (id == kFrameCap && index(kFrameCapCustom)) ||
+                          (id == kSsrQuality && !index(kSsr)) ||
+                          (id == kHdMotionBlurRes && !index(kHdMotionBlur)) ||
+                          (id == kUpscaleQuality && u <= 1) || (id == kDlssPreset && u != 4) ||
+                          (id == kTaaStrength && u != 1) || (id == kCharMotion && !u && !index(kFrameGeneration));
+    const bool restart = s.restart && !(id == kResolution && res_live(cur)) &&
+                         !(id == kFrameCap && frame_rate_live(frame_rate_of(cur, index(kFrameCapCustom), index(kFrameCapCustomFps)))) &&
+                         !(id == kShadowResolution && live_shadows_can(cur));
+    return {s.label, s.note, s.values.data(), static_cast<int>(s.values.size()), cur, disabled, restart};
+}
+
+bool host_option_action_enabled(int which) { return action_idle(which); }
+void host_option_action(int which, const std::string& name, const std::string& code) {
+    host_options_post([which, name, code] {
+        if (action_idle(which)) account_action(which, name, code);
+    });
+}
+
 bool host_opt_default_get(const char* key) {
     const int id = setting_id(key);
     return id >= 0 && reads_on(g_set[id], g_default_index[static_cast<std::size_t>(id)]);
@@ -2844,7 +2889,7 @@ bool host_opt_saved(const char* key) {
 
 HostEffectTimingRow host_effect_timing_row() {
     HostEffectTimingRow r;
-    const int chosen = std::clamp(g_set[kEffectTiming].index, 0, kEffectTimingCount - 1);
+    const int chosen = std::clamp(g_native_indices[kEffectTiming].load(), 0, kEffectTimingCount - 1);
     const EffectTiming t = config_effect_timing(60, kEffectTimingValues[chosen], g_saved[kEffectTiming]);
     const std::string v = t.readable ? t.value : std::string(kEffectTimingDefault);  // one it cannot read runs the default
     r.index = effect_timing_index(v == "60" ? "auto" : v);
@@ -3048,7 +3093,8 @@ void host_opt_set(const char* key, bool on) {
         // first: on keeps Fullscreen as it is, and turns Windowed Borderless.
         const bool has_on = std::any_of(s.values.begin(), s.values.end(), [](const char* v) { return std::strcmp(v, "On") == 0; });
         if (on && !has_on && s.index != 0) return;
-        int want = on ? 1 : 0;
+        const int def_i = g_default_index[static_cast<std::size_t>(id)];
+        int want = on ? (has_on ? 1 : (def_i > 0 ? def_i : 1)) : 0;
         for (std::size_t v = 0; v < s.values.size(); ++v) {
             if (std::strcmp(s.values[v], on ? "On" : "Off") == 0) {
                 want = static_cast<int>(v);

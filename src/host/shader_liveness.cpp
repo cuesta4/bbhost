@@ -3,7 +3,8 @@
 // the SPIRV-Tools optimizer's performance passes (what spirv-opt -O runs). A
 // table at user-data slot n is read when the storage buffer bound over it
 // (BufferBinding::pointer, path user_sgpr[n]) is still referenced, or when the
-// params block's user_sgpr[n] reaches an address - the pointer dereferenced for
+// params block's user_sgpr[n] (or its push-constant block's, BBHOST_USER_PUSH)
+// reaches an address - the pointer dereferenced for
 // a page-table walk through the table. The renderer leaves the other tables out
 // of the host ring.
 //
@@ -49,15 +50,20 @@ bool table_slots_read(const gcn::TranslateResult& meta, std::uint32_t& mask, std
     enum : std::uint32_t {
         kOpFunctionCall = 57, kOpConstant = 43, kOpLoad = 61, kOpStore = 62, kOpCopyMemory = 63,
         kOpAccessChain = 65, kOpInBoundsAccessChain = 66, kOpDecorate = 71, kDecBinding = 33,
+        kOpTypePointer = 32, kOpVariable = 59,
     };
     std::map<std::uint32_t, std::uint32_t> binding_of;  // variable -> binding
     std::map<std::uint32_t, std::uint32_t> constant;    // id -> value
+    std::map<std::uint32_t, std::uint32_t> ptr_storage;  // pointer type -> storage class
+    std::uint32_t push_var = 0;                          // the PushConstant variable, if any
     std::vector<std::size_t> starts;
     for (std::size_t i = 5; i < words.size();) {
         const std::uint32_t count = words[i] >> 16, op = words[i] & 0xffff;
         if (!count || i + count > words.size()) return false;
         if (op == kOpDecorate && count >= 4 && words[i + 2] == kDecBinding) binding_of[words[i + 1]] = words[i + 3];
         if (op == kOpConstant && count == 4) constant[words[i + 2]] = words[i + 3];
+        if (op == kOpTypePointer && count >= 4) ptr_storage[words[i + 1]] = words[i + 2];  // result id -> storage class
+        if (op == kOpVariable && count >= 4 && ptr_storage[words[i + 1]] == 9) push_var = words[i + 2];  // PushConstant (9)
         starts.push_back(i);
         i += count;
     }
@@ -87,12 +93,15 @@ bool table_slots_read(const gcn::TranslateResult& meta, std::uint32_t& mask, std
     std::map<std::uint32_t, std::uint32_t> chain_bits;
     const auto table_use = [&](std::uint32_t id, std::size_t i, std::uint32_t count, std::uint32_t op) {
         if (const auto it = table_var.find(id); it != table_var.end()) read |= 3u << it->second;
-        if (!params || id != params) return;
-        // params . member . row . column: user_sgpr is member 2, 16 dwords in uvec4 rows.
+        const bool is_push = push_var && id == push_var;
+        if ((!params || id != params) && !is_push) return;
+        // params . member . row . column: user_sgpr is member 2 there, member
+        // 0 of the push-constant block (BBHOST_USER_PUSH) - 16 dwords in
+        // uvec4 rows either way, read the same way below.
         std::uint32_t member = 0, row = 0, column = 0;
         if ((op != kOpAccessChain && op != kOpInBoundsAccessChain) || count < 5 || !value(words[i + 4], member)) {
             read |= 0xffff;
-        } else if (member != 2) {
+        } else if (member != (is_push ? 0u : 2u)) {
         } else if (count < 6 || !value(words[i + 5], row) || row > 3) {
             read |= 0xffff;
         } else if (count < 7 || !value(words[i + 6], column) || column > 3) {

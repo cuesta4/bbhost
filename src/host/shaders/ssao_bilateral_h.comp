@@ -1,0 +1,81 @@
+#version 460
+// Pass 1 of spatial-temporal SSAO denoiser: 5x5 depth-aware joint bilateral
+// upsample from Bloodborne's half-res SSAO (0x... 852x480, channel R) and
+// half-res depth to full render resolution (1704x960 R16F), eliminating 2x2
+// silhouette bleeding behind objects (vases, pillars) and 4x4 dither noise
+// while preserving real SSAO on thin foliage.
+// Compiled offline (tools/build_shaders.sh) into ssao_bilateral_h.spv.h.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D half_ssao;   // RGBA8 half-res SSAO (channel R)
+layout(set = 0, binding = 1) uniform texture2D half_depth;  // R32F half-res depth used by SSAO
+layout(set = 0, binding = 2) uniform texture2D full_depth;  // R32F full-res depth snapshot
+layout(set = 0, binding = 3) uniform sampler smp;
+layout(set = 0, binding = 4, r16f) uniform writeonly image2D dst_ao;
+
+layout(push_constant) uniform Params {
+    vec4 now_proj;  // tan_x, tan_y, A, r2w (linear z = r2w / (raw - A)); w == 0 -> fallback
+    uint width, height, half_w, half_h;
+    uint flags, pad0, pad1, pad2;  // bit 0: reverse_z, bit 1: half_depth is already linear view-Z
+} pc;
+
+float linear_depth(float raw) {
+    if (pc.now_proj.w != 0.0) {
+        float denom = raw - pc.now_proj.z;
+        if (abs(denom) < 1e-7) return 1e5;
+        float d = pc.now_proj.w / denom;
+        return d > 0.0 ? min(d, 1e5) : 1e5;
+    }
+    float p = (pc.flags & 1u) != 0u ? raw : (1.0 - raw);
+    return 1.0 / max(p, 1e-4);
+}
+
+void main() {
+    const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    const int w = int(pc.width), h = int(pc.height);
+    if (xy.x >= w || xy.y >= h) return;
+
+    const int hw = int(pc.half_w), hh = int(pc.half_h);
+    const vec2 uv = (vec2(xy) + 0.5) / vec2(float(w), float(h));
+    const vec2 hpos = uv * vec2(float(hw), float(hh)) - 0.5;
+    const ivec2 hc = clamp(ivec2(floor(hpos + 0.5)), ivec2(0), ivec2(hw - 1, hh - 1));
+
+    const float dc = linear_depth(texelFetch(sampler2D(full_depth, smp), xy, 0).r);
+    if (dc >= 50000.0) {
+        imageStore(dst_ao, xy, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    const float inv_dtol = 1.0 / max(dc * 0.015 + 0.02, 1e-4);
+    float sum = 0.0;
+    float wsum = 0.0;
+    float best_dz = 1e9;
+    float best_ao = 1.0;
+
+    const bool half_is_linear = (pc.flags & 2u) != 0u;
+    for (int dy = -2; dy <= 2; ++dy) {
+        const int hy = clamp(hc.y + dy, 0, hh - 1);
+        for (int dx = -2; dx <= 2; ++dx) {
+            const int hx = clamp(hc.x + dx, 0, hw - 1);
+            const ivec2 hq = ivec2(hx, hy);
+            const float ao = texelFetch(sampler2D(half_ssao, smp), hq, 0).r;
+            const float raw_hi = texelFetch(sampler2D(half_depth, smp), hq, 0).r;
+            const float di = half_is_linear ? raw_hi : linear_depth(raw_hi);
+            const float dz = abs(dc - di) * inv_dtol;
+            if (dz < best_dz) {
+                best_dz = dz;
+                best_ao = ao;
+            }
+            if (dz > 2.5) continue;
+            const vec2 dd = vec2(hq) - hpos;
+            const float sw = exp(-dot(dd, dd) * 0.38);
+            const float dw = 1.0 / (1.0 + dz * dz * 4.0);
+            const float wt = sw * dw;
+            sum += ao * wt;
+            wsum += wt;
+        }
+    }
+
+    const float out_ao = wsum > 1e-5 ? (sum / wsum) : best_ao;
+    imageStore(dst_ao, xy, vec4(clamp(out_ao, 0.0, 1.0), 0.0, 0.0, 0.0));
+}

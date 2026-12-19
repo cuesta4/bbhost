@@ -1,0 +1,27 @@
+#version 460
+// Builds a half-resolution (W/2 x H/2) 2x2 farthest-depth copy of the scene
+// depth snapshot for 2x2 VRS soft particles: each texel center lands on the
+// exact center of its 2x2 VRS block, so shared linear samplers cannot pull
+// foreground character or foliage depths into background fog blocks.
+// Compiled offline (tools/build_shaders.sh) into depth_coarse.spv.h.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D src_depth;
+layout(set = 0, binding = 1) uniform sampler clamp_smp;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_depth;
+
+layout(push_constant) uniform Params {
+    vec2 inv_src;
+    uint half_w, half_h, reverse_z, pad;
+} pc;
+
+void main() {
+    const ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (id.x >= int(pc.half_w) || id.y >= int(pc.half_h)) return;
+    const vec2 uv = (vec2(id) * 2.0 + 1.0) * pc.inv_src;
+    const vec4 d = textureGather(sampler2D(src_depth, clamp_smp), uv, 0);
+    const float far_d = pc.reverse_z != 0u
+        ? min(min(d.x, d.y), min(d.z, d.w))
+        : max(max(d.x, d.y), max(d.z, d.w));
+    imageStore(dst_depth, id, vec4(far_d, 0.0, 0.0, 1.0));
+}

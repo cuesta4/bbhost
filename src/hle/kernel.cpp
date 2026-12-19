@@ -5,6 +5,7 @@
 #include "core/host_clock.h"
 #include "core/tls_rewrite.h"
 #include "host/frame_stats.h"
+#include "host/gpu.h"  // host_gpu_mirror_forget (the sparse mirror's remap hook)
 #include "engine/gx_resources.h"
 #include "core/write_watch.h"
 #include "hle/modules.h"
@@ -577,6 +578,12 @@ int unmap_range(std::uintptr_t addr, std::uint64_t len) {
                  static_cast<unsigned long long>(v.view), static_cast<unsigned long long>(v.view_len),
                  static_cast<unsigned long long>(v.phys));
     }
+    // The sparse mirror's copies of the cut ranges are no longer trusted: a
+    // remap at the same address must restage, never reuse them (the map lock
+    // is released here, and the forget takes the renderer's lock itself).
+    for (const auto& c : cut) {
+        host_gpu_mirror_forget(c.start, c.len);
+    }
     return 0;
 }
 
@@ -607,6 +614,7 @@ int protect_range(std::uintptr_t addr, std::uint64_t len, int prot) {
     // Again, now the protection is the guest's: a watch armed between the
     // records changing and the mprotect above has just been undone by it.
     write_watch_forget(addr, len);
+    host_gpu_mirror_forget(addr, len);  // the mirror restages under the new protection
     gx_resources_memory_protected(addr, len, prot);
     return ok ? 0 : sce_err(EACCES);
 }
@@ -1271,6 +1279,10 @@ int map_va(void** addr, std::uint64_t len, int prot, int flags, std::int64_t phy
         host_log("MapMemory va=%p len=0x%llx prot=0x%x flags=0x%x", p,
                  static_cast<unsigned long long>(len), prot, flags);
     }
+    // An Exact mapping replaced whatever was at p (maps_cut above): the
+    // sparse mirror's copy there is the old mapping's, so forget it (the map
+    // lock is released here, and the forget takes the renderer's lock).
+    host_gpu_mirror_forget(reinterpret_cast<std::uintptr_t>(p), len);
     return 0;
 }
 

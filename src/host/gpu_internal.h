@@ -73,6 +73,7 @@ struct Reach;  // host/gpu_markers.h
 }  // namespace gpu_markers
 
 namespace gpu {
+struct ObjectDraw;
 
 // BBHOST_RUN_COMMIT (render.cpp run_commit): a run worker's counters, kept
 // apart while it commits its part and added to the shared ones by the command
@@ -267,11 +268,30 @@ struct ComputeLean {
     bool lifted = false;  // a lifted program's: the lift of the lean translation (gpu.cpp build_compute_lean)
 };
 
+// A compute shader translated with TranslateOptions::direct_mirror: guest
+// accesses go to the sparse mirror at base + guest_va (StageParams::l1_table
+// holds the mirror's adjusted base, set per dispatch in host_gpu_dispatch).
+// Built beside the walking pipeline (and beside ComputeLean: `buffers` is a
+// lean composition, the same cb_ssbo translation with direct_mirror on); a
+// dispatch runs it only when every read and store resolves, is bounded and
+// is resident in the mirror (gpu.cpp, direct_mirror_dispatch_ok), and walks
+// or pushes its buffers otherwise.
+struct ComputeDirect {
+    gcn::TranslateResult meta;
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    bool standin = false;  // unoptimized, the optimized one queued (ComputePipeline::standin)
+    std::uint64_t opt_seen = 0;
+    bool lifted = false;  // a lifted program's: the lift of the direct translation
+    bool buffers = false;  // the lean composition (cb_ssbo, no page-table fallback for its buffers)
+};
+
 struct ComputePipeline {
     VkShaderModule module = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     gcn::TranslateResult meta;
     std::shared_ptr<ComputeLean> lean;  // null: none (off, nothing to bind, or it failed)
+    std::shared_ptr<ComputeDirect> direct;  // null: none (mirror off, ineligible, or it failed)
     std::string name;
     bool failed = false;
     // Its pipeline is still in the driver's compiler on a worker, and was not
@@ -312,6 +332,9 @@ struct ComputePipeline {
     // not asked for), and the dispatches that ran it (under g.mu).
     bool lifted = false;
     std::string lift_why;
+    // BBHOST_USER_PUSH: its stage takes its user SGPRs from push constants,
+    // pushed at the dispatch (gpu.cpp); the params block still carries them.
+    bool user_push = false;
     std::uint64_t dispatches = 0;
     // The user-data dwords the translation touches at all (table_slots_read's
     // `any`), worked out the first time a dispatch asks for it
@@ -376,8 +399,14 @@ struct Gpu {
     std::uint32_t subgroup_size = 0;                 // VkPhysicalDeviceSubgroupProperties::subgroupSize: the default
     std::uint32_t subgroup_min = 0, subgroup_max = 0;  // VkPhysicalDeviceSubgroupSizeControlProperties
     std::uint32_t subgroup_required_stages = 0;      // ... ::requiredSubgroupSizeStages
+    bool shader_objects = false;
+    bool lazy_barriers = false;
+    bool particle_vrs = false, lighting_vrs = false;
+    bool has_sampler_minmax = false;      // Vulkan 1.2 samplerFilterMinmax + R32_SFLOAT minmax support
+    PFN_vkCmdSetFragmentShadingRateKHR set_fragment_rate = nullptr;
     bool has_gpl = false;                 // VK_EXT_graphics_pipeline_library enabled, with fast linking
     bool has_sparse = false;              // sparseBinding + sparseResidencyBuffer on a queue with SPARSE_BINDING
+    bool sparse_mirror = false;           // sparse guest mirror features enabled (host/sparse_mirror.h)
     // Direct memory imported as dma-bufs of the memfd (/dev/udmabuf) rather
     // than as host pointers, which AMD's Linux driver refuses for it (gpu.cpp,
     // choose_dmem_import). can_dmabuf: VK_KHR_external_memory_fd and
@@ -538,6 +567,14 @@ struct Gpu {
     // set 1 cb_push_layout. Null without push descriptors.
     VkPipelineLayout cs_buffers_layout = VK_NULL_HANDLE;
     VkPipelineLayout gfx_pipe_layout = VK_NULL_HANDLE;     // graphics: set 0 VS, set 1 PS
+    // BBHOST_USER_PUSH (gcn::kUserPushTotal): the same layouts with the user
+    // SGPR push ranges, for the pipelines whose stages take their user data
+    // from push constants (compute's two; graphics declares the ranges on
+    // gfx_pipe_layout and the per-stage layouts themselves). Null with the
+    // switch off, a short device, or a failed creation - then no stage
+    // pushes (gpu.cpp decides at device creation, before any translation).
+    bool user_push = false;
+    VkPipelineLayout pipe_layout_push = VK_NULL_HANDLE, cs_buffers_layout_push = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     VkPipelineCache cache = VK_NULL_HANDLE;
     VkPipelineCache side_cache = VK_NULL_HANDLE;  // PipelineCacheUse: creations while a save serializes `cache`
@@ -550,6 +587,7 @@ struct Gpu {
     VkPipelineCache run_cache = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     bool has_maint8 = false;
+    PFN_vkCmdBindIndexBuffer2KHR bind_index2 = nullptr;
     // VK_KHR_maintenance7's feature on: a render pass instance may hold inline
     // commands and secondary command buffers both (stage 4b.2's segments).
     bool has_maint7 = false;
@@ -1498,9 +1536,11 @@ struct ListNotes {
     VkFormat depth_fmt = VK_FORMAT_UNDEFINED, stencil_fmt = VK_FORMAT_UNDEFINED;
     bool formats_ok = false;
     bool full = false;  // more to note than fits: not committed
+    bool stores = false;  // it stores through a shader (GfxPipeline::stores: the lazy barriers' hazards)
     void clear() {
         params.n = 0;
         pass_key = 0;
+        stores = false;
         ncolor = 0;
         depth_fmt = stencil_fmt = VK_FORMAT_UNDEFINED;
         formats_ok = false;
@@ -1928,6 +1968,8 @@ struct RtImage {
     // in GENERAL.
     bool managed_layout = false;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool depth_snapshot = false;                  // R32_SFLOAT colour copy of a depth target (for soft-particle minmax)
+    VkImageView depth_sample_view = VK_NULL_HANDLE;  // depth-aspect-only view for sampling depth-stencil targets
 };
 // The bytes a target covers in guest memory (render.cpp).
 std::size_t rt_size_bytes(const RtImage& r);
@@ -1999,6 +2041,7 @@ RtImage* next_render_target_locked(std::uint64_t after, std::uint64_t below);
 // generation and no upscaler running, the motion and frame generation's
 // prepare alone (false: nothing upscaled, the draws not moved).
 bool upscale_pass_run_locked(RtImage& scene, RtImage& depth, float jitter_x, float jitter_y, const RtImage* glow = nullptr);
+float upscale_jitter_amount_locked(int method);
 void upscale_pass_reset_locked();
 // Whether the frame's motion is taken: an upscaler running, or frame generation.
 bool upscale_motion_on();
@@ -2044,6 +2087,7 @@ void hud_hide_release_locked();
 // none (no upscale of that size has run, or the picture went back into the
 // scene).
 VkImageView upscale_pass_output_view_locked(std::uint32_t scene_w, std::uint32_t scene_h);
+VkImageView upscale_dof_depth_locked(std::uint32_t w, std::uint32_t h);
 // The texture LOD bias for the camera's draws while the upscaler runs (the
 // bridge's for its method, quality and output size); 0 otherwise, or with
 // BBHOST_UPSCALE_MIP_BIAS=0.
@@ -2072,7 +2116,13 @@ bool upscale_capture_on();
 void upscale_capture_part_draw();  // a run part's draw captured (counted)
 void upscale_capture_note_moving(std::uint64_t index_va);  // a velocity-pass mesh's index buffer
 bool upscale_capture_moving(std::uint64_t index_va);
+struct UpscaleCameraState {
+    bool valid = false;
+    float tan_x = 0.0f, tan_y = 0.0f, a = 0.0f, r2w = 0.0f;
+    float rows[12]{};
+};
 bool upscale_camera_noted();
+bool upscale_ssao_camera_locked(UpscaleCameraState& out);
 // The game's velocity map (the motion blur's) for the upscaler's motion: a
 // pass of it drawn into the target at `base` (`kind` 1: the camera's
 // full-screen pass, 2: a mesh's own, 3: the camera's pass with the camera
@@ -2336,7 +2386,7 @@ struct KeyStage {
 void resolve_key_stage(const gcn::TranslateResult* paths, const std::uint32_t* stage_user, const GxStageRecords* gx, KeyStage& out);
 // True when `meta`, a pipeline's translation, lists the image and sampler
 // bindings of `paths` in the same order.
-bool key_stage_matches(const gcn::TranslateResult& meta, const gcn::TranslateResult& paths);
+bool key_stage_matches(const gcn::TranslateResult& meta, const gcn::TranslateResult& paths, bool grade = false);
 // `resolved`: the pipeline key's words for these bindings, used instead of
 // resolving them again.
 void prefetch_stage_images(const gcn::TranslateResult& meta, const std::uint32_t* stage_user, StageImages& out,
@@ -2428,6 +2478,10 @@ VkSampler sampler_nearest(VkSampler base);
 // `base` itself for a depth comparison, one already linear or one not made
 // here. Null in a run part's draw that stopped for it to be made in order.
 VkSampler sampler_linear(VkSampler base);
+// Effects drop anisotropy. Only sprite textures also force linear texel filtering.
+VkSampler sampler_effect(VkSampler base, bool sprite);
+// Linear reduction sampler (MIN for reverse-Z, MAX for forward-Z) for 2x2 soft-particle depth reads.
+VkSampler sampler_minmax(VkSampler base, bool min_mode);
 // `base` with anisotropic filtering of at least `level` (2-16, the device's
 // limit at most), made once and kept; `base` itself for a depth comparison,
 // a nearest or unmipmapped sampler, one already that sharp or one not made
@@ -2678,7 +2732,7 @@ bool copy_versions_pending_locked();
 std::string copy_versions_report();  // "" when none were made or refused
 std::string home_copies_report();     // stage 4b.3a(i): "" with BBHOST_GXVK_HOMES off
 bool render_pass_open_locked();
-std::string render_barriers_report();  // "" unless BBHOST_PASS_BARRIERS=lazy
+std::string render_barriers_report();  // empty with full pass barriers
 // Clears the sampled textures a fill covers whole, where no render target took
 // it (textures.cpp); how many.
 int textures_fill_surfaces_locked(std::uint64_t va, std::size_t bytes, const float rgba[4]);
@@ -3066,6 +3120,7 @@ struct DrawCall {
     enum Kind { kDirect, kIndexed, kIndirect, kIndexedIndirect } kind = kDirect;
     std::uint32_t count = 0, instances = 0;
     std::int32_t vertex_offset = 0;
+    std::uint32_t first_index = 0;  // element offset from the bound index buffer (index_window); direct indexed only
     VkBuffer buffer = VK_NULL_HANDLE;  // indirect arguments
     VkDeviceSize offset = 0;
     // An occlusion query around the draw: its coverage (BBHOST_GLITCH=1) or
@@ -3079,6 +3134,15 @@ struct DrawCall {
     VkDeviceSize cond_offset = 0;
 };
 constexpr std::uint32_t kMaxVertexBindings = 16;
+// A direct indexed draw's index bind as a persistent window (recorder.cpp
+// index_window): bind byte `offset` of the buffer and draw from element
+// `first_index` of it. A window that does not apply keeps the located offset
+// with first_index 0.
+struct IndexWindow {
+    VkDeviceSize offset = 0;
+    std::uint32_t first_index = 0;
+};
+IndexWindow index_window(const Located& loc, std::uint64_t bytes, std::uint32_t elem_size);
 void record_library_state(VkCommandBuffer cmd, const DrawLibraryState& s, bool has_depth_bounds);
 void record_stencil_words(VkCommandBuffer cmd, const std::uint32_t words[6]);
 void record_draw_call(VkCommandBuffer cmd, const DrawCall& call);
@@ -3121,6 +3185,7 @@ public:
                    const std::vector<VkDescriptorBufferInfo>& buffers, const VkDescriptorBufferInfo* extra, std::size_t n_extra);
     // `discard`: the pipeline takes rasterizer discard as a dynamic state, set
     // on after it is bound (a draw PA_CL_CLIP_CNTL's DX_RASTERIZATION_KILL kills).
+    void bind_objects(const ObjectDraw* objects);
     void bind_pipeline(VkPipeline pipeline, bool discard = false);
     void library_state(const DrawLibraryState& s, bool has_depth_bounds);
     // `dynamic`: the params blocks' offsets (set_cache_on()), else null.
@@ -3128,12 +3193,15 @@ public:
     void bind_sets(VkPipelineLayout layout, const VkDescriptorSet sets[2], const std::uint32_t* dynamic = nullptr, bool bindless = false);
     // Constant buffers into set 2 (cb_push_on()): `n` bindings and their ranges.
     void push_buffers(VkPipelineLayout layout, const std::uint32_t* bindings, const VkDescriptorBufferInfo* infos, std::uint32_t n);
+    // User SGPRs as push constants (BBHOST_USER_PUSH): one stage's 16 dwords
+    // at `offset` for `stages` (a draw's vertex or pixel slot, recorder.cpp).
+    void push_user(VkPipelineLayout layout, VkShaderStageFlags stages, std::uint32_t offset, const std::uint32_t* data);
     // One more set at `index`, after bind_sets' (a pipeline's own, past the
     // shared layout's sets), with up to two dynamic offsets.
     void bind_stage_set(VkPipelineLayout layout, std::uint32_t index, VkDescriptorSet set, std::uint32_t dynamic_count = 0,
                         const std::uint32_t* dynamic = nullptr);
-    void viewport(const VkViewport& vp);
-    void scissor(const VkRect2D& sc);
+    void viewport(const VkViewport& vp, bool counted = false);
+    void scissor(const VkRect2D& sc, bool counted = false);
     void depth_bounds(float lo, float hi);
     void stencil(const std::uint32_t words[6]);
     void blend_constants(const float c[4]);

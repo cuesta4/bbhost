@@ -61,6 +61,13 @@ void render_scale_flip(std::uint64_t flip);
 // *out when given.
 bool render_scale_on(RenderScale* out = nullptr);
 
+// Whether ambient occlusion (both XeGTAO and Bloodborne's own SSAO pass) should
+// run at full internal render resolution rather than half: auto follows
+// render_scale_on() (avoids double downscaling with DLSS/FSR/TAA), overridable
+// via BBHOST_GTAO_FULLRES=0|1. `_planned` uses render_scale_plan() at startup.
+bool render_scale_ao_fullres();
+bool render_scale_ao_fullres_planned();
+
 // HD motion blur's share of the 3D for its velocity map and depth (`shift`
 // right: 2 a quarter, 1 half, 0 full) while a plugin's look draws the 3D
 // smaller than the window (host/scene_look.h): the share of a power of two

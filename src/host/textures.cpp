@@ -2,10 +2,13 @@
 // stage's user data become Vulkan images (untiled on upload) and samplers.
 // Render targets sampled as textures alias the render target image.
 #include "host/apu_memory.h"
+#include "host/color_grading.h"
 #include "host/copy_census.h"
 #include "host/gpu_internal.h"
 #include "host/heap_compact.h"
+#include "host/mirror_upload.h"
 #include "host/settings.h"
+#include "host/sparse_mirror.h"
 #include "host/texture_quality.h"
 
 #if !defined(_WIN32)
@@ -884,6 +887,7 @@ struct TexturePrep {
     std::size_t src_skip = 0;   // ... nor copied into src_copy, which starts at the first level untiled
     std::uint64_t content_hash = 0, exact_hash = 0;
     bool hash_only = false;     // the GPU untiles this upload; the prep only hashes the source
+    bool half_lut = false;
     // Window imports (BBHOST_IMPORT_WINDOWS=1): the tiled bytes copied here as
     // well, the GPU untile's source in place of an import of guest memory.
     std::uint8_t* src_copy = nullptr;
@@ -948,6 +952,16 @@ void run_prep(TexturePrep& p) {
         if (logs.fetch_add(1) < 8) host_log("texture: tiling mode %u not supported yet (%ux%u); uploading zeros", p.tiling, p.width, p.height);
         g_unsupported.fetch_add(1);
         std::memset(p.dst, 0, p.total_dst);
+    }
+    // A 3D upload is one tightly packed region. Keep the guest pitch and
+    // hashes at FP32 and compact only the untiled staging data in place.
+    if (p.half_lut) {
+        for (std::size_t i = 0; i < p.total_dst / sizeof(float); ++i) {
+            float value;
+            std::memcpy(&value, p.dst + i * sizeof(value), sizeof(value));
+            const _Float16 half = static_cast<_Float16>(value);
+            std::memcpy(p.dst + i * sizeof(half), &half, sizeof(half));
+        }
     }
     upload_hashes(p);
 }
@@ -1143,20 +1157,17 @@ const bool g_untile_vram = [] {
 std::atomic<std::uint64_t> g_untiled_vram{0}, g_untiled_vram_bytes{0};
 std::atomic<std::uint64_t> g_staged_src_pending{0};  // window imports: sources read through their import, a GPU write pending
 std::atomic<std::uint64_t> g_gpu_untiled{0}, g_gpu_untiled_bytes{0}, g_gpu_untile_declined{0};
+std::atomic<std::uint64_t> g_mirror_direct_untiled{0}, g_mirror_fetch_untiled{0};  // uploads untiled from the mirror (upload_surface)
 
-// The passes that untile `sf` on the GPU into `dst`, or false when a level
+// The passes that untile `sf` on the GPU into `dst`, reading level `l`'s tiled bytes at src + lv.src_off - skip, or false when a level
 // cannot be: thick or unknown tiling (and 3D surfaces), an element size the
 // shader does not copy, source bytes outside one imported mapping, or a
 // linear or 1D level whose elements would reach past its slice (the CPU makes
 // that surface zeros; it keeps those).
-bool gpu_untile_plan(const Surface& sf, VkDeviceAddress dst, std::vector<UntileGpuPass>& passes, VkDeviceAddress src_copy = 0) {
+bool gpu_untile_plan_at(const Surface& sf, VkDeviceAddress dst, VkDeviceAddress src, std::size_t skip,
+                        std::vector<UntileGpuPass>& passes) {
     if (sf.type == 10 || sf.thick || (sf.esize != 4 && sf.esize != 8 && sf.esize != 16) || (sf.base & 3)) return false;
-    // src_copy: the surface's bytes copied whole to device-local memory, the
-    // same layout from there (from its first level untiled: src_skip); else
-    // read in place through the import.
-    const VkDeviceAddress src = src_copy ? src_copy : guest_device_address(sf.base, sf.total_src);
     if (!src) return false;
-    const std::size_t skip = src_copy ? sf.src_skip : 0;
     const MacroMode mm = macro_mode_for(sf.esize);
     for (std::size_t l = sf.drop; l < sf.levels.size(); ++l) {
         const Surface::Level& lv = sf.levels[l];
@@ -1191,6 +1202,26 @@ bool gpu_untile_plan(const Surface& sf, VkDeviceAddress dst, std::vector<UntileG
     return !passes.empty();
 }
 
+// As before: src_copy is the surface's bytes copied whole to device-local memory, the same layout from there
+// (from its first level untiled: src_skip); else read in place through the import. The layout check comes first,
+// so a surface the GPU untile cannot take never imports its memory for nothing.
+bool gpu_untile_plan(const Surface& sf, VkDeviceAddress dst, std::vector<UntileGpuPass>& passes, VkDeviceAddress src_copy = 0) {
+    if (sf.type == 10 || sf.thick || (sf.esize != 4 && sf.esize != 8 && sf.esize != 16) || (sf.base & 3)) return false;
+    const VkDeviceAddress src = src_copy ? src_copy : guest_device_address(sf.base, sf.total_src);
+    return src && gpu_untile_plan_at(sf, dst, src, src_copy ? sf.src_skip : 0, passes);
+}
+
+// The mirror route's source addressing (upload_surface): mirror_read_locked (host/mirror_upload.h, under g.mu)
+// ensures the surface's tiled bytes readable CPU-owned in the mirror - resident as they are, or staged by the
+// shadow's upload command buffer - and says where. By device address only when the buffer is the sparse mirror
+// (the one buffer a Located can name that was made for addressing: base() adjusted by guest_lo(), plus the
+// offset; guest_lo() is 0 today); any other Located is fetched into scratch instead, never addressed blind -
+// vkGetBufferDeviceAddress on a buffer made without SHADER_DEVICE_ADDRESS is invalid.
+VkDeviceAddress mirror_address_of(const Located& loc) {
+    if (!loc.buffer || !::sparse_mirror::active() || loc.buffer != ::sparse_mirror::buffer()) return 0;
+    return ::sparse_mirror::base() + ::sparse_mirror::guest_lo() + loc.offset;
+}
+
 void check_stale_upload(const Surface& sf);
 
 std::atomic<std::uint64_t> g_unwatched_uploads{0};  // uploads of a GX resource's image, not write-watched (identity)
@@ -1223,6 +1254,7 @@ void static_changed(Surface& sf) {
 // record_upload_locked.
 struct UploadRecord {
     bool in_vram = false, on_gpu = false;
+    bool mirror_direct = false;  // on_gpu from the mirror by address into vram scratch: no fetch copy (upload_surface)
     Located vram_src;                  // in_vram: the tiled bytes (upload staging the prep fills, or the import)
     DevBuffer vram;                    // in_vram: the scratch span - the tiled copy, then the linear result
     VkDeviceSize vram_off = 0;
@@ -1271,6 +1303,14 @@ void record_upload_locked(Surface& sf, const UploadRecord& u, VkImageAspectFlags
             g.slots[g.slot].untile_checks.push_back(
                 {static_cast<const std::uint8_t*>(u.staging.map), static_cast<const std::uint8_t*>(u.cpu_copy.map), sf.total_dst, sf.base});
         }
+        if (u.mirror_direct) {
+            // The mirror's upload copies (the shadow upload submission, before this one) are read by the untile.
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(g_cmd(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0,
+                                 nullptr);
+        }
         // BBHOST_GPU_PROFILE: the untile and the copy as entries of their own.
         static const std::string untile_name = "tex-untile";
         profile_begin_locked(&untile_name);
@@ -1300,7 +1340,8 @@ void record_upload_locked(Surface& sf, const UploadRecord& u, VkImageAspectFlags
         const Surface::Level& lv = sf.levels[l];
         for (std::uint32_t sl = 0; sl < layers; ++sl) {
             VkBufferImageCopy r{};
-            r.bufferOffset = (u.in_vram ? u.vram_off + u.vram_src_span : u.staging_offset) + lv.dst_off + sl * lv.dst_slice_bytes;
+            r.bufferOffset = (u.mirror_direct ? u.vram_off : u.in_vram ? u.vram_off + u.vram_src_span : u.staging_offset) + lv.dst_off +
+                             sl * lv.dst_slice_bytes;
             r.imageSubresource = {aspect, l - sf.drop, sl, 1};
             r.imageExtent = {std::max(1u, sf.width >> l), (sf.type == 8 || sf.type == 12) ? 1u : std::max(1u, sf.height >> l),
                              sf.type == 10 ? std::max(1u, sf.depth >> l) : 1u};
@@ -1309,8 +1350,8 @@ void record_upload_locked(Surface& sf, const UploadRecord& u, VkImageAspectFlags
     }
     static const std::string upload_copy_name = "tex-upload-copy";
     profile_begin_locked(&upload_copy_name);
-    vkCmdCopyBufferToImage(g_cmd(), u.in_vram ? u.vram.buffer : u.staging.buffer, sf.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           static_cast<std::uint32_t>(regions.size()), regions.data());
+    vkCmdCopyBufferToImage(g_cmd(), u.in_vram || u.mirror_direct ? u.vram.buffer : u.staging.buffer, sf.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<std::uint32_t>(regions.size()), regions.data());
     profile_end_locked();
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1329,6 +1370,7 @@ std::shared_ptr<TexturePrep> new_prep(const Surface& sf, const std::uint8_t* src
     prep->levels = sf.levels;
     prep->slices = sf.slices;
     prep->esize = sf.esize;
+    prep->half_lut = sf.format == VK_FORMAT_R16G16B16A16_SFLOAT && sf.esize == 16;
     prep->width = sf.width;
     prep->height = sf.height;
     prep->tiling = sf.tiling;
@@ -1630,8 +1672,42 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
         uploaded(sf);
         return true;
     }
-    if (g_gpu_untile == 1 && g_untile_vram && !g_untile_check && sf.base != tex_probe_base() && untile_gpu_available_locked() &&
-        (staged_src || guest_device_address(sf.base, sf.total_src))) {
+    // From the mirror where it can (host/mirror_upload.h): the tiled bytes resident there, or staged into it by
+    // the shadow's upload command buffer ahead of this submission, untiled by address (the sparse mirror) or
+    // fetched into scratch - never through upload staging, and never through the prep pool's copy. Only
+    // CPU-owned bytes: a surface the GPU wrote, a GPU write still to land on its memory (a twin's copy-back among
+    // them) or a live GX home over it (its guest bytes stale) goes the old ways, and a render target's alias was
+    // seeded from its image above. The refresh gates decided this upload is needed; the mirror only changes
+    // where its bytes are read from, a refused read falls through untouched, and the prep below still hashes the
+    // guest memory as every route does.
+    Located mirror_loc;
+    bool in_mirror = false, mirror_direct = false;
+    if (::sparse_mirror::active() && g_gpu_untile == 1 && g_untile_vram && !g_untile_check &&
+        sf.base != tex_probe_base() && !sf.gpu_written &&
+        !gpu_writes_pending_locked(sf.base, sf.total_src) && !homes_meet_locked(sf.base, sf.total_src) &&
+        untile_gpu_available_locked()) {
+        std::vector<UntileGpuPass> probe;
+        if (gpu_untile_plan_at(sf, 256, 256, sf.src_skip, probe) &&
+            mirror_read_locked(sf.base + sf.src_skip, src_bytes, mirror_loc) && mirror_loc.buffer && mirror_loc.avail >= src_bytes) {
+            if (const VkDeviceAddress at = mirror_address_of(mirror_loc); at && acquire_scratch_locked(vram, sf.total_dst, vram_off) &&
+                gpu_untile_plan_at(sf, vram.address + vram_off, at, sf.src_skip, passes)) {
+                in_mirror = mirror_direct = true;
+                g_mirror_direct_untiled.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                passes.clear();
+                if (acquire_scratch_locked(vram, vram_src_span + sf.total_dst, vram_off) &&
+                    gpu_untile_plan(sf, vram.address + vram_off + vram_src_span, passes, vram.address + vram_off)) {
+                    in_mirror = in_vram = true;
+                    vram_src = mirror_loc;
+                    g_mirror_fetch_untiled.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    passes.clear();
+                }
+            }
+        }
+    }
+    if (!in_mirror && g_gpu_untile == 1 && g_untile_vram && !g_untile_check && sf.base != tex_probe_base() &&
+        untile_gpu_available_locked() && (staged_src || guest_device_address(sf.base, sf.total_src))) {
         if (staged_src) {
             vram_src = acquire_staging_locked(src_stage, src_bytes, src_stage_off) ? Located{src_stage.buffer, src_stage_off, src_bytes}
                                                                                    : Located{};
@@ -1643,16 +1719,16 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
             if (!in_vram) passes.clear();
         }
     }
-    if (!in_vram && !acquire_staging_locked(staging, sf.total_dst, staging_offset)) return false;
+    if (!in_vram && !mirror_direct && !acquire_staging_locked(staging, sf.total_dst, staging_offset)) return false;
     g_tex_staging_us.fetch_add(us_since(t_part), std::memory_order_relaxed);
     std::shared_ptr<TexturePrep> prep = new_prep(sf, src);
     prep->dst = static_cast<std::uint8_t*>(staging.map);  // null on the device-local route: the prep only hashes
-    if (in_vram && staged_src) prep->src_copy = static_cast<std::uint8_t*>(src_stage.map);  // (the map is the placement's own)
+    if (in_vram && staged_src && !in_mirror) prep->src_copy = static_cast<std::uint8_t*>(src_stage.map);  // (the map is the placement's own)
     // On the GPU where it can: the prep only hashes the source, off this
     // thread, and nothing waits for it before the submission - unless it
     // also copies the source into staging (window imports).
-    const bool on_gpu = in_vram || (!staged_src && g_gpu_untile && !g_untile_check && sf.base != tex_probe_base() &&
-                                    untile_gpu_available_locked() && gpu_untile_plan(sf, staging.address + staging_offset, passes));
+    const bool on_gpu = in_mirror || in_vram || (!staged_src && g_gpu_untile && !g_untile_check && sf.base != tex_probe_base() &&
+                                                untile_gpu_available_locked() && gpu_untile_plan(sf, staging.address + staging_offset, passes));
     if (g_gpu_untile && !on_gpu) g_gpu_untile_declined.fetch_add(1, std::memory_order_relaxed);
     DevBuffer cpu_copy;  // BBHOST_GPU_UNTILE=2: the CPU's untile of the same upload, compared later
     if (on_gpu && g_gpu_untile == 2) {
@@ -1694,6 +1770,7 @@ bool upload_surface(Surface& sf, VkImageAspectFlags aspect, bool first, bool def
     UploadRecord u;
     u.in_vram = in_vram;
     u.on_gpu = on_gpu;
+    u.mirror_direct = mirror_direct;
     u.vram_src = vram_src;
     u.vram = vram;
     u.vram_off = vram_off;
@@ -3419,7 +3496,20 @@ VkImageView texture_view_uncached(const std::uint32_t* w, bool storage, bool& di
         dim = 1;
         arrayed = true;
     }
-    const FormatInfo fi = image_format(dfmt, nfmt);
+    FormatInfo fi = image_format(dfmt, nfmt);
+    if (grading_table(w) && !base_level && !last_level) {
+        // Both the formatless compute store and the filtered read use this
+        // image. The guest resource still occupies 16 bytes per texel.
+        static const bool half_lut = [] {
+            const char* e = std::getenv("BBHOST_GRADING_FP16");
+            VkFormatProperties props{};
+            vkGetPhysicalDeviceFormatProperties(g.phys, VK_FORMAT_R16G16B16A16_SFLOAT, &props);
+            constexpr auto need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            return !(e && *e == '0') && (props.optimalTilingFeatures & need) == need;
+        }();
+        if (half_lut) fi.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    }
     bool cube = false;
     // view_type(13) sets arrayed=true and would undo the flatten: that is
     // a040875f "want dim 1, got dim 1 array" on a type-13 T# whose LAST_ARRAY
@@ -4574,9 +4664,9 @@ VkSampler sampler_anisotropic(VkSampler base, int level) {
 }
 
 namespace {
-// sampler_nearest and sampler_linear: `base` with its texel filter changed,
+// Sampler variants: `base` with its texel filter changed,
 // each its own memo and map (a template's statics are per instance).
-template <bool kLinear>
+template <bool kLinear, bool kEffect = false>
 VkSampler sampler_filtered(VkSampler base) {
     if (!base) return base;
     // The answer for this thread's last few, in front of the map (samplers
@@ -4601,19 +4691,18 @@ VkSampler sampler_filtered(VkSampler base) {
         // would take the hardware's four-sample blend away.
         if (rec != g_sampler_records.end() && !rec->second.compareEnable) {
             const VkSamplerCreateInfo& was = rec->second;
-            const bool change = kLinear ? was.magFilter != VK_FILTER_LINEAR || was.minFilter != VK_FILTER_LINEAR
-                                        : was.magFilter != VK_FILTER_NEAREST || was.minFilter != VK_FILTER_NEAREST ||
-                                              was.mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST || was.anisotropyEnable;
-            if (change) {
-                VkSamplerCreateInfo sci = was;
-                if (kLinear) {
-                    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;  // the mip mode and anisotropy as they were
-                } else {
-                    sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
-                    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-                    sci.anisotropyEnable = VK_FALSE;
-                    sci.maxAnisotropy = 1.0f;
-                }
+            VkSamplerCreateInfo sci = was;
+            if (kLinear) sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+            else if (!kEffect) {
+                sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
+                sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            }
+            if (!kLinear || kEffect) {
+                sci.anisotropyEnable = VK_FALSE;
+                sci.maxAnisotropy = 1.0f;
+            }
+            if (sci.magFilter != was.magFilter || sci.minFilter != was.minFilter || sci.mipmapMode != was.mipmapMode ||
+                sci.anisotropyEnable != was.anisotropyEnable) {
                 if (vkCreateSampler(g.device, &sci, nullptr, &out) == VK_SUCCESS)
                     g_sampler_records[out] = sci;
                 else
@@ -4631,6 +4720,51 @@ VkSampler sampler_filtered(VkSampler base) {
 
 VkSampler sampler_nearest(VkSampler base) { return sampler_filtered<false>(base); }
 VkSampler sampler_linear(VkSampler base) { return sampler_filtered<true>(base); }
+VkSampler sampler_effect(VkSampler base, bool sprite) {
+    return sprite ? sampler_filtered<true, true>(base) : sampler_filtered<false, true>(base);
+}
+
+VkSampler sampler_minmax(VkSampler base, bool min_mode) {
+    if (!base || !g.has_sampler_minmax) return base;
+    struct Memo {
+        VkSampler base = VK_NULL_HANDLE, out = VK_NULL_HANDLE;
+        bool min_mode = false;
+    };
+    static thread_local Memo memo[32];
+    Memo& m = memo[((reinterpret_cast<std::uintptr_t>(base) >> 4) ^ static_cast<std::uintptr_t>(min_mode)) & 31];
+    if (m.base == base && m.min_mode == min_mode) return m.out;
+    static std::map<std::pair<VkSampler, bool>, VkSampler> made;
+    const auto key = std::make_pair(base, min_mode);
+    VkSampler out = base;
+    if (const auto it = made.find(key); it != made.end()) {
+        out = it->second;
+    } else {
+        if (run_part_stop(kRunStopImages)) return VK_NULL_HANDLE;
+        const auto rec = g_sampler_records.find(base);
+        if (rec != g_sampler_records.end() && !rec->second.compareEnable) {
+            VkSamplerCreateInfo sci = rec->second;
+            VkSamplerReductionModeCreateInfo rci{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
+            rci.reductionMode = min_mode ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
+            sci.pNext = &rci;
+            sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+            sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sci.anisotropyEnable = VK_FALSE;
+            sci.maxAnisotropy = 1.0f;
+            if (vkCreateSampler(g.device, &sci, nullptr, &out) == VK_SUCCESS) {
+                sci.pNext = nullptr;
+                g_sampler_records[out] = sci;
+            } else {
+                out = base;
+            }
+        }
+        cache_rw::Write cw(cache_rw::kSamplers);
+        made[key] = out;
+    }
+    m.base = base;
+    m.out = out;
+    m.min_mode = min_mode;
+    return out;
+}
 
 // Stage 4b.1a's reader path (under cache_rw's shared lock): the sampler made
 // for these words, null when it is not made yet.
@@ -6418,6 +6552,7 @@ void textures_retired(int slot) {
                                 sf.tiling, sf.width_e, sf.height_e, sf.pitch_e, sf.esize);
             }
             if (ok) {
+                mirror_written_locked(sf.base, sf.total_src, false);  // the guest bytes changed under the mirror
                 settle_prep(sf, prep_census::kSettleWriteback);
                 sf.content_hash = content_hash_of(sf.base, sf.total_src);
                 sf.exact_hash = content_hash_of(sf.base, sf.total_src, true);
@@ -7268,10 +7403,13 @@ void textures_report() {
              static_cast<unsigned long long>(g_prep_wait_us.load() / 1000), static_cast<unsigned long long>(g_prep_inline.load()));
     if (g_gpu_untile) {
         host_log("texture: untiled on the GPU (BBHOST_GPU_UNTILE=%d): %llu uploads (%llu MiB), %llu left to the CPU, %llu (%llu MiB) "
-                 "through device-local scratch (BBHOST_UNTILE_VRAM); %s",
+                 "through device-local scratch (BBHOST_UNTILE_VRAM); %llu untiled from the mirror by address, %llu fetched from it "
+                 "through scratch; %s",
                  g_gpu_untile, static_cast<unsigned long long>(g_gpu_untiled.load()), static_cast<unsigned long long>(g_gpu_untiled_bytes.load() >> 20),
                  static_cast<unsigned long long>(g_gpu_untile_declined.load()), static_cast<unsigned long long>(g_untiled_vram.load()),
-                 static_cast<unsigned long long>(g_untiled_vram_bytes.load() >> 20), untile_gpu_report().c_str());
+                 static_cast<unsigned long long>(g_untiled_vram_bytes.load() >> 20),
+                 static_cast<unsigned long long>(g_mirror_direct_untiled.load()), static_cast<unsigned long long>(g_mirror_fetch_untiled.load()),
+                 untile_gpu_report().c_str());
     }
     if (!imports_whole()) {
         host_log("texture: window imports: tiled sources copied through upload staging, but %llu with a GPU write still to land on "

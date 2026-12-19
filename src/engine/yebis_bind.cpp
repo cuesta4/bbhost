@@ -446,6 +446,20 @@ bool add_copy(Work& work, std::uint64_t dst, const void* src, std::uint32_t byte
     return true;
 }
 
+// See the following token's ring contents without publishing its writes early.
+bool peek(const Work& work, std::uint64_t va, void* out, std::uint32_t bytes) {
+    if (!hle_kernel_va_mapped(va, bytes)) return false;
+    std::memcpy(out, reinterpret_cast<const void*>(va), bytes);
+    for (int i = 0; i < work.n; ++i) {
+        const auto& c = work.copies[i];
+        const auto lo = std::max(va, c.dst), hi = std::min(va + bytes, c.dst + c.bytes);
+        if (lo >= hi) continue;
+        if (!g_arena || g_arena_seq.load(std::memory_order_relaxed) - c.seq >= kArenaBytes) return false;
+        std::memcpy(static_cast<std::uint8_t*>(out) + (lo - va), g_arena + c.at + (lo - c.dst), hi - lo);
+    }
+    return true;
+}
+
 void run(const Work& work) {
     const std::uint64_t now = g_arena_seq.load(std::memory_order_relaxed);
     for (int i = 0; i < work.n; ++i) {

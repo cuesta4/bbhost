@@ -1328,6 +1328,14 @@ public:
             vkCmdBeginRendering(cmd, &ri);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ro.pipeline);
             const bool set4 = ro.native || ro.ls_set4;
+            const auto& translation = json::member(m, "translate");
+            for (int st = 0; st < 2; ++st) {
+                const auto* push = translation.find(st ? "ps_user_push" : "vs_user_push");
+                if (!push || !push->boolean) continue;
+                const auto* params = static_cast<const gcn::StageParams*>(stages_[st].params.map);
+                vkCmdPushConstants(cmd, set4 ? native_layout_ : layout_, st ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT,
+                                   st ? gcn::kUserPushOffsetPixel : gcn::kUserPushOffsetVertex, gcn::kUserPushBytes, params->user_sgpr);
+            }
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, set4 ? native_layout_ : layout_, 0, 3, sets, 0, nullptr);
             if (set4) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, native_layout_, kNativeSet, 1, &sets[3], 0, nullptr);
             if (ro.library) {  // the state bbhost sets per draw for a pipeline linked from libraries
@@ -1590,6 +1598,10 @@ private:
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         plci.setLayoutCount = 3;
         plci.pSetLayouts = three;
+        const VkPushConstantRange ranges[] = {{VK_SHADER_STAGE_VERTEX_BIT, gcn::kUserPushOffsetVertex, gcn::kUserPushBytes},
+                                              {VK_SHADER_STAGE_FRAGMENT_BIT, gcn::kUserPushOffsetPixel, gcn::kUserPushBytes}};
+        plci.pushConstantRangeCount = 2;
+        plci.pPushConstantRanges = ranges;
         check(vkCreatePipelineLayout(dev_.device, &plci, nullptr, &layout_), "vkCreatePipelineLayout");
         // --native: the LS's and hull's own set (gcnlift --native, render.cpp
         // kTessNativeSet): their params at 0 and 1, buffers from 16 and 32;
@@ -2303,6 +2315,9 @@ public:
             mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         }
+        const auto* push = json::member(cap_.m, "translate").find("user_push");
+        if (push && push->boolean)
+            vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, gcn::kUserPushOffsetCompute, gcn::kUserPushBytes, params_host_.user_sgpr);
         vkCmdDispatch(cmd, groups_[0], groups_[1], groups_[2]);
         if (!ctr_out_.empty()) {
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2565,6 +2580,9 @@ private:
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         plci.setLayoutCount = 1;
         plci.pSetLayouts = &set_layout_;
+        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, gcn::kUserPushOffsetCompute, gcn::kUserPushBytes};
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &range;
         check(vkCreatePipelineLayout(dev_.device, &plci, nullptr, &layout_), "vkCreatePipelineLayout");
         // Two sets: A's, and the variant's when it binds storage buffers (--cs-buffers).
         const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},

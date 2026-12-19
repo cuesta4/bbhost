@@ -245,9 +245,9 @@ void host_mouse_describe(char* out, std::size_t n);
 // picks it up when it comes up. V-Sync off rebuilds the swapchain on the next
 // present with whichever no-wait mode the surface supports.
 // Window mode: 0 windowed, 1 borderless (fullscreen at the desktop's own
-// resolution, no mode switch), 2 fullscreen (exclusive: the display switched
+// resolution, no mode switch), 2 fullscreen, 3 Vulkan exclusive (Windows). Both switch
 // to the mode nearest width x height - the resolution - at the desktop's
-// refresh rate). A width and height of 0 keep the last ones.
+// refresh rate. A width and height of 0 keep the last ones.
 void host_window_set_mode(int mode, int width = 0, int height = 0);
 // Stay borderless (Windows) makes Borderless's swapchain tell the
 // driver it may not take the window as exclusive fullscreen; a change of it,
@@ -262,7 +262,8 @@ void host_window_recreate_swapchain();
 // PadInput): a button down, or a trigger pulled past a quarter; -1 otherwise.
 int host_pad_input_of_event(const union SDL_Event& e);
 #endif
-void host_window_set_vsync(bool on);
+enum class VSyncMode { Off, On, Variable, Mailbox, Relaxed };  // kHostVsyncLabels order
+void host_window_set_vsync(VSyncMode mode);
 // The presented image's size in pixels (the swapchain: the window, or the
 // display in fullscreen); false before there is one (headless). Any thread.
 bool host_window_pixels(int* w, int* h);
@@ -296,6 +297,9 @@ float host_display_refresh_hz();
 // rate says, with V-Sync on (Windows): it refreshes when frames arrive
 // (FreeSync, G-Sync, VRR). Stays true for the run.
 bool host_display_vrr_seen();
+// Each clock consumes a display phase correction at most once.
+std::int64_t host_limiter_shift_us();
+std::int64_t host_tick_shift_us();
 // The steady-clock time, in nanoseconds, at which the presenting thread last
 // finished a present, and a counter of finished presents. With V-Sync on the
 // present returns on the display's own vblank, which is the phase the flip

@@ -67,6 +67,14 @@ bool write_watch_arm_locked(std::uint64_t va, std::size_t len, WriteWatch& w);
 // clean answer. Asking again gives the same answer until `w` is re-armed.
 std::uint32_t write_watch_dirty(std::uint64_t va, std::size_t len, WriteWatch& w);
 
+// Makes [va, va+len)'s watched pages writable again and clears `w` (keeping
+// its owner), for the watcher that no longer wants the watch - a range
+// dropped, a page gone dynamic. The pages count as written (the release
+// path's stamp), so watches sharing them see them dirty once instead of
+// going silently stale over pages that are writable now. `va` is a view the
+// watch was armed on (the CPU view or the GPU alias).
+void write_watch_disarm(std::uint64_t va, std::size_t len, WriteWatch& w);
+
 // The SIGSEGV handler's first question: whether a fault at `addr` was a write
 // to a watched page. If so the page is writable again, the write recorded,
 // and the faulting instruction can simply be retried. Touches no lock and no
@@ -124,7 +132,7 @@ void write_watch_forget(std::uint64_t va, std::size_t len);
 void write_watch_describe(std::uint64_t va, std::size_t len, const WriteWatch& w, char* out, std::size_t cap);
 
 struct WriteWatchStats {
-    std::uint64_t arms = 0, faults = 0, releases = 0, forgets = 0, refused = 0;
+    std::uint64_t arms = 0, faults = 0, releases = 0, forgets = 0, refused = 0, disarms = 0;
     std::uint64_t ahead_pages = 0;  // pages a fault released past its own (a streaming writer's)
     // By the owners that armed the page ([kWatchOwnerTexture], [kWatchOwnerMirror],
     // [3] both, [0] none recorded): faults, pages a release made writable, arms.

@@ -952,7 +952,6 @@ Bytes build_option_movie(const Bytes& src) {
     section("PCCamera", 121020, 388, 4, 0, {"Item_4_0", "Item_5_0"});
     section("PCDeck", 123020, 389, 2, 0, {"Item_2_0", "Item_3_0", "Item_4_0", "Item_5_0"});
     section("PCEnhance", 124020, 390, 6, 0, {});
-    // On Windows seven rows - the donor's six, one added - the label below them; elsewhere the donor's six.
     section("PCUpscale", 125020, 391, kPcUpscaleSlots, kPcUpscaleSlots - 6, {});
     // A plugin's menu pages (engine/plugin_dialog.h): eight rows and no Defaults
     // label, as Key Bindings; and the same at the bottom right, smaller, with the

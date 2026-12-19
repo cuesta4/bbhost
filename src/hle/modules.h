@@ -362,7 +362,18 @@ struct GpuDispatchWriters {
 void hle_gx_dispatch_check(const GpuDispatch& regs, const GpuDispatchWriters* writers, std::uint32_t user_reads);
 void hle_gx_scaleform_check(std::uint32_t count, std::uint64_t index_va, std::uint32_t index_type, std::uint32_t instances,
                             std::uint32_t prim, const std::uint32_t* sh, const std::uint32_t* ctx);
-void hle_gx_copy_token(std::uint64_t id);
+void hle_gx_copy_token(std::uint64_t id, bool consumed = false);
+namespace yebis_bind { struct Work; }
+bool hle_gx_peek_yebis(std::uint64_t id, GpuDrawInputs& in, yebis_bind::Work& work);
+std::uint64_t hle_gnm_next_yebis();
+void hle_gnm_consume_yebis(std::uint64_t id);
+
+struct GnmGrading {
+    std::uint64_t copy = 0, draw = 0, fill = 0;
+};
+bool hle_gnm_peek_grading(GnmGrading& pair);
+void hle_gnm_consume_grading(const GnmGrading& pair);
+bool hle_gx_grading_copy(const GnmGrading& pair, std::uint64_t src, std::uint64_t dst, std::uint64_t bytes, std::uint64_t lut);
 // BBHOST_GX_NATIVE_YEBIS: YEBIS draws through its own D3D11-shaped
 // context (0x15fbc40), whose commit (0x15f9720) sets every stage's shader and
 // resources on each draw - 392 dwords a draw, 21% of the ring from 3% of the

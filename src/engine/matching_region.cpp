@@ -25,7 +25,7 @@ constexpr Site kSites[] = {
 }  // namespace
 
 void matching_region_install(ElfImage* image) {
-    if (!image || image->sha256 != kEboot109Sha256) return;
+    if (!image || !image->known_109) return;
     if (const char* e = std::getenv("BBHOST_MATCHING_REGION"); e && std::strcmp(e, "game") == 0) {
         host_log("network: Matching Regions starts where the game has it (BBHOST_MATCHING_REGION=game)");
         return;

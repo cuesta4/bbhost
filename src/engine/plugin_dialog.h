@@ -15,7 +15,7 @@
 // is a game choice row whose label, value and line help are the host's own
 // text, worked by the host: Left and Right step it (held, they repeat), Cross
 // presses it.
-// A page of more rows than the section's eight scrolls by the host moving its
+// A page of more than seven rows scrolls by the host moving its
 // rows under them. Opening, closing and every page change go through the
 // menu flow's own calls (sub_1fb4c70 makes the screen, sub_1fb27a0 pushes it,
 // +0xb12 asks it to close) from the frame-time hook - no code of the game's
@@ -98,6 +98,9 @@ void list_update(void* comp, bool focused);
 // The System list being built: its Plugins row, while any plugin has a
 // named menu (engine/option_menu.cpp, just before its Exit Game).
 void system_row(void* builder);
+bool pc_rows(void* builder);
+std::uint8_t* pc_dialog();
+void pc_modal(bool open);
 // A click on row `index` of `list` is a press (engine/menu_pointer.cpp asks):
 // our page's buttons, text rows and the Plugins list's menus, wherever on the
 // row it lands - not a step, as on the rows Left and Right change.

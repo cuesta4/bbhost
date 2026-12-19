@@ -107,7 +107,7 @@ bool toggle_row(const char* label, const char* sub, bool* v, const char* tip = n
 // `tips`, when given, holds a bubble for each choice (null for none), shown
 // while that choice is hovered; `note` goes under each.
 bool segmented(const char* id, int* v, const char* const* labels, int n, float width, const char* const* tips = nullptr,
-               const char* note = nullptr);
+               const char* note = nullptr, bool navigation = false);
 // A dropdown with a slim chevron, as wide as SetNextItemWidth says. True when changed.
 // `tips`, when given, holds a bubble for each item (null for none), shown while
 // the item is hovered in the open list.

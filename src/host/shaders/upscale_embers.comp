@@ -5,16 +5,26 @@
 // After it, where the game's own scene has a bright dot the upscaler's picture
 // lost, and the game drew it into its glow, the scene's colour goes back into
 // this frame's picture. The upscaler's history keeps its own: no trail.
-//   c = the upscaler's picture at p, s = the scene at p (its render pixels
-//   bilinear), tm = Rec. 709 luma of x / (1 + max(x)).
-//   tm(s) - tm(c) <= 0.02: c. Else m = the brightest tm in c's 3x3,
-//   n = smoothstep(0.02, 0.12, tm(s) - m), g = tm(glow) at the nearest render
-//   pixel: mix(c, s, n * clamp(g * 10, 0, 1)).
+//   scene and glow carry this frame's viewport jitter, so r = (p + 0.5) *
+//   in_size / out_size + jitter maps output pixel p onto the exact render
+//   sample. Checking glow first skips non-emissive pixels. Interpolating tm()
+//   per texel prevents a small bilinear weight on an HDR bright surface from
+//   bleeding across a dark edge. The picture max radius scales with
+//   ceil(out / in) to cover the full render-texel footprint, and requiring
+//   ts > 2.2 * m avoids overwriting already-resolved bright edges (such as
+//   stained-glass windows) while still restoring genuinely dropped embers.
+//   Finally, testing projective inverse depth (1/d, affine across any planar
+//   surface) at g against its four opposite neighbor pairs rejects far emissive
+//   surfaces (windows, sky) peeking through subpixel cracks behind closer
+//   foreground geometry — including shallow window tracery, mullions, and far
+//   beams — while preserving embers floating over sloped walls and floors.
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(push_constant) uniform Constants {
-    uvec4 size;  // x, y: the picture's (output) size; z, w: the scene's (render) size
+    uvec4 size;       // x, y: the picture's (output) size; z, w: the scene's (render) size
+    vec2 jitter;      // this frame's viewport jitter in render pixels (render = unjittered + jitter)
+    vec2 depth_proj;  // x: A, y: r2w (linear view dist = r2w / (raw - A); y == 0 disables depth test)
 };
 
 layout(set = 0, binding = 0) uniform texture2D picture;
@@ -22,6 +32,7 @@ layout(set = 0, binding = 1) uniform texture2D scene;
 layout(set = 0, binding = 2) uniform texture2D glow;
 layout(set = 0, binding = 3) uniform sampler unused;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst;
+layout(set = 0, binding = 5) uniform texture2D depth_tex;
 
 float tm(vec3 x) {
     x = clamp(x, vec3(0.0), vec3(65504.0));
@@ -31,27 +42,56 @@ float tm(vec3 x) {
 
 vec4 at(texture2D t, ivec2 p, ivec2 lim) { return texelFetch(sampler2D(t, unused), clamp(p, ivec2(0), lim), 0); }
 
+float inv_dist(ivec2 p, ivec2 lim, float inv_r2w) {
+    const float v = (at(depth_tex, p, lim).r - depth_proj.x) * inv_r2w;
+    return v > 1e-5 ? v : 0.0;
+}
+
 void main() {
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(size.x) || p.y >= int(size.y)) return;
     const ivec2 out_lim = ivec2(size.xy) - 1, in_lim = ivec2(size.zw) - 1;
     vec4 c = at(picture, p, out_lim);
-    // The scene's four render pixels around p's centre, bilinear.
-    const vec2 q = (vec2(p) + 0.5) * vec2(size.zw) / vec2(size.xy) - 0.5;
-    const ivec2 q0 = ivec2(floor(q));
-    const vec2 f = q - vec2(q0);
-    const vec3 s = mix(mix(at(scene, q0, in_lim).rgb, at(scene, q0 + ivec2(1, 0), in_lim).rgb, f.x),
-                       mix(at(scene, q0 + ivec2(0, 1), in_lim).rgb, at(scene, q0 + ivec2(1, 1), in_lim).rgb, f.x), f.y);
-    const float ts = tm(s);
-    if (ts - tm(c.rgb) > 0.02) {
-        float m = 0.0;
-        for (int y = -1; y <= 1; ++y)
-            for (int x = -1; x <= 1; ++x) m = max(m, tm(at(picture, p + ivec2(x, y), out_lim).rgb));
-        const float n = smoothstep(0.02, 0.12, ts - m);
-        if (n > 0.0) {
-            const ivec2 g = clamp(ivec2((vec2(p) + 0.5) * vec2(size.zw) / vec2(size.xy)), ivec2(0), in_lim);
-            const float k = n * clamp(tm(at(glow, g, in_lim).rgb) * 10.0, 0.0, 1.0);
-            c.rgb = mix(c.rgb, max(s, vec3(0.0)), k);
+    const vec2 r = (vec2(p) + 0.5) * vec2(size.zw) / vec2(size.xy) + jitter;
+    const ivec2 g = clamp(ivec2(floor(r)), ivec2(0), in_lim);
+    const float gw = clamp(tm(at(glow, g, in_lim).rgb) * 10.0, 0.0, 1.0);
+    if (gw > 0.0) {
+        const vec2 q = r - 0.5;
+        const ivec2 q0 = ivec2(floor(q));
+        const vec2 f = q - vec2(q0);
+        const vec3 c00 = max(at(scene, q0, in_lim).rgb, vec3(0.0));
+        const vec3 c10 = max(at(scene, q0 + ivec2(1, 0), in_lim).rgb, vec3(0.0));
+        const vec3 c01 = max(at(scene, q0 + ivec2(0, 1), in_lim).rgb, vec3(0.0));
+        const vec3 c11 = max(at(scene, q0 + ivec2(1, 1), in_lim).rgb, vec3(0.0));
+        const float ts = mix(mix(tm(c00), tm(c10), f.x), mix(tm(c01), tm(c11), f.x), f.y);
+        const float tc = tm(c.rgb);
+        if (ts > 2.2 * tc + 0.02) {
+            const int rad = clamp(int(ceil(max(float(size.x) / float(size.z), float(size.y) / float(size.w)))), 1, 3);
+            float m = tc;
+            for (int y = -rad; y <= rad && ts > 2.2 * m + 0.02; ++y)
+                for (int x = -rad; x <= rad; ++x) m = max(m, tm(at(picture, p + ivec2(x, y), out_lim).rgb));
+            float n = smoothstep(0.02, 0.12, ts - 2.2 * m);
+            if (n > 0.0 && depth_proj.y != 0.0) {
+                const float inv_r2w = 1.0 / depth_proj.y;
+                const float ic = inv_dist(g, in_lim, inv_r2w);
+                const ivec2 axes[4] = ivec2[4](ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(1, -1));
+                for (int i = 0; i < 4; ++i) {
+                    const float ia = inv_dist(g - axes[i], in_lim, inv_r2w);
+                    const float ib = inv_dist(g + axes[i], in_lim, inv_r2w);
+                    const float near_i = max(ia, ib);
+                    const float step = near_i - ic;
+                    const float slope = max(ic - min(ia, ib), 0.0);
+                    if (step > ic * 0.08 + 0.15 * ic * near_i ||
+                        (step > 2.0 * slope + 1e-6 && step > ic * 0.002 + 0.015 * ic * near_i)) {
+                        n = 0.0;
+                        break;
+                    }
+                }
+            }
+            if (n > 0.0) {
+                const vec3 s = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+                c.rgb = mix(c.rgb, s, n * gw);
+            }
         }
     }
     imageStore(dst, p, c);

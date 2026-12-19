@@ -7080,6 +7080,17 @@ std::string hle_gx_source_window() {
 thread_local GpuDrawInputs t_yebis_built{};
 thread_local bool t_yebis_have = false;
 
+bool hle_gx_peek_yebis(std::uint64_t id, GpuDrawInputs& in, yebis_bind::Work& work) {
+    if (g_native_yebis != 5 || yebis_bind::mode() != 1) return false;
+    std::lock_guard<std::mutex> lk(g_yebis_mu);
+    const auto d = g_yebis_draws.find(id);
+    const auto b = g_yebis_inputs.find(id);
+    if (d == g_yebis_draws.end() || d->second.index_count != 3 || b == g_yebis_inputs.end() || !b->second.complete) return false;
+    in = b->second;
+    if (const auto i = g_yebis_work.find(id); i != g_yebis_work.end()) work = i->second;
+    return true;
+}
+
 // With the flip on, the CP draws at the token: the method wrote no draw packet.
 const GpuDrawInputs* hle_gx_yebis_token_draw(std::uint64_t id, GxYebisDraw* out) {
     if (g_native_yebis != 5) return nullptr;
@@ -7270,7 +7281,24 @@ void hle_gx_fill_token(std::uint64_t id, const std::uint32_t* ctx) {
     }
 }
 
-void hle_gx_copy_token(std::uint64_t id) {
+bool hle_gx_grading_copy(const GnmGrading& pair, std::uint64_t src, std::uint64_t dst, std::uint64_t bytes, std::uint64_t lut) {
+    if (pair.fill) {
+        std::lock_guard<std::mutex> lk(g_fills_mu);
+        const auto it = g_fills.find(pair.fill);
+        if (it == g_fills.end()) return false;
+        for (const GuestFill& f : it->second) {
+            const auto overlaps = [&](std::uint64_t base, std::uint64_t size) { return f.va < base + size && base < f.va + f.bytes; };
+            if (overlaps(src, bytes) || overlaps(dst, bytes) || overlaps(lut, 65536)) return false;
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_copies_mu);
+    const auto it = g_copies.find(pair.copy);
+    if (it == g_copies.end() || it->second.size() != 1) return false;
+    const GuestCopy& c = it->second.front();
+    return !c.back && src != dst && c.src == src && c.dst == dst && c.bytes >= bytes;
+}
+
+void hle_gx_copy_token(std::uint64_t id, bool consumed) {
     std::vector<GuestCopy> copies;
     {
         std::lock_guard<std::mutex> lk(g_copies_mu);
@@ -7282,6 +7310,7 @@ void hle_gx_copy_token(std::uint64_t id) {
         copies = std::move(it->second);
         g_copies.erase(it);
     }
+    if (consumed) return;
     // BBHOST_COPY_TRACE=<flip>: each token of that flip and the next, with the
     // draw it falls before (BBHOST_DUMP_DRAWS lists the draws), for G9.
     static const long trace_flip = [] {
@@ -7447,6 +7476,7 @@ const GpuDrawInputs* hle_gx_scaleform_token(std::uint64_t id) {
     }
     static thread_local GpuDrawInputs t_sf_in;
     t_sf_in = d.in;
+    t_sf_in.scaleform_ui = d.hal != 0;
     static const bool glitch = [] {
         const char* e = std::getenv("BBHOST_GLITCH");
         return e && e[0] == '1';

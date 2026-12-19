@@ -4,8 +4,7 @@
 # manifests it applies (patches/, looked for next to the binary), the plugin
 # header, the example config, DXC's release library for the HLSL shader path
 # with its licences (tools/fetch_dxc.sh), FSR 3 - bbhost's FidelityFX library
-# built beside the binary, with AMD's licence - and DLSS - the NGX bridge built
-# beside the binary and NVIDIA's DLSS runtime (tools/fetch_ngx.sh), each with
+# built beside the binary, with AMD's licence - and DLSS - NVIDIA's DLSS runtime (tools/fetch_ngx.sh), each with
 # its licence - a README with what the machine must
 # have, a launcher that keeps a log file, and the empty data/, logs/ and
 # build/ (frame dumps) the run writes into: the release's Linux bundle. Nothing in it picks
@@ -45,14 +44,7 @@ cp bbhost.example.toml "$dir/bbhost.example.toml"
 # The HLSL path's compiler beside the binary, where bbhost looks first.
 tools/fetch_dxc.sh linux "$dir"
 dxc_tag=$(cat third_party/dxc/VERSION)
-# DLSS on an NVIDIA RTX card: bbhost's NGX bridge (MIT; it holds NVIDIA's NGX
-# SDK library), which bbhost loads from beside itself (host/upscaler.cpp), and
-# NVIDIA's DLSS runtime, pinned and unmodified (tools/fetch_ngx.sh), each with
-# its licence - never bbhost's GPL. A build without the bridge (BBHOST_NGX=OFF,
-# or NVIDIA's SDK not fetched) packs neither; BBHOST_PACKAGE_DLSS=0 leaves them
-# out of one that has it. tools/check_release_bundle.sh fails a release without
-# them, and tools/package_steamdeck.sh takes them out of the Steam Deck's kit
-# (an AMD GPU).
+# The driver provides NGX. Only the DLSS feature runtime ships with bbhost.
 # FSR 3 on any GPU: bbhost's build of AMD's FidelityFX library (src/ffx_vk:
 # AMD's MIT source, tools/fetch_fidelityfx.sh), which bbhost loads from beside
 # itself (host/upscaler_ffx.cpp), without its DWARF, with AMD's licence and
@@ -70,13 +62,8 @@ if [ "${BBHOST_PACKAGE_FSR:-1}" != 0 ] && [ -f "$ffx" ]; then
     fsr=1
 fi
 ffx_tag=$(tools/fetch_fidelityfx.sh --tag)
-bridge=$(dirname "$bin")/libbbhost_ngx_bridge.so
 dlss=0
-if [ "${BBHOST_PACKAGE_DLSS:-1}" != 0 ] && [ -f "$bridge" ]; then
-    cp "$bridge" "$dir/libbbhost_ngx_bridge.so"
-    mkdir -p "$dir/licenses/ngx_bridge" "$dir/licenses/upscaler_bridge"
-    cp src/ngx_bridge/LICENSE "$dir/licenses/ngx_bridge/LICENSE"
-    cp third_party/upscaler_bridge/LICENSE.txt "$dir/licenses/upscaler_bridge/LICENSE.txt"
+if [ "${BBHOST_PACKAGE_DLSS:-1}" != 0 ]; then
     tools/fetch_ngx.sh runtime "$dir"
     dlss=1
 fi
@@ -150,10 +137,6 @@ if [ "$fsr" = 1 ] || [ "$dlss" = 1 ]; then
       (https://github.com/NVIDIA/DLSS), unmodified, for NVIDIA RTX graphics
       cards only; licence in licenses/dlss. bbhost is not sponsored or
       endorsed by NVIDIA.
-    - libbbhost_ngx_bridge.so: bbhost's NGX bridge (MIT licence, in
-      licenses/ngx_bridge), which bbhost calls DLSS through; it contains
-      NVIDIA's NGX SDK library, under NVIDIA's licence too. It implements the
-      Upscaler Bridge API by Numity1504 (MIT, licenses/upscaler_bridge).
 
 "
     fi
@@ -306,7 +289,7 @@ stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
 cp -r "$dir" "$stage/"
 find "$stage" -type d -exec chmod 755 {} + && find "$stage" -type f -exec chmod 644 {} +
 chmod 755 "$stage/$name/bbhost" "$stage/$name/run-bbhost.sh"
-[ "$dlss" = 0 ] || chmod 755 "$stage/$name/libbbhost_ngx_bridge.so" "$stage/$name/$dlss_runtime"
+[ "$dlss" = 0 ] || chmod 755 "$stage/$name/$dlss_runtime"
 [ "$fsr" = 0 ] || chmod 755 "$stage/$name/libbbhost_fidelityfx_vk.so"
 rm -f "$out/$name.tar.gz"
 tar czf "$out/$name.tar.gz" -C "$stage" --owner=0 --group=0 "$name"

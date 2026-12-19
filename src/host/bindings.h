@@ -110,6 +110,7 @@ void host_bindings_mouse_held(std::uint32_t buttons, bool held[kBindCount]);
 // unbinds it), and the game sees an idle pad from the start of the capture
 // until that key is released again.
 void host_bind_capture_begin(int action);
+void host_bind_capture_cancel();
 int host_bind_capturing();  // the action being captured, or -1
 // From the event pump. True when the event was the capture's.
 bool host_bind_capture_key(int scancode);

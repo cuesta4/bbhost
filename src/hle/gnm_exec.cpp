@@ -164,6 +164,8 @@ thread_local std::uint64_t t_indirect_base = 0;
 thread_local std::uint64_t t_packet_va = 0;
 thread_local std::uint32_t t_packet_op = 0;
 thread_local const std::uint32_t* t_next_packet = nullptr;  // the packet after the one being executed
+thread_local std::uint64_t t_fused_yebis = 0;
+thread_local GnmGrading t_graded;
 
 std::atomic<std::uint64_t> g_draw_failed{0};
 std::atomic<std::uint64_t> g_indirect_zero_cpu{0};  // GX indirect draws whose count read 0 on the CPU, drawn for the GPU to decide
@@ -2693,6 +2695,18 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             // BBHOST_GX_NATIVE: a GX draw's host-draw token.
             if (n >= 3 && b[0] == kGxNativeMagic) {
                 g_token_nops.fetch_add(1, std::memory_order_relaxed);
+                if (t_graded.draw && t_graded.draw == (b[1] | (static_cast<std::uint64_t>(b[2]) << 32))) {
+                    // The copy splits segments. If this quad starts a new
+                    // one, leave its other draws to their individual splices.
+                    if (gxvk_lists::segments()) {
+                        std::uint32_t count;
+                        std::uint64_t word;
+                        if (host_gpu_segment_ids(t_graded.draw, &count, &word)) host_gpu_segment_refused(t_graded.draw, word);
+                    }
+                    if (hle_gx_native_token(t_graded.draw, t_regs.sh, t_regs.ctx)) hle_gx_native_release();
+                    t_graded = {};
+                    break;
+                }
                 if (gxvk_lists::times() && gxvk_lists::splice()) host_gpu_lists_arrival(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
                 // A draw stored while the pool rested was never the pool's - no segment, no commit, no pool thread
                 // on its slot - so none of the pool's checks (a spliced segment's members were all fed).
@@ -2755,7 +2769,14 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             // packet and the CP draws here; otherwise the packet comes next.
             if (n >= 3 && b[0] == kGxYebisMagic) {
                 GxYebisDraw yd{};
-                if (const GpuDrawInputs* yin = hle_gx_yebis_token_draw(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), &yd)) {
+                const auto id = b[1] | (std::uint64_t(b[2]) << 32);
+                if (const GpuDrawInputs* yin = hle_gx_yebis_token_draw(id, &yd)) {
+                    if (id && id == t_fused_yebis) {
+                        // Keep the token's ring writes in order, but the previous draw already wrote alpha.
+                        t_fused_yebis = 0;
+                        host_gpu_discard_draw_windows();
+                        break;
+                    }
                     g_draws.fetch_add(1);
                     GpuDraw d;
                     d.gx = yin;
@@ -2788,7 +2809,8 @@ void execute_packet(std::uint32_t op, const std::uint32_t* b, std::size_t n, int
             // A GX buffer-copy pass's copy token.
             if (n >= 3 && b[0] == kGxCopyMagic) {
                 g_copy_nops.fetch_add(1, std::memory_order_relaxed);
-                hle_gx_copy_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32));
+                const auto id = b[1] | (static_cast<std::uint64_t>(b[2]) << 32);
+                hle_gx_copy_token(id, id && id == t_graded.copy);
             }
             // A GX fill's token.
             if (n >= 3 && b[0] == kGxFillMagic) hle_gx_fill_token(b[1] | (static_cast<std::uint64_t>(b[2]) << 32), t_regs.ctx);
@@ -2948,6 +2970,8 @@ void execute(const std::uint32_t* cb, std::size_t dwords, int depth) {
         ~Restore() {
             t_cb_lo = lo;
             t_cb_hi = hi;
+            t_graded = {};
+            t_fused_yebis = 0;
         }
     } restore{saved_lo, saved_hi};
     if (t_job_free_event != ~0ull) note_stale_walk(reinterpret_cast<std::uintptr_t>(cb), static_cast<std::uint64_t>(dwords) * 4, depth);
@@ -3071,6 +3095,53 @@ void execute(const std::uint32_t* cb, std::size_t dwords, int depth) {
 }
 
 }  // namespace
+
+// Only the in-order YEBIS path. Look within this command buffer, stopping
+// before another draw, dispatch, copy or observable synchronization point.
+std::uint64_t hle_gnm_next_yebis() {
+    if (t_seg_left || t_fused_yebis) return 0;
+    const auto* end = reinterpret_cast<const std::uint32_t*>(t_cb_hi);
+    const auto* p = t_next_packet;
+    for (int i = 0; i < 128 && p && p < end; ++i) {
+        const auto hdr = *p++;
+        const auto op = (hdr >> 8) & 0xff;
+        const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
+        if ((hdr >> 30) != 3 || n > static_cast<std::size_t>(end - p)) return 0;
+        if (op == kNop && n >= 3 && p[0] == kGxYebisMagic) return p[1] | (std::uint64_t(p[2]) << 32);
+        if ((op == kNop && p[0] == kGxNativeMagic) || list_split_of(op, p, n) >= 0) return 0;
+        p += n;
+    }
+    return 0;
+}
+
+void hle_gnm_consume_yebis(std::uint64_t id) { t_fused_yebis = id; }
+
+bool hle_gnm_peek_grading(GnmGrading& pair) {
+    if (t_seg_left || t_graded.draw) return false;
+    const auto* end = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(t_cb_hi));
+    const auto* p = t_next_packet;
+    for (int i = 0; i < 128 && p && p < end; ++i) {
+        const auto hdr = *p++;
+        const auto op = (hdr >> 8) & 0xff;
+        const std::size_t n = ((hdr >> 16) & 0x3fff) + 1;
+        if ((hdr >> 30) != 3 || n > static_cast<std::size_t>(end - p)) return false;
+        if (op == kNop && n >= 3 && (p[0] == kGxNativeMagic || p[0] == kGxCopyMagic || p[0] == kGxFillMagic)) {
+            const auto id = p[1] | (static_cast<std::uint64_t>(p[2]) << 32);
+            if (!id) return false;
+            if (p[0] == kGxNativeMagic) {
+                pair.draw = id;
+                return pair.copy != 0;
+            }
+            auto& slot = p[0] == kGxCopyMagic ? pair.copy : pair.fill;
+            if (slot) return false;
+            slot = id;
+        } else if (list_split_of(op, p, n) >= 0) return false;
+        p += n;
+    }
+    return false;
+}
+
+void hle_gnm_consume_grading(const GnmGrading& pair) { t_graded = pair; }
 
 int hle_gnm_list_split_of(std::uint32_t op, const std::uint32_t* body, std::size_t n) {
     // (Another GX-native draw's token keeps two draws from one segment too: one the pool was not given.)

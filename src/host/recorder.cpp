@@ -45,10 +45,12 @@
 // to bb-submit (R4).
 
 #include "host/gpu_internal.h"
+#include "host/shader_objects.h"
 #include "host/gpu_markers.h"
 #include "host/gxvk_lists.h"
 #include "host/list_resolve.h"
 #include "host/recorder_rest.h"
+#include "host/sparse_mirror.h"
 #include "host/stream_ops.h"
 
 #include <algorithm>
@@ -122,6 +124,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     std::vector<VkDescriptorBufferInfo> taken_buffers;
     VkDescriptorBufferInfo extra[2] = {};
 
+    const ObjectDraw* objects = nullptr;
+    bool counted = false;
     VkPipeline pipeline = VK_NULL_HANDLE;  // null: keep the bound one
     bool raster_discard = false;           // the pipeline's dynamic rasterizer discard, set on after the bind
     bool library = false;
@@ -142,6 +146,15 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
     std::uint32_t pushes = 0;  // constant buffers pushed into set 2 after the binds: binding and range
     std::uint32_t push_binding[2 * gcn::kMaxBuffers];
     VkDescriptorBufferInfo push_infos[2 * gcn::kMaxBuffers];
+    // BBHOST_USER_PUSH: a pushing stage's user SGPRs (DrawCmds::push_user),
+    // slot 0 the vertex stage's, 1 the pixel stage's - pushed after the
+    // binds, before the draw, and skipped on a chained replay that pushed
+    // the same words for the same pipeline (replay_packet).
+    bool upush_set[2] = {};
+    VkShaderStageFlags upush_stages[2] = {};
+    std::uint32_t upush_offset[2] = {};
+    VkPipelineLayout upush_layout = VK_NULL_HANDLE;
+    std::uint32_t upush_data[2][gcn::kUserPushDwords] = {};
     bool viewport = false, scissor = false, bounds = false, stencil = false, blend = false;
     VkViewport vp{};
     VkRect2D sc{};
@@ -196,6 +209,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         images.clear();
         write_buffer.clear();
         write_image.clear();
+        objects = nullptr;
+        counted = false;
         pipeline = VK_NULL_HANDLE;
         raster_discard = false;
         library = bind_sets = viewport = scissor = bounds = stencil = blend = index = draw = marker = false;
@@ -208,6 +223,8 @@ struct alignas(64) DrawPacket {  // a line of its own: the recorder reads the on
         copy_orders = 0;
         nregions = 0;
         pushes = 0;
+        upush_set[0] = upush_set[1] = false;
+        upush_layout = VK_NULL_HANDLE;
         vertex_buffers = 0;
     }
 };
@@ -239,6 +256,8 @@ void prefetch_packet_for_write(const DrawPacket& p) {
     line(&p.push_infos[0]);
     line(reinterpret_cast<const char*>(&p.push_infos[0]) + 64);
     line(reinterpret_cast<const char*>(&p.push_infos[0]) + 128);
+    line(&p.upush_set[0]);
+    line(&p.upush_data[0][0]);
     line(&p.viewport);
     line(&p.stencil_words[0]);
     line(&p.index);
@@ -250,7 +269,7 @@ void prefetch_packet_for_write(const DrawPacket& p) {
 
 // Nothing a pass change must precede is in the packet yet.
 bool before_binds(const DrawPacket& p) {
-    return !p.pipeline && !p.library && !p.bind_sets && !p.stage_set_bound && !p.pushes && !p.viewport && !p.scissor && !p.bounds && !p.stencil && !p.blend &&
+    return !p.objects && !p.pipeline && !p.library && !p.bind_sets && !p.stage_set_bound && !p.pushes && !p.upush_set[0] && !p.upush_set[1] && !p.viewport && !p.scissor && !p.bounds && !p.stencil && !p.blend &&
            !p.index && !p.vertex_buffers && !p.draw;
 }
 
@@ -565,6 +584,15 @@ std::uint64_t extent_word(const VkRect2D& r) { return static_cast<std::uint64_t>
 // in the packet is written: it may be replayed again.
 void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev = nullptr, const std::uint32_t* dyn = nullptr,
                    const std::uint32_t* prev_dyn = nullptr);
+void bind_index_window(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
+    if (g.bind_index2 && buffer == sparse_mirror::buffer()) {
+        const VkDeviceSize remaining = sparse_mirror::guest_hi() - sparse_mirror::guest_lo() - offset;
+        g.bind_index2(cmd, buffer, offset, std::min<VkDeviceSize>(remaining, (1ull << 32) - 4), type);
+    } else {
+        vkCmdBindIndexBuffer(cmd, buffer, offset, type);
+    }
+}
+
 void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, const std::uint32_t* dyn, const std::uint32_t* prev_dyn) {
     const std::uint32_t* const p_dyn = dyn ? dyn : p.dynamic;
     const std::uint32_t* const q_dyn = prev ? (prev_dyn ? prev_dyn : prev->dynamic) : nullptr;
@@ -624,6 +652,7 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
     const bool same_pl = prev && p.pipeline && prev->pipeline == p.pipeline && prev->raster_discard == p.raster_discard && !p.end_pass &&
                          !p.begin_pass && !p.xfer_begin && !p.ncopies && !p.nregions;
     std::uint32_t skipped = 0;
+    if (p.objects) p.objects->bind(cmd);
     if (p.pipeline && !same_pl) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
     else if (p.pipeline) ++skipped;
     if (p.pipeline && p.raster_discard && !same_pl) vkCmdSetRasterizerDiscardEnable(cmd, VK_TRUE);
@@ -658,23 +687,45 @@ void replay_packet(DrawPacket& p, VkCommandBuffer cmd, const DrawPacket* prev, c
         }
         g.cmd_push_descriptor_set(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.layout, 2, p.pushes, writes);
     }
+    // BBHOST_USER_PUSH: a chained replay on the same pipeline pushed the
+    // same words just before (same_pl: no pass change between them), so the
+    // push is already in effect - the binds above skip the same way.
+    for (std::uint32_t k = 0; k < 2; ++k) {
+        if (!p.upush_set[k]) continue;
+        const bool same = same_pl && prev && prev->upush_set[k] && prev->upush_layout == p.upush_layout &&
+                          prev->upush_stages[k] == p.upush_stages[k] && prev->upush_offset[k] == p.upush_offset[k] &&
+                          std::memcmp(prev->upush_data[k], p.upush_data[k], sizeof(p.upush_data[k])) == 0;
+        if (same) {
+            ++skipped;
+            continue;
+        }
+        vkCmdPushConstants(cmd, p.upush_layout, p.upush_stages[k], p.upush_offset[k], gcn::kUserPushBytes, p.upush_data[k]);
+    }
     const auto same_dyn = [&](bool mine, bool theirs, const void* a, const void* b, std::size_t n) {
         const bool same = same_pl && mine && theirs && std::memcmp(a, b, n) == 0;
         if (same) ++skipped;
         return same;
     };
-    if (p.viewport && !same_dyn(p.viewport, prev && prev->viewport, &p.vp, prev ? &prev->vp : nullptr, sizeof(p.vp))) vkCmdSetViewport(cmd, 0, 1, &p.vp);
-    if (p.scissor && !same_dyn(p.scissor, prev && prev->scissor, &p.sc, prev ? &prev->sc : nullptr, sizeof(p.sc))) vkCmdSetScissor(cmd, 0, 1, &p.sc);
+    if (p.viewport && !same_dyn(p.viewport, prev && prev->viewport, &p.vp, prev ? &prev->vp : nullptr, sizeof(p.vp))) {
+        if (p.counted) vkCmdSetViewportWithCount(cmd, 1, &p.vp);
+        else vkCmdSetViewport(cmd, 0, 1, &p.vp);
+    }
+    if (p.scissor && !same_dyn(p.scissor, prev && prev->scissor, &p.sc, prev ? &prev->sc : nullptr, sizeof(p.sc))) {
+        if (p.counted) vkCmdSetScissorWithCount(cmd, 1, &p.sc);
+        else vkCmdSetScissor(cmd, 0, 1, &p.sc);
+    }
     if (p.bounds && !same_dyn(p.bounds, prev && prev->bounds, p.depth_bounds, prev ? prev->depth_bounds : nullptr, sizeof(p.depth_bounds)))
         vkCmdSetDepthBounds(cmd, p.depth_bounds[0], p.depth_bounds[1]);
     if (p.stencil && !same_dyn(p.stencil, prev && prev->stencil, p.stencil_words, prev ? prev->stencil_words : nullptr, sizeof(p.stencil_words)))
         record_stencil_words(cmd, p.stencil_words);
     if (p.blend && !same_dyn(p.blend, prev && prev->blend, p.blend_const, prev ? prev->blend_const : nullptr, sizeof(p.blend_const)))
         vkCmdSetBlendConstants(cmd, p.blend_const);
-    // The indices and the vertex buffers are the command buffer's whatever the pipeline.
+    // The indices and the vertex buffers are the command buffer's whatever the pipeline. A packet's index
+    // offset is its bind window's (index_window): one already bound by `prev` is left bound, and the draw
+    // takes its place in it from its call's first_index.
     const bool same_ib = prev && p.index && prev->index && prev->index_buffer == p.index_buffer && prev->index_offset == p.index_offset &&
                          prev->index_type == p.index_type;
-    if (p.index && !same_ib) vkCmdBindIndexBuffer(cmd, p.index_buffer, p.index_offset, p.index_type);
+    if (p.index && !same_ib) bind_index_window(cmd, p.index_buffer, p.index_offset, p.index_type);
     else if (p.index) ++skipped;
     const bool same_vb = prev && p.vertex_buffers && prev->vertex_buffers == p.vertex_buffers &&
                          std::memcmp(prev->vb, p.vb, sizeof(VkBuffer) * p.vertex_buffers) == 0 &&
@@ -2380,6 +2431,11 @@ void DrawCmds::take_sets(std::vector<VkWriteDescriptorSet>& writes, std::vector<
     p.taken_images.swap(images);
 }
 
+void DrawCmds::bind_objects(const ObjectDraw* objects) {
+    if (!packet_) return objects->bind(g_cmd());
+    static_cast<DrawPacket*>(packet_)->objects = objects;
+}
+
 void DrawCmds::bind_pipeline(VkPipeline pipeline, bool discard) {
     if (!packet_) {
         vkCmdBindPipeline(g_cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -2457,23 +2513,41 @@ void DrawCmds::push_buffers(VkPipelineLayout layout, const std::uint32_t* bindin
     std::memcpy(p.push_infos, infos, n * sizeof(VkDescriptorBufferInfo));
 }
 
-void DrawCmds::viewport(const VkViewport& vp) {
+void DrawCmds::push_user(VkPipelineLayout layout, VkShaderStageFlags stages, std::uint32_t offset, const std::uint32_t* data) {
     if (!packet_) {
-        vkCmdSetViewport(g_cmd(), 0, 1, &vp);
+        vkCmdPushConstants(g_cmd(), layout, stages, offset, gcn::kUserPushBytes, data);
+        return;
+    }
+    DrawPacket& p = *static_cast<DrawPacket*>(packet_);
+    const std::uint32_t k = stages & VK_SHADER_STAGE_FRAGMENT_BIT ? 1 : 0;  // the pixel slot, else the vertex slot
+    p.upush_set[k] = true;
+    p.upush_stages[k] = stages;
+    p.upush_offset[k] = offset;
+    p.upush_layout = layout;
+    std::memcpy(p.upush_data[k], data, gcn::kUserPushBytes);
+}
+
+void DrawCmds::viewport(const VkViewport& vp, bool counted) {
+    if (!packet_) {
+        if (counted) vkCmdSetViewportWithCount(g_cmd(), 1, &vp);
+        else vkCmdSetViewport(g_cmd(), 0, 1, &vp);
         return;
     }
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.viewport = true;
+    p.counted = counted;
     p.vp = vp;
 }
 
-void DrawCmds::scissor(const VkRect2D& sc) {
+void DrawCmds::scissor(const VkRect2D& sc, bool counted) {
     if (!packet_) {
-        vkCmdSetScissor(g_cmd(), 0, 1, &sc);
+        if (counted) vkCmdSetScissorWithCount(g_cmd(), 1, &sc);
+        else vkCmdSetScissor(g_cmd(), 0, 1, &sc);
         return;
     }
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
     p.scissor = true;
+    p.counted = counted;
     p.sc = sc;
 }
 
@@ -2508,9 +2582,48 @@ void DrawCmds::blend_constants(const float c[4]) {
     std::memcpy(p.blend_const, c, sizeof(p.blend_const));
 }
 
+// The located indices [loc.offset, loc.offset + bytes) of a direct indexed
+// draw as a persistent window bind. Binding the located offset every draw
+// costs a driver call per draw; binding a window both drivers and the
+// recorder's chained replay (replay_packet's `prev`) can leave in place
+// across draws costs one per window, the draw taking its place in it from
+// first_index. A window applies only where the byte the draw reads is the
+// byte bound at first_index * elem_size from the window's start: the offset
+// element-aligned, the range unwrapped. Anything else keeps the located
+// offset with first_index 0, as before.
+IndexWindow index_window(const Located& loc, std::uint64_t bytes, std::uint32_t elem_size) {
+    IndexWindow w{loc.offset, 0};
+    if (!sparse_mirror::active()) return w;
+    if (!loc.buffer || !bytes || bytes > loc.avail || !elem_size || loc.offset % elem_size) return w;
+    if (loc.offset + bytes < loc.offset) return w;  // the range wraps the buffer's address space
+    if (loc.buffer == g.sink.buffer) return w;      // the stand-in page: not a real offset into it
+    if (loc.buffer == sparse_mirror::buffer()) {
+        // A window runs from four bytes past a 4 GiB multiple to the next one
+        // (4 GiB - 4 bytes, aligned for both index types). Some drivers keep a
+        // binding's byte count in 32 bits, so without a sized bind the binding
+        // runs to the mirror's end and they see (-offset) mod 4 GiB bytes: from
+        // the window's start that is the window's size, from a 4 GiB multiple
+        // none at all. The caller uses the original buffer for boundary cases.
+        constexpr std::uint64_t kWindow = 1ull << 32;
+        const std::uint64_t into = loc.offset & (kWindow - 1);  // bytes past the multiple at or below the indices
+        if (into >= 4 && bytes <= kWindow - into) {
+            w.offset = (loc.offset & ~(kWindow - 1)) + 4;
+            w.first_index = static_cast<std::uint32_t>((loc.offset - w.offset) / elem_size);
+        }
+        return w;
+    }
+    // An existing buffer (an import, a mirror, a copy): one window from its
+    // start, while the element offset in it fits first_index's 32 bits.
+    if ((loc.offset + bytes - 1) / elem_size <= 0xffffffffull) {
+        w.offset = 0;
+        w.first_index = static_cast<std::uint32_t>(loc.offset / elem_size);
+    }
+    return w;
+}
+
 void DrawCmds::index_buffer(VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
     if (!packet_) {
-        vkCmdBindIndexBuffer(g_cmd(), buffer, offset, type);
+        bind_index_window(g_cmd(), buffer, offset, type);
         return;
     }
     DrawPacket& p = *static_cast<DrawPacket*>(packet_);
@@ -2673,7 +2786,7 @@ void record_draw_call(VkCommandBuffer cmd, const DrawCall& c) {
     switch (c.kind) {
     case DrawCall::kIndexedIndirect: vkCmdDrawIndexedIndirect(cmd, c.buffer, c.offset, 1, 20); break;
     case DrawCall::kIndirect: vkCmdDrawIndirect(cmd, c.buffer, c.offset, 1, 16); break;
-    case DrawCall::kIndexed: vkCmdDrawIndexed(cmd, c.count, c.instances, 0, c.vertex_offset, 0); break;
+    case DrawCall::kIndexed: vkCmdDrawIndexed(cmd, c.count, c.instances, c.first_index, c.vertex_offset, 0); break;
     case DrawCall::kDirect: vkCmdDraw(cmd, c.count, c.instances, static_cast<std::uint32_t>(c.vertex_offset), 0); break;
     }
     if (c.cond_buffer) occlusion_record_cond(cmd, c, false);

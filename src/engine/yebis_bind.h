@@ -85,6 +85,8 @@ std::uint16_t user_data(std::uint64_t state, int stage, std::uint64_t table, std
 // draw has no room left for it.
 bool add_copy(Work& work, std::uint64_t dst, const void* src, std::uint32_t bytes);
 
+bool peek(const Work& work, std::uint64_t va, void* out, std::uint32_t bytes);
+
 // The windows, written where the descriptors are read: on the command-processor
 // thread, at the draw's token.
 void run(const Work& work);

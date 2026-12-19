@@ -318,7 +318,7 @@ void legacy_cpu_rewrite(ElfImage* image) {
         }
     }
     if (!legacy_cpu_on()) return;
-    if (image->sha256 != kEboot109Sha256) {
+    if (!image->known_109) {
         host_log("legacy cpu: the eboot is not 1.09, whose sites are the ones known: nothing rewritten (BMI1 and MOVBE go "
                  "through the illegal-instruction handler, LZCNT and TZCNT give wrong answers)");
         return;

@@ -1,0 +1,140 @@
+#version 460
+// Pass 2 of spatial-temporal SSAO denoiser: 3x3 full-res depth+normal
+// bilateral polish fused with camera-reprojected temporal accumulation and
+// depth-consistent neighborhood clamping. Outputs R16F denoised SSAO directly
+// consumed by CompositeShadowMask and all deferred point/spot/line lights.
+// Compiled offline (tools/build_shaders.sh) into ssao_temporal.spv.h.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D ao_upsampled;   // R16F output of pass 1
+layout(set = 0, binding = 1) uniform texture2D depth_tex;      // R32F current full-res depth snapshot
+layout(set = 0, binding = 2) uniform texture2D normal_tex;     // RGBA8 current full-res G-buffer normal
+layout(set = 0, binding = 3) uniform texture2D prev_ao_tex;    // R16F previous denoised AO
+layout(set = 0, binding = 4) uniform texture2D prev_depth_tex; // R32F previous raw depth
+layout(set = 0, binding = 5) uniform sampler linear_clamp;
+layout(set = 0, binding = 6, r16f) uniform writeonly image2D dst_ao;
+layout(set = 0, binding = 7, r32f) uniform writeonly image2D dst_depth;
+
+layout(push_constant) uniform Params {
+    vec4 now_proj;   // tan_x, tan_y, A, r2w
+    vec4 prev_proj;  // prev tan_x, prev tan_y, prev A, prev r2w
+    vec4 prev_r0;    // current view -> previous view (row 0)
+    vec4 prev_r1;    // row 1
+    vec4 prev_r2;    // row 2
+    vec4 jitter;     // xy: now viewport shift (px), zw: prev viewport shift (px)
+    vec2 inv_size;   // 1 / (w, h)
+    uint width, height;
+    uint flags, pad0, pad1, pad2;  // bit 0: history valid, bit 1: reverse_z
+} pc;
+
+float linear_depth_p(float raw, vec4 proj) {
+    if (proj.w != 0.0) {
+        float denom = raw - proj.z;
+        if (abs(denom) < 1e-7) return 1e5;
+        float d = proj.w / denom;
+        return d > 0.0 ? min(d, 1e5) : 1e5;
+    }
+    float p = (pc.flags & 2u) != 0u ? raw : (1.0 - raw);
+    return 1.0 / max(p, 1e-4);
+}
+
+vec3 unpack_normal(vec3 rgb) {
+    vec3 n = rgb * 2.0 - 1.0;
+    float l2 = dot(n, n);
+    return l2 > 1e-4 ? n * inversesqrt(l2) : vec3(0.0, 0.0, 1.0);
+}
+
+void main() {
+    const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    const int w = int(pc.width), h = int(pc.height);
+    if (xy.x >= w || xy.y >= h) return;
+
+    const float raw_c = texelFetch(sampler2D(depth_tex, linear_clamp), xy, 0).r;
+    const float ao_c = texelFetch(sampler2D(ao_upsampled, linear_clamp), xy, 0).r;
+    const float dc = linear_depth_p(raw_c, pc.now_proj);
+
+    if (dc >= 50000.0) {
+        imageStore(dst_ao, xy, vec4(1.0, 0.0, 0.0, 0.0));
+        imageStore(dst_depth, xy, vec4(raw_c, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    const vec3 nc = unpack_normal(texelFetch(sampler2D(normal_tex, linear_clamp), xy, 0).rgb);
+    const float inv_dtol = 1.0 / max(dc * 0.015 + 0.02, 1e-4);
+
+    float sum = ao_c;
+    float wsum = 1.0;
+    float min_ao = ao_c;
+    float max_ao = ao_c;
+    float m1 = ao_c;
+    float m2 = ao_c * ao_c;
+    float mcnt = 1.0;
+
+    // 3x3 full-res depth+normal bilateral polish + variance-guided temporal box.
+    for (int dy = -1; dy <= 1; ++dy) {
+        const int qy = clamp(xy.y + dy, 0, h - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            const ivec2 q = ivec2(clamp(xy.x + dx, 0, w - 1), qy);
+            const float di = linear_depth_p(texelFetch(sampler2D(depth_tex, linear_clamp), q, 0).r, pc.now_proj);
+            const float dz = abs(dc - di) * inv_dtol;
+            if (dz > 2.0) continue;
+            const vec3 ni = unpack_normal(texelFetch(sampler2D(normal_tex, linear_clamp), q, 0).rgb);
+            const float nd = max(0.0, dot(nc, ni));
+            const float nw = nd * nd;
+            const float sw = (dx != 0 && dy != 0) ? 0.5 : 0.75;
+            const float dw = 1.0 / (1.0 + dz * dz * 4.0);
+            const float wt = sw * dw * nw;
+            const float v = texelFetch(sampler2D(ao_upsampled, linear_clamp), q, 0).r;
+            sum += v * wt;
+            wsum += wt;
+            if (dz < 1.5 && nd > 0.70) {
+                min_ao = min(min_ao, v);
+                max_ao = max(max_ao, v);
+                m1 += v;
+                m2 += v * v;
+                mcnt += 1.0;
+            }
+        }
+    }
+
+    const float cur_ao = clamp(sum / wsum, 0.0, 1.0);
+    const float mean_ao = m1 / mcnt;
+    const float sigma_ao = sqrt(max(0.0, m2 / mcnt - mean_ao * mean_ao));
+    const float clamp_lo = max(0.0, min(min_ao, mean_ao - 1.5 * sigma_ao) - 0.06);
+    const float clamp_hi = min(1.0, max(max_ao, mean_ao + 1.5 * sigma_ao) + 0.06);
+    float final_ao = cur_ao;
+
+    if ((pc.flags & 1u) != 0u && pc.now_proj.w != 0.0 && pc.prev_proj.x > 0.0) {
+        const vec2 scene_uv = (vec2(xy) + 0.5 - pc.jitter.xy) * pc.inv_size;
+        const vec2 ndc = scene_uv * 2.0 - 1.0;
+        const vec4 view = vec4(vec3(ndc.x * pc.now_proj.x, -ndc.y * pc.now_proj.y, 1.0) * dc, 1.0);
+        const vec3 gp = vec3(dot(pc.prev_r0, view), dot(pc.prev_r1, view), dot(pc.prev_r2, view));
+        if (gp.z > 0.001) {
+            const vec2 prev_scene_uv = vec2((gp.x / (pc.prev_proj.x * gp.z) + 1.0) * 0.5,
+                                            (-gp.y / (pc.prev_proj.y * gp.z) + 1.0) * 0.5);
+            const vec2 prev_uv = prev_scene_uv + pc.jitter.zw * pc.inv_size;
+            if (all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThanEqual(prev_uv, vec2(1.0)))) {
+                const vec4 p_raw = textureGather(sampler2D(prev_depth_tex, linear_clamp), prev_uv, 0);
+                const float d0 = linear_depth_p(p_raw.x, pc.prev_proj);
+                const float d1 = linear_depth_p(p_raw.y, pc.prev_proj);
+                const float d2 = linear_depth_p(p_raw.z, pc.prev_proj);
+                const float d3 = linear_depth_p(p_raw.w, pc.prev_proj);
+                const float best_err = min(min(abs(gp.z - d0), abs(gp.z - d1)),
+                                           min(abs(gp.z - d2), abs(gp.z - d3)));
+                const float tol = gp.z * 0.035 + 0.04;
+                if (best_err < tol) {
+                    const float hist = textureLod(sampler2D(prev_ao_tex, linear_clamp), prev_uv, 0.0).r;
+                    const float clamped = clamp(hist, clamp_lo, clamp_hi);
+                    const float conf = 1.0 - (best_err / tol);
+                    const float alpha = 0.88 * clamp(conf * 2.0, 0.0, 1.0);
+                    final_ao = mix(cur_ao, clamped, alpha);
+                }
+            }
+        }
+    }
+
+    final_ao = clamp(final_ao, 0.0, 1.0);
+    imageStore(dst_ao, xy, vec4(final_ao, 0.0, 0.0, 0.0));
+    imageStore(dst_depth, xy, vec4(raw_c, 0.0, 0.0, 0.0));
+}

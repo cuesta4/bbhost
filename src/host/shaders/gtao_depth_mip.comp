@@ -1,0 +1,112 @@
+#version 460
+// Builds a 4-mip linear view-Z pyramid (mip 0..3) directly from Bloodborne's
+// full-res NDC depth in a single 16x16 shared-memory dispatch:
+// - Full-res mode (w0 == fw && h0 == fh): mip 0 is exact 1:1 linear view-Z,
+//   mips 1..3 are sky-safe weighted reductions (1/2, 1/4, 1/8).
+// - Half-res mode (w0 < fw): mip 0 is a sky-safe 2x2 weighted reduction from
+//   full_depth, eliminating 1-px foliage/edge popping under DLSS jitter.
+// Compiled offline (tools/build_shaders.sh) into gtao_depth_mip.spv.h.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D full_depth;
+layout(set = 0, binding = 1) uniform sampler smp;
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D dst_mip0;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D dst_mip1;
+layout(set = 0, binding = 4, r32f) uniform writeonly image2D dst_mip2;
+layout(set = 0, binding = 5, r32f) uniform writeonly image2D dst_mip3;
+
+layout(push_constant) uniform Params {
+    vec4 now_proj;  // tan_x, tan_y, A, r2w
+    uint w0, h0, w1, h1;
+    uint w2, h2, w3, h3;
+    uint fw, fh, pad0, pad1;
+} pc;
+
+shared float s_z0[16][16];
+shared float s_z1[8][8];
+shared float s_z2[4][4];
+
+float linear_z(float raw) {
+    float denom = raw - pc.now_proj.z;
+    if (abs(denom) < 1e-7) return 1e5;
+    float d = pc.now_proj.w / denom;
+    return d > 0.0 ? min(d, 1e5) : 1e5;
+}
+
+// Sky-safe XeGTAO-style weighted depth average: ignores sky outliers so distant
+// sky pixels never eat into silhouettes, and down-weights isolated 1-pixel
+// foreground twigs against a coherent background surface.
+float reduce4(float a, float b, float c, float d) {
+    float va = a < 50000.0 ? a : 0.0;
+    float vb = b < 50000.0 ? b : 0.0;
+    float vc = c < 50000.0 ? c : 0.0;
+    float vd = d < 50000.0 ? d : 0.0;
+    float mx = max(max(va, vb), max(vc, vd));
+    if (mx <= 0.0) return 1e5;
+    float tol = max(mx * 0.15, 0.25);
+    float wa = a < 50000.0 ? clamp(1.0 - (mx - a) / tol, 0.05, 1.0) : 0.0;
+    float wb = b < 50000.0 ? clamp(1.0 - (mx - b) / tol, 0.05, 1.0) : 0.0;
+    float wc = c < 50000.0 ? clamp(1.0 - (mx - c) / tol, 0.05, 1.0) : 0.0;
+    float wd = d < 50000.0 ? clamp(1.0 - (mx - d) / tol, 0.05, 1.0) : 0.0;
+    return (a * wa + b * wb + c * wc + d * wd) / max(wa + wb + wc + wd, 1e-5);
+}
+
+void main() {
+    const ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    const ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 hq = clamp(gid, ivec2(0), ivec2(int(pc.w0) - 1, int(pc.h0) - 1));
+
+    float z;
+    if (pc.w0 == pc.fw && pc.h0 == pc.fh) {
+        z = linear_z(texelFetch(sampler2D(full_depth, smp), hq, 0).r);
+    } else {
+        const vec2 scale = vec2(float(pc.fw) / float(pc.w0), float(pc.fh) / float(pc.h0));
+        const ivec2 fmax = ivec2(int(pc.fw) - 1, int(pc.fh) - 1);
+        const ivec2 f0 = clamp(ivec2(floor((vec2(hq) + 0.5) * scale - 0.5)), ivec2(0), fmax);
+        const ivec2 f1 = min(f0 + ivec2(1, 1), fmax);
+        const float za = linear_z(texelFetch(sampler2D(full_depth, smp), ivec2(f0.x, f0.y), 0).r);
+        const float zb = linear_z(texelFetch(sampler2D(full_depth, smp), ivec2(f1.x, f0.y), 0).r);
+        const float zc = linear_z(texelFetch(sampler2D(full_depth, smp), ivec2(f0.x, f1.y), 0).r);
+        const float zd = linear_z(texelFetch(sampler2D(full_depth, smp), ivec2(f1.x, f1.y), 0).r);
+        z = reduce4(za, zb, zc, zd);
+    }
+
+    s_z0[lid.y][lid.x] = z;
+    if (gid.x < int(pc.w0) && gid.y < int(pc.h0)) {
+        imageStore(dst_mip0, gid, vec4(z, 0.0, 0.0, 0.0));
+    }
+    barrier();
+
+    if ((lid.x & 1) == 0 && (lid.y & 1) == 0) {
+        const float z1 = reduce4(s_z0[lid.y][lid.x], s_z0[lid.y][lid.x + 1],
+                                 s_z0[lid.y + 1][lid.x], s_z0[lid.y + 1][lid.x + 1]);
+        s_z1[lid.y >> 1][lid.x >> 1] = z1;
+        const ivec2 g1 = gid >> 1;
+        if (g1.x < int(pc.w1) && g1.y < int(pc.h1)) {
+            imageStore(dst_mip1, g1, vec4(z1, 0.0, 0.0, 0.0));
+        }
+    }
+    barrier();
+
+    if ((lid.x & 3) == 0 && (lid.y & 3) == 0) {
+        const int x1 = lid.x >> 1, y1 = lid.y >> 1;
+        const float z2 = reduce4(s_z1[y1][x1], s_z1[y1][x1 + 1],
+                                 s_z1[y1 + 1][x1], s_z1[y1 + 1][x1 + 1]);
+        s_z2[lid.y >> 2][lid.x >> 2] = z2;
+        const ivec2 g2 = gid >> 2;
+        if (g2.x < int(pc.w2) && g2.y < int(pc.h2)) {
+            imageStore(dst_mip2, g2, vec4(z2, 0.0, 0.0, 0.0));
+        }
+    }
+    barrier();
+
+    if ((lid.x & 7) == 0 && (lid.y & 7) == 0) {
+        const int x2 = lid.x >> 2, y2 = lid.y >> 2;
+        const float z3 = reduce4(s_z2[y2][x2], s_z2[y2][x2 + 1],
+                                 s_z2[y2 + 1][x2], s_z2[y2 + 1][x2 + 1]);
+        const ivec2 g3 = gid >> 3;
+        if (g3.x < int(pc.w3) && g3.y < int(pc.h3)) {
+            imageStore(dst_mip3, g3, vec4(z3, 0.0, 0.0, 0.0));
+        }
+    }
+}

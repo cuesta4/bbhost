@@ -76,6 +76,7 @@ struct HostSettings {
     // Graphics (the CSGraphicsConfig-shaped part; engine/graphics_patch.cpp,
     // host/shader_patch.cpp apply them)
     bool ssao = true;
+    int ao_mode = 2;            // 0 Off, 1 SSAO (game pass + denoiser), 2 GTAO (XeGTAO)
     bool motion_blur = true;
     bool anti_alias = true;
     bool depth_of_field = true;
@@ -123,7 +124,7 @@ struct HostSettings {
     // AA), 1 Quality, 2 Balanced, 3 Performance. Follow the settings live.
     int upscaler = 0;
     int upscale_quality = 1;
-    // DLSS's render preset (NGX's number: 11 K, 10 J, 12 L, 13 M).
+    // DLSS's render preset (NGX's number: 0 Automatic (NGX's default), 10 J, 11 K, 12 L, 13 M).
     int dlss_preset = 11;
     // Sharpness: RCAS over the upscaler's picture (host/upscale_pass.cpp),
     // 0 none to 1 the most (AMD's scale). Followed live.

@@ -137,9 +137,28 @@ int host_frame_rate_warning_count(int cap_index, bool custom, int custom_fps);
 // same file, so a change made in game is the change the F10 screen shows and
 // bbhost-options.toml keeps. Unknown names are ignored.
 void host_opt_set(const char* key, bool on);
-// A setting as the index of its value (mouse_sens: 0..10), and setting it;
+// A setting as the index of its value (mouse_sens: 0..100), and setting it;
 // -1 for an unknown name. Saved at once, like host_opt_set.
 int host_opt_index(const char* key);
+
+struct HostOptionRow {
+    const char* label;
+    const char* note;
+    const char* const* values;
+    int count, index;
+    bool disabled, restart;
+};
+HostOptionRow host_option_row(const char* key);
+int host_option_rate_limit();
+void host_option_restore(const char* const* keys, int count);
+bool host_option_action_enabled(int which);
+void host_option_action(int which, const std::string& name = {}, const std::string& code = {});
+inline constexpr const char* kHostWindowModes[] = {"Windowed", "Borderless", "Fullscreen",
+#if defined(_WIN32)
+                                                   "Exclusive",
+#endif
+};
+inline constexpr const char* kHostVsyncLabels[] = {"Off", "On", "Variable", "Mailbox", "FIFO Relaxed"};
 // Menu text size (menu_text_size) as a factor: 1.0 at 100%, 4.0 at 400%.
 float host_opt_menu_text_scale();
 void host_opt_set_index(const char* key, int index);

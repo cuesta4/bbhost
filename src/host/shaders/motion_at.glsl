@@ -10,9 +10,18 @@ vec2 motion_at(const ivec2 xy, const float raw) {
     vec2 mv = vec2(0.0);
     if (prev_proj.x > 0.0) {
         const vec2 uv = (vec2(xy) + 0.5) / size;
-        const vec2 ndc = uv * 2.0 - 1.0;
+#ifdef MOTION_COMPOSED
+        const vec2 scene_uv = uv - viewport_shift.xy / size;
+#else
+        const vec2 scene_uv = uv;
+#endif
+        const vec2 ndc = scene_uv * 2.0 - 1.0;
         const vec3 dir = vec3(ndc.x * now_proj.x, -ndc.y * now_proj.y, 1.0);
         const float d = now_proj.w / (raw - now_proj.z);
+#ifdef MOTION_COMPOSED
+        const vec4 view = d > 0.0 && d < 100000.0 ? vec4(dir * d, 1.0) : vec4(dir, 0.0);
+        const vec3 gp = vec3(dot(prev_r0, view), dot(prev_r1, view), dot(prev_r2, view));
+#else
         vec3 gp;
         if (d > 0.0 && d < 100000.0) {
             const vec4 g = vec4(dir * d, 1.0);
@@ -23,9 +32,10 @@ vec2 motion_at(const ivec2 xy, const float raw) {
             const vec3 w = vec3(dot(now_r0.xyz, dir), dot(now_r1.xyz, dir), dot(now_r2.xyz, dir));
             gp = vec3(dot(prev_r0.xyz, w), dot(prev_r1.xyz, w), dot(prev_r2.xyz, w));
         }
+#endif
         if (gp.z > 0.0001) {
             const vec2 prev_uv = vec2((gp.x / (prev_proj.x * gp.z) + 1.0) * 0.5, (-gp.y / (prev_proj.y * gp.z) + 1.0) * 0.5);
-            mv = clamp((prev_uv - uv) * size, vec2(-60000.0), vec2(60000.0));
+            mv = clamp((prev_uv - scene_uv) * size, vec2(-60000.0), vec2(60000.0));
             if (any(isnan(mv))) mv = vec2(0.0);
         }
         // The map's mode (velo_size.z): 1 the game's encoding, the bones' motion
@@ -73,6 +83,14 @@ vec2 motion_at(const ivec2 xy, const float raw) {
             const vec2 v = raw - 0.5;
             // What the camera's pass wrote for this motion: (uv now - uv then) x its scale.
             const vec2 cam = -mv / size * velo_k.xy;
+#ifdef MOTION_COMPOSED
+            // Some meshes already carry the camera delta in the mesh encoding.
+            // Compare in UNORM space so the tolerance follows the map's quantization.
+            if (mode == 1 && viewport_shift.z > 0.5) {
+                const vec2 mesh_cam = -mv / size * velo_k.zw;
+                if (all(lessThanEqual(abs(v - mesh_cam), vec2(velo_size.w)))) return mv;
+            }
+#endif
             if (mode == 2 || any(greaterThan(abs(v - cam), vec2(velo_size.w)))) {
                 const vec2 own = -v / velo_k.zw * size;
                 // The encoding is clamped to 0..1: a whole motion past it is

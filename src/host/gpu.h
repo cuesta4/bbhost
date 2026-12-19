@@ -128,6 +128,7 @@ struct GpuDrawInputs {
     // Every field above is set; the draw reads nothing from the
     // register file (a YEBIS token completed from the wrapper's state).
     bool complete = false;
+    bool scaleform_ui = false;  // HAL draws only, excluding gamma and present on the same token path
     // The fields only the draw's programs decide - VTE control,
     // the VS output control, the PS input table and enables, the export mask -
     // hashed once on the recording thread (gx_trace.cpp); 0 when not. The
@@ -597,6 +598,7 @@ std::size_t host_gpu_copy_backs_captured(const std::uint64_t* dst, const std::ui
 // False when the window must take the GPU-side write instead
 // (BBHOST_YEBIS_WINDOWS=gpu, or a window that is not in mapped memory).
 bool host_gpu_draw_window(std::uint64_t dst, const void* data, std::uint32_t bytes);
+void host_gpu_discard_draw_windows();
 std::uint64_t host_gpu_guest_copy_targets();  // copy tokens handled as render-target image copies
 // A DMA fill that covers a render target's memory: clears the image (in
 // command order) and returns true; false when no target lives there.
@@ -633,6 +635,12 @@ bool host_gpu_copy_image_region(const GpuImageCopy& c);
 // unmapped: its surfaces are retired once the command processor has retired
 // everything submitted up to `after_submitted` (hle_gnm_submitted_total()).
 void host_gpu_texture_retire(std::uint64_t base, std::size_t bytes, std::uint64_t after_submitted, std::uint64_t gen = 0);
+// The sparse mirror's copy of [va, va+bytes) is no longer trusted (the
+// mapping there was made, changed or unmapped): forget it under the
+// renderer's lock (host/mirror_upload.h, gpu::mirror_forget_locked). bytes
+// ~0ull clears the whole mirror. Callable from the kernel's map paths (no
+// lock held); a no-op while the mirror is inactive.
+void host_gpu_mirror_forget(std::uint64_t va, std::uint64_t bytes);
 // A resolution or render-size change's rebuild at the quiet point (engine/
 // live_resolution.cpp resize): between on and off the game lets go of its
 // targets and makes them at the new size. The targets and snapshots of the

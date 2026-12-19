@@ -1,38 +1,14 @@
 #pragma once
-// The temporal upscalers - NVIDIA DLSS and AMD FSR 3 / 4 - through Numity1504's
-// upscaler_bridge.dll (third_party/upscaler_bridge: its C API, MIT), loaded at
-// run time when it sits beside bbhost.exe, so bbhost needs no vendor SDK to
-// build. The bridge holds the calls into NVIDIA's and AMD's code; the files
-// those come in (nvngx_dlss.dll, amd_fidelityfx_loader_vk.dll,
-// amd_fidelityfx_upscaler_vk.dll) sit beside it, and a missing one only turns
-// its method off. On Linux the same calls go to bbhost's NGX bridge
-// (src/ngx_bridge, MIT: the same C API, DLSS through NVIDIA's NGX, FSR not
-// there), libbbhost_ngx_bridge.so beside the executable, with NVIDIA's
-// libnvidia-ngx-dlss.so.<version> beside it - or to the upscaler bridge's own
-// source built for Linux, upscaler_bridge.so, or Numity1504's own Linux bridge,
-// libupscaler_bridge.so, should one be put there (either wins over the NGX
-// bridge). Elsewhere every call is a no-op and nothing is available.
-//
-// The order (host/gpu.cpp init_locked, for the real instance and device only -
-// never the throwaway probe instances): upscaler_open before Vulkan, then
-// upscaler_prepare_instance / upscaler_instance_done around vkCreateInstance,
-// upscaler_prepare_device / upscaler_device_done around vkCreateDevice, then
-// upscaler_attach. A failed create with the bridge's copy is made again with
-// the host's own (the bridge's rule): the method that needed it is then off.
-//
-// BBHOST_UPSCALER=0: the bridge is not loaded at all.
+// DLSS goes directly through the driver NGX API. Native FidelityFX handles
+// FSR 3, with the Windows bridge retained for FSR 4 on AMD.
+// BBHOST_UPSCALER=0 disables vendor upscalers.
 
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
 #include <string>
 
-// Loads the bridge and opens its context; false (and nothing else happens)
-// without it.
 bool upscaler_open();
-// What to give vkCreateInstance: `in` itself, or the bridge's copy with what
-// NGX needs. upscaler_instance_done with the result; a failure with a copy is
-// made again with `in` by the caller (upscaler_instance_retry says whether).
 const VkInstanceCreateInfo* upscaler_prepare_instance(const VkInstanceCreateInfo* in);
 void upscaler_instance_done(VkResult r);
 bool upscaler_instance_retry(const VkInstanceCreateInfo* in, const VkInstanceCreateInfo* used);
@@ -49,10 +25,10 @@ void upscaler_attach(VkInstance instance, VkPhysicalDevice phys, VkDevice device
 // (upscaler_open), host/gpu.cpp asking before it makes the device.
 bool upscaler_wants_compute_derivatives();
 
-// What can run here, as the bridge says (attach first).
+// What can run here, on this device (attach first).
 struct UpscalerCaps {
-    bool loaded = false;      // the bridge is in and attached
-    bool fsr_loaded = false;  // Linux: bbhost's FidelityFX library (FSR 3) is in and attached
+    bool loaded = false;      // native NGX is available
+    bool fsr_loaded = false;  // FidelityFX attached
     bool dlss = false, fsr = false, fsr4 = false;
     std::string dlss_version, fsr_versions, dlss_reason, fsr_reason;
 };
@@ -67,7 +43,7 @@ constexpr int kUpscaleTaa = 3;
 // Whether the Upscaling list offers a choice, by the menu's order (0 Off,
 // 1 TAA, 2 FSR 3, 3 FSR 4, 4 DLSS): on Windows each of them (one this machine
 // cannot run says why when chosen); on Linux Off, TAA and DLSS where it can run
-// - the device's answer, or before the device (the setup window) a bridge
+// - the device's answer, or before the device (the setup window) the runtime
 // beside bbhost - and never FSR. The menus show the choice a setting holds
 // whatever this says.
 bool upscaler_offered(int index);
@@ -103,18 +79,13 @@ struct UpscaleCall {
     float motion_scale = 1.0f;  // the motion texel times this is render pixels (-1: a test of the wrong sign)
     float frame_ms = 16.7f, near_m = 0.1f, far_m = 10000.0f, fov_y = 1.0f;
     bool depth_inverted = false;  // depth 1 at the near plane
-    std::uint32_t dlss_preset = 0;  // NGX's preset number (10 J, 11 K, 12 L, 13 M); 0 the bridge's own (K)
+    std::uint32_t dlss_preset = 11;  // NGX's preset number (10 J, 11 K, 12 L, 13 M); 0 NGX's default (Automatic)
 };
 bool upscaler_evaluate(VkCommandBuffer cb, const UpscaleCall& c);
-// The jitter of frame `frame` for a method and quality at an output size: the
-// bridge's Halton (2, 3) over its phase count, in render pixels, +x moving the
-// picture right and +y down. (0, 0) without the bridge. TAA's: Halton (2, 3)
-// over 8 phases, the same way round, bridge or not.
+// Halton (2, 3) in render pixels, positive right and down.
 void upscaler_jitter(int method, std::uint32_t quality, std::uint32_t output_w, std::uint32_t output_h, std::uint32_t frame, float* x,
                      float* y);
-// The texture LOD bias for the 3D's materials at a method and quality (the
-// bridge's: log2 of the render size over the output's, less 1), 0 without the
-// bridge.
+// Texture LOD bias for the scene at the requested quality.
 float upscaler_mip_bias(int method, std::uint32_t quality, std::uint32_t output_w, std::uint32_t output_h);
 // The same two for a render size the qualities do not name (a Resolution
 // under the window's size, engine/render_scale.cpp): the phase count AMD's

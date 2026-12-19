@@ -24,7 +24,7 @@
 #include <string>
 
 // System > PC Settings' slots (engine/option_menu.cpp's g_toggles and its
-// Texture Quality and Frame Rate lists): the movie's PCSetting section has
+// Window Mode, Vertical Sync, Texture Quality and Frame Rate lists): the movie's PCSetting section has
 // this many rows, the Defaults label below them (build_option_movie). On
 // Windows one more than the donor's six, as PC Graphics has, for Stay
 // Borderless, which has no row elsewhere.
@@ -36,13 +36,11 @@ constexpr int kPcSettingSlots = 6;
 
 // System > PC Upscaling's slots (engine/option_menu.cpp's pc_upscale_handler):
 // the movie's PCUpscale section has this many rows, one for each row the
-// handler builds, and the Defaults label below them. On Windows seven - the
-// donor's six and one added, Frame generation's among them; elsewhere six,
-// Frame generation having no row there.
+// handler builds, and the Defaults label below them.
 #if defined(_WIN32)
-constexpr int kPcUpscaleSlots = 7;
+constexpr int kPcUpscaleSlots = 8;
 #else
-constexpr int kPcUpscaleSlots = 6;
+constexpr int kPcUpscaleSlots = 7;
 #endif
 
 // The room the generated bundle leaves in the message the host fills in

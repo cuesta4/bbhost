@@ -106,7 +106,90 @@ std::string nid_from_strtab(const std::uint8_t* dynlib, std::size_t dynlib_size,
     return s;
 }
 
+// A PS4 SELF wraps the ELF: 32-byte header, segment table, then the ELF
+// header and program headers; each blocked segment's bytes sit elsewhere in
+// the file and belong at its phdr's p_offset (the same reading shadPS4's
+// loader does). Segments are stored plain — the PKG was the encryption
+// layer — so unpacking is placement only. Encrypted or compressed segments
+// are refused. On success *file holds the ELF image.
+bool self_to_elf(std::vector<std::uint8_t>* file) {
+    const std::uint8_t* d = file->data();
+    const std::size_t n = file->size();
+    std::uint16_t segcount = 0;
+    std::memcpy(&segcount, d + 24, 2);
+    const std::size_t elf_off = 32 + static_cast<std::size_t>(segcount) * 32;
+    if (elf_off + sizeof(Elf64_Ehdr) > n) {
+        return false;
+    }
+    Elf64_Ehdr eh{};
+    std::memcpy(&eh, d + elf_off, sizeof(eh));
+    static const unsigned char kElfMag[4] = {0x7f, 'E', 'L', 'F'};
+    if (std::memcmp(eh.e_ident, kElfMag, 4) != 0 || eh.e_phentsize < sizeof(Elf64_Phdr) ||
+        elf_off + eh.e_phoff + static_cast<std::uint64_t>(eh.e_phnum) * eh.e_phentsize > n) {
+        host_log("SELF header does not lead to an ELF header and program headers");
+        return false;
+    }
+    const auto phdr_at = [&](std::uint32_t i) {
+        Elf64_Phdr ph{};
+        std::memcpy(&ph, d + elf_off + eh.e_phoff + i * eh.e_phentsize, sizeof(ph));
+        return ph;
+    };
+    std::uint64_t end = eh.e_phoff + static_cast<std::uint64_t>(eh.e_phnum) * eh.e_phentsize;
+    for (std::uint32_t i = 0; i < eh.e_phnum; ++i) {
+        const Elf64_Phdr ph = phdr_at(i);
+        end = std::max(end, ph.p_offset + ph.p_filesz);
+    }
+    std::vector<std::uint8_t> elf(static_cast<std::size_t>(end));
+    for (std::uint16_t i = 0; i < segcount; ++i) {
+        std::uint64_t flags = 0, off = 0, size = 0;
+        std::memcpy(&flags, d + 32 + static_cast<std::size_t>(i) * 32, 8);
+        std::memcpy(&off, d + 32 + static_cast<std::size_t>(i) * 32 + 8, 8);
+        std::memcpy(&size, d + 32 + static_cast<std::size_t>(i) * 32 + 16, 8);
+        if (!(flags & 0x800)) {
+            continue;  // not blocked: signature/meta segment, not image data
+        }
+        const std::uint64_t id = (flags >> 20) & 0xFFF;
+        if (flags & 2 || flags & 8) {
+            host_log("SELF segment %u is %s; unpacking it is not supported", i,
+                     flags & 2 ? "encrypted" : "compressed");
+            return false;
+        }
+        if (id >= eh.e_phnum || phdr_at(static_cast<std::uint32_t>(id)).p_filesz != size ||
+            off + size > n) {
+            host_log("SELF segment %u does not match its program header", i);
+            return false;
+        }
+        const Elf64_Phdr ph = phdr_at(static_cast<std::uint32_t>(id));
+        std::memcpy(elf.data() + ph.p_offset, d + off, static_cast<std::size_t>(size));
+    }
+    std::memcpy(elf.data(), d + elf_off, sizeof(eh));
+    std::memcpy(elf.data() + eh.e_phoff, d + elf_off + eh.e_phoff,
+                static_cast<std::size_t>(eh.e_phnum) * eh.e_phentsize);
+    *file = std::move(elf);
+    return true;
+}
+
 }  // namespace
+
+std::string orbis_elf_sha256(const char* path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return {};
+    }
+    in.seekg(0, std::ios::end);
+    const auto file_size = static_cast<std::size_t>(in.tellg());
+    in.seekg(0);
+    std::vector<std::uint8_t> file(file_size);
+    in.read(reinterpret_cast<char*>(file.data()), static_cast<std::streamsize>(file_size));
+    std::uint32_t magic = 0;
+    if (file.size() >= 4) {
+        std::memcpy(&magic, file.data(), 4);
+    }
+    if (magic == 0x1D3D154Fu && !self_to_elf(&file)) {
+        return {};
+    }
+    return sha256_hex(file.data(), file.size());
+}
 
 bool load_orbis_elf(const char* path, ElfImage* image, std::size_t arena) {
     std::ifstream in(path, std::ios::binary);
@@ -121,8 +204,15 @@ bool load_orbis_elf(const char* path, ElfImage* image, std::size_t arena) {
     in.read(reinterpret_cast<char*>(file.data()), static_cast<std::streamsize>(file_size));
     static const unsigned char kElfMag[4] = {0x7f, 'E', 'L', 'F'};
     if (file.size() < sizeof(Elf64_Ehdr) || std::memcmp(file.data(), kElfMag, 4) != 0) {
-        host_log("%s is not an ELF (decrypt SELF first)", path);
-        return false;
+        std::uint32_t magic = 0;
+        if (file.size() >= 4) {
+            std::memcpy(&magic, file.data(), 4);
+        }
+        if (magic != 0x1D3D154Fu || !self_to_elf(&file)) {
+            host_log("%s is not an ELF (decrypt SELF first)", path);
+            return false;
+        }
+        host_log("%s is a SELF; the ELF is unpacked from its segments", path);
     }
 
     image->sha256 = sha256_hex(file.data(), file.size());

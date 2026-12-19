@@ -83,6 +83,7 @@ bool option_on(const std::string& option, bool* known) {
     if (option == "graphics.shadow_resolution") return shadow_resolution_on();  // F10 > GRAPHICS (and Performance mode), read once
     if (option == "camera.fov_wide") return host_settings().fov_scale > 1.0f;  // then live (engine/camera.cpp)
     if (option == "graphics.render_scale") return render_scale_plan(nullptr);  // Upscaling and its quality, read once
+    if (option == "graphics.ssao_fullres") return render_scale_ao_fullres_planned();  // then live (engine/render_scale.cpp)
     if (option == "plugin.scene_rgba8") return scene_look_colour_8bit();  // a plugin's scene_colour_bits (the Bloodborne PS1's), then live
     *known = false;
     return false;
@@ -514,6 +515,26 @@ Manifest velomap_manifest() {
     return m;
 }
 
+// ssao-scale, Bloodborne's own SSAO render targets (depth + AO output) at full
+// internal render resolution instead of half: SSAO::Initialize (0x1266590)
+// halves the scene's width and height with `shr esi, 1` (0x12665df) and
+// `shr edx, 1` (0x12665e7) before allocating its targets (+0x10/+0x28/+0x30/
+// +0x48 depth/+0x50 output); SSAO::DrawVer2 (0x126a480) queries GetWidth() and
+// GetHeight() dynamically. Active while an upscaler downscales 3D so SSAO avoids
+// double downscaling; restored to half-res at native resolution.
+Manifest ssao_scale_manifest() {
+    Manifest m;
+    m.name = "ssao-scale";
+    m.title = "Full internal-res SSAO";
+    m.eboot = kEboot109Sha256;
+    m.description = "SSAO depth and output targets at full internal render resolution when upscaling";
+    m.option = "graphics.ssao_fullres";
+    m.order = 9160;
+    m.sites.push_back(Site{"ssao-full-w", 0x012665df, {0xd1, 0xee}, {0x90, 0x90}, true, {}});
+    m.sites.push_back(Site{"ssao-full-h", 0x012665e7, {0xd1, 0xea}, {0x90, 0x90}, true, {}});
+    return m;
+}
+
 // scene-rgba8, the scene's colour targets in 8 bits a channel (plugin API 18
 // scene_colour_bits: the Bloodborne PS1's 8-bit colour): Kyo's "rgba8f color space
 // (Perf Increase)" patch, site for site (its file, patches/rgba8f-color-space.toml,
@@ -790,6 +811,7 @@ std::vector<Manifest> built_in_manifests() {
     out.push_back(shadow_resolution_manifest());
     out.push_back(hd_motion_blur_manifest());
     out.push_back(velomap_manifest());
+    out.push_back(ssao_scale_manifest());
     out.push_back(scene_rgba8_manifest());
     out.push_back(old_hunters_manifest());
     out.push_back(dpad_first_item_manifest());
@@ -968,7 +990,11 @@ void patch_manifests_apply(ElfImage* image) {
         read.push_back(std::move(m));
     }
     for (Manifest& b : built_in_manifests()) {
-        if (b.eboot != image->sha256) continue;
+        // Built-ins are written for the reference 1.09 build, whose layout
+        // every known 1.09 regional build shares.
+        if (b.eboot != image->sha256 && !(b.eboot == kEboot109Sha256 && image->known_109)) {
+            continue;
+        }
         if (std::none_of(read.begin(), read.end(), [&](const Manifest& m) { return m.name == b.name; })) {
             g_built_in.insert(b.name);
             read.push_back(std::move(b));

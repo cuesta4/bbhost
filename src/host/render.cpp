@@ -13,14 +13,20 @@
 #include "engine/render_scale.h"
 #include "engine/texture_origin.h"
 #include "host/clip_control.h"
+#include "host/color_grading.h"
 #include "host/copy_census.h"
 #include "host/full_write.h"
 #include "host/gpu_internal.h"
+#include "host/sparse_mirror.h"
+#include "host/shader_objects.h"
+#include "host/particle_vrs.h"
+#include "host/ssao_denoise.h"
 #include "host/options.h"
 #include "host/render_hooks.h"
 #include "host/scene_look.h"
 #include "host/settings.h"
 #include "host/upscaler.h"
+#include "host/dlss_trace.h"
 #include "host/pixel_cutaway.h"
 #include "host/vertex_cutaway.h"
 #include "host/vertex_snap.h"
@@ -52,6 +58,12 @@
 #include "host/gx_tables_ring.h"
 #include "host/draw_capture.h"
 #include "host/shaders/particleargs.spv.h"
+#include "engine/yebis_bind.h"
+#include "gcn/half.h"
+#include "host/shaders/yebis_coc_frag.spv.h"
+#include "host/shaders/yebis_dof_frag.spv.h"
+#include "host/shaders/yebis_glare_frag.spv.h"
+#include "host/shaders/yebis_down_frag.spv.h"
 #include "host/shaders/gbuffer_flat_frag.spv.h"
 #include "gcn/container.h"
 #include "gcn/gs_vertex.h"
@@ -97,6 +109,7 @@ bool hs_constant_factors(const gcn::Program& p, float out[6]);
 }  // namespace
 
 void publish_memo_report();  // BBHOST_RUN_LOOKUPS: the run's publications (below, beside publish_run_targets_locked)
+void run_forget_recorded_locked();
 
 namespace gpu {
 // What a draw resolved, as its digest (RunDigest) keeps it: the run commit's
@@ -358,7 +371,16 @@ struct GfxPipeline {
     // Once made, changed only by the command processor adopting an optimized relink (apply_relinks_locked), or
     // creating a deferred fallback under the readers' lock: stage 4b's pool reads it through handle_of().
     VkPipeline pipeline = VK_NULL_HANDLE;
+    std::shared_ptr<const ObjectDraw> objects;
+    std::shared_ptr<const ObjectDraw> fx_objects;  // 2x2 VRS premultiplied accumulation into private RGBA16F field
     ShaderStage vs, ps, gs;
+    // A stage stores through a shader (image_store, buffer_store): the lazy
+    // pass barriers pay the barrier around its passes. -1: not looked at yet.
+    std::int8_t stores = -1;
+    bool particle = false;
+    std::uint8_t fx_write_targets = 0;  // bit t: writes RGB of target t in the filtered particle VRS path
+    bool fx_writes_scene_alpha = false;  // target 0 mask includes alpha with a non-identity alpha blend
+    std::uint32_t fx_alpha_eq = 0;       // packed (srcA | dstA<<8 | opA<<16) of target 0 for diagnostics
     // A pass of the game's velocity map (the motion blur's) by its pixel
     // shader, for the upscaler's motion (upscale_pass.cpp): the scale its
     // velocity is written with is that shader's constant `velo_dw` (and the
@@ -410,6 +432,7 @@ struct GfxPipeline {
     // the geometry stage above instead.
     bool gs_as_vs = false;
     bool gs_es_input = false;  // its ES takes Vulkan vertex input (a triangle GS's: the OnePass cube shadows')
+    std::vector<uint32_t> gs_vs_words;
     VkShaderModule gs_vs_module = VK_NULL_HANDLE;
     std::uint32_t gs_vertices = 0;  // a particle's vertices: one strip of them (gs_strip), or quads
     bool gs_strip = false;
@@ -450,6 +473,12 @@ struct GfxPipeline {
     std::uint32_t clip_discard = 0;
     std::uint32_t table_reads[2] = {~0u, ~0u};  // user-data slots the VS / PS read, or whose tables they read (table_slots_read)
     std::uint32_t user_reads[2] = {~0u, ~0u};   // user-data dwords the VS / PS touch at all, as data too (table_slots_read's `any`)
+    // BBHOST_USER_PUSH: each stage takes its user SGPRs from push constants
+    // (its slot of the 128 bytes) instead of its params block, which still
+    // carries them. Set at the build from the draw state, as the stages'
+    // options are (build_gfx_pipeline): the vertex slot never pushes on a
+    // tessellation or geometry pipeline, the pixel slot always may.
+    bool vs_user_push = false, ps_user_push = false;
     std::uint64_t draws = 0;   // draws bound to it (under g.mu)
     std::uint64_t gx_draws = 0, token_draws = 0;  // of them: rendered from GX records, from host-draw tokens
     std::string name;
@@ -520,6 +549,7 @@ inline bool lean_building_of(GfxPipeline& pl) { return std::atomic_ref<bool>(pl.
 inline VkPipeline handle_of(const GfxPipeline& pl) {
     return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.pipeline)).load(std::memory_order_acquire);
 }
+inline bool ready(const GfxPipeline& pl) { return pl.objects || handle_of(pl); }
 inline VkPipeline generic_of(const GfxPipeline& pl) {
     return std::atomic_ref<VkPipeline>(const_cast<VkPipeline&>(pl.generic)).load(std::memory_order_acquire);
 }
@@ -528,10 +558,12 @@ std::map<std::uint64_t, std::vector<std::uint32_t>> g_program_cache;  // code va
 
 struct Pass {
     bool active = false;
+    bool fx = false;  // rendering 2x2 particles into private RGBA16F scratch fields (host/particle_vrs.h)
     std::uint64_t key = 0;
     VkExtent2D extent{};
     std::uint64_t targets[9] = {};  // its attachments' bases (lazy pass barriers)
     int ntargets = 0;
+    bool stores = false;  // a draw of it stored through a shader (GfxPipeline::stores)
     bool profiled = false;  // BBHOST_GPU_PROFILE=3: a timestamp pair is open around it
     // Its attachments a draw of it has written so far: bit t colour slot t, bit
     // 8 depth or stencil (the feedback census, note_feedback_loops).
@@ -580,7 +612,7 @@ thread_local bool t_segment_follows = false;
 std::atomic<std::uint64_t> g_pass_restarts[2] = {};
 const std::string* g_pass_profile_name = nullptr;  // the profile name of the draw beginning the next pass (BBHOST_GPU_PROFILE=3)
 
-// ---- Lazy pass barriers (BBHOST_PASS_BARRIERS=lazy; off by default) ----
+// ---- Lazy pass barriers (BBHOST_PASS_BARRIERS=lazy; default on NVIDIA) ----
 // Every pass end put a full barrier behind it, attachment writes made visible
 // to everything after: ~45 a frame, ~2.5% of the Steam Deck's GPU frame and up
 // to 7% of the RTX 4070's (priced by leaving them all out). Ended between two
@@ -591,7 +623,7 @@ const std::string* g_pass_profile_name = nullptr;  // the profile name of the dr
 // RTX 4070: 5% less GPU at the seed's spawn; the Deck: no change. The
 // validation layer's synchronization checks find the same hazards either way
 // (3000 flips, the world included; none from passes), 59% of the barriers left out.
-// Off by default: with the targets compressed (BBHOST_RT_DCC) the Deck's world
+// Off by default on the Deck: with the targets compressed (BBHOST_RT_DCC) the world
 // went white in blocks within a minute, and with either alone it did not - a
 // read of a target this tracking does not see (a T# whose base is inside the
 // target rather than at it, or an image bound another way), which the
@@ -600,12 +632,9 @@ struct PassHazards {
     bool owed = false;
     std::unordered_set<std::uint64_t> written;  // attachment bases written since the last barrier
     std::unordered_set<std::uint64_t> sampled;  // texture bases sampled since the last barrier
+    bool stores = false;  // a pass ended since then stored through a shader: what it wrote is not tracked, the next pass pays
 };
 PassHazards g_hazards;
-const bool g_lazy_barriers = [] {
-    const char* e = std::getenv("BBHOST_PASS_BARRIERS");
-    return e && std::strcmp(e, "lazy") == 0;
-}();
 std::atomic<std::uint64_t> g_barriers_paid{0}, g_barriers_skipped{0}, g_barriers_mid_pass{0};
 
 std::atomic<std::uint64_t> g_rt_created{0}, g_untraced_draws{0}, g_clears{0}, g_rt_copies{0};
@@ -1956,6 +1985,10 @@ void destroy_rt_image(RtImage& r) {
     invalidate_rt_views(r.base);
     if (r.managed_layout) g_managed_images.erase(r.image);
     defer_destroy_view(r.view);
+    if (r.depth_sample_view) {
+        defer_destroy_view(r.depth_sample_view);
+        r.depth_sample_view = VK_NULL_HANDLE;
+    }
     for (auto& [layer, view] : r.layer_views) defer_destroy_view(view);
     r.layer_views.clear();
     defer_destroy_image(r.image, r.memory);
@@ -2838,6 +2871,19 @@ VkImageView attachment_view(RtImage& r, std::uint32_t layer, std::uint32_t count
     return r.layer_views[layer] = view;
 }
 
+VkImageView depth_sample_view_locked(RtImage& r) {
+    if (!r.depth || !r.image) return VK_NULL_HANDLE;
+    if (r.format == VK_FORMAT_D32_SFLOAT || r.format == VK_FORMAT_D16_UNORM) return r.view;
+    if (r.depth_sample_view) return r.depth_sample_view;
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = r.image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = r.format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(g.device, &vci, nullptr, &r.depth_sample_view) != VK_SUCCESS) r.depth_sample_view = VK_NULL_HANDLE;
+    return r.depth_sample_view;
+}
+
 // ---- shaders ------------------------------------------------------------------
 // Shader programs by code address. Extraction scans memory for the Sony
 // footer and is far too slow per draw; the first 16 dwords of the code
@@ -3373,6 +3419,8 @@ struct DrawState {
     // Not recorded: a recipe's twin with distance a cone but none of the
     // rest is the live form (recipe_file::read).
     bool pixel_cut_live = false;
+    enum AlphaPass { None, Coc, Dof, Glare, Down } alpha_pass = None;
+    bool grade_output = false;
     // A plugin's draw into the G-buffer (kGxDrawGbuffer): the host's pixel
     // shader in place of the draw's (build_gfx_pipeline), targets 0-5 written
     // whole and the rest masked (fixed_state). Salted into the key like the
@@ -3561,7 +3609,9 @@ std::uint64_t pipeline_key(const DrawState& s, std::uint64_t vs_hash, std::uint6
         k.cb_shader_mask = s.cb_shader_mask;
         std::memcpy(k.ps_input_cntl, s.ps_input_cntl, sizeof(k.ps_input_cntl));
     }
-    return fnv1a(&k, bytes);
+    std::uint64_t key = fnv1a(&k, bytes);
+    if (gcn::user_push_on()) key ^= 0x75736870756bull;  // eligible stages read their user SGPRs from push constants
+    return key;
 }
 
 // Path-only translation cache: the resource paths of a program do not depend
@@ -4331,6 +4381,7 @@ bool use_pipeline_library() {
     }();
     return on && g.has_gpl && g_set_layouts;
 }
+bool shared_shader_stages() { return g.shader_objects || use_pipeline_library(); }
 // Set on the threads that build pipelines behind the game (the precompile
 // workers, the no-fallback variants' builders); the command processor's builds
 // are the ones a draw waits for.
@@ -4404,7 +4455,7 @@ struct PipelineBuildScope {
                  "waiting for another thread's library %.2f ms; stage translations %llu; the rest %.2f ms",
                  pl.name.c_str(), pl.lean ? " (no-fallback)" : pl.layout_only ? " (fallback, laid out)" : "",
                  static_cast<unsigned long long>(hle_video_flip_count()), us / 1000.0, what,
-                 pl.failed ? "failed" : pl.prebuilt ? "built at the start" : pl.library ? "linked" : pl.pipeline ? "whole" : "not created",
+                 pl.failed ? "failed" : pl.prebuilt ? "built at the start" : pl.objects ? "shader objects" : pl.library ? "linked" : pl.pipeline ? "whole" : "not created",
                  static_cast<unsigned long long>(dn[kWorkShaderLibrary]), du[kWorkShaderLibrary] / 1000.0,
                  static_cast<unsigned long long>(dn[kWorkInterfaceLibrary]), du[kWorkInterfaceLibrary] / 1000.0,
                  static_cast<unsigned long long>(dn[kWorkLink]), du[kWorkLink] / 1000.0, static_cast<unsigned long long>(dn[kWorkWhole]),
@@ -4480,6 +4531,14 @@ VkPipelineLayout stage_pipeline_layout(VkDescriptorSetLayout vs, VkDescriptorSet
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = g.bindless ? 4 : cb_push_on() ? 3 : 2;  // set 3: the global views and samplers
     plci.pSetLayouts = sets;
+    // BBHOST_USER_PUSH: the user SGPRs' slots (gpu.cpp's shared layout has
+    // them too). Declared whether these stages push or fall back.
+    static const VkPushConstantRange ranges[2] = {{VK_SHADER_STAGE_VERTEX_BIT, gcn::kUserPushOffsetVertex, gcn::kUserPushBytes},
+                                                  {VK_SHADER_STAGE_FRAGMENT_BIT, gcn::kUserPushOffsetPixel, gcn::kUserPushBytes}};
+    if (g.user_push) {
+        plci.pushConstantRangeCount = 2;
+        plci.pPushConstantRanges = ranges;
+    }
     VkPipelineLayout layout = VK_NULL_HANDLE;
     const auto t0 = std::chrono::steady_clock::now();
     const VkResult r = vkCreatePipelineLayout(g.device, &plci, nullptr, &layout);
@@ -4741,10 +4800,10 @@ void record_shader_created(int creator, const std::uint8_t* container, std::size
         // compiles at a first one) against 0.45 s of the command processor's
         // translations in a first session. The stage and pipeline manifests
         // make a later start's stages for the draws that need them.
-        if (stage == 1 && precompile_enabled() && use_pipeline_library() && (precompile_stage_mask() & 2)) {
+        if (stage == 1 && precompile_enabled() && shared_shader_stages() && (precompile_stage_mask() & 2)) {
             queue_ps_precompile(name, std::vector<std::uint8_t>(container, container + size));
         }
-        if (stage == 0 && precompile_enabled() && use_pipeline_library() && (precompile_stage_mask() & 1)) {
+        if (stage == 0 && precompile_enabled() && shared_shader_stages() && (precompile_stage_mask() & 1)) {
             queue_vs_precompile(name, std::vector<std::uint8_t>(container, container + size));
         }
     }
@@ -5072,6 +5131,7 @@ struct PsStageInputs {
     const std::vector<bool>* modes;
     const std::vector<std::uint8_t>* input_map;  // ps_input_locations
     std::uint32_t clip_discard = 0;              // TranslateOptions::ps_clip_discard
+    bool direct_mirror = false;
 };
 std::uint64_t ps_stage_key(const PsStageInputs& in) {
     std::uint64_t key = fnv1a(in.words->data(), in.words->size() * 4, 0x9e3779b97f4a7c15ull);
@@ -5082,6 +5142,8 @@ std::uint64_t ps_stage_key(const PsStageInputs& in) {
     key = fnv1a(in.input_map->data(), in.input_map->size(), key);
     if (in.clip_discard) key = fnv1a(&in.clip_discard, sizeof(in.clip_discard), key ^ 0xc11bd15cull);
     if (g.bindless) key ^= 0xb1d1e55b1d1e55ull;  // another translation
+    if (gcn::user_push_on()) key ^= 0x7573687073ull;  // BBHOST_USER_PUSH: the pixel stage pushes (translate.h)
+    if (in.direct_mirror) key ^= 0x6d6972726f727073ull;
     return dims_modes_key(key, *in.dims, *in.modes);
 }
 gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
@@ -5101,6 +5163,7 @@ gcn::TranslateOptions ps_translate_options(const PsStageInputs& in) {
     po.bindless = g.bindless;
     po.cb_ssbo = g.cb_ssbo;
     po.cb_no_fallback = in.no_fallback;
+    po.direct_mirror = in.direct_mirror;
     po.exec_known = g.exec_known;
     po.early_fragment_tests = in.early_fragment_tests;
     po.debug_ps = g_debug_ps_color;
@@ -5169,6 +5232,17 @@ bool spirv_early_tests_matter(const std::vector<std::uint32_t>& spirv) {
         i += n;
     }
     return kill && !depth;
+}
+// Whether a pixel shader can discard or write depth: unsafe for 2x2 coarse shading.
+bool spirv_ps_discards_or_writes_depth(const std::vector<std::uint32_t>& spirv) {
+    for (std::size_t i = 5; i < spirv.size();) {
+        const std::uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xffff;
+        if (n == 0) break;
+        if (op == 252 || op == 4416 || op == 5338) return true;  // OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation
+        if (op == 16 && n >= 3 && i + 2 < spirv.size() && spirv[i + 2] == 12) return true;  // OpExecutionMode DepthReplacing
+        i += n;
+    }
+    return false;
 }
 // Whether a module declares OpExecutionMode EarlyFragmentTests: what a pixel
 // shader was translated with, which a capture records for gcnlift.
@@ -5242,6 +5316,7 @@ struct VsStageInputs {
     bool tess_attrs = false;
     std::uint32_t tess_attr_vec4s = 8;
     std::uint32_t tess_window = 0;  // TranslateOptions::tess_window: the game's own hull runs
+    bool direct_mirror = false;
 };
 std::uint64_t vs_stage_key(const VsStageInputs& in) {
     std::uint64_t key = fnv1a(in.words->data(), in.words->size() * 4);
@@ -5276,6 +5351,10 @@ std::uint64_t vs_stage_key(const VsStageInputs& in) {
         }
     }
     if (g.bindless) key ^= 0xb1d1e55b1d1e55ull;  // another translation
+    // BBHOST_USER_PUSH: a plain vertex stage pushes (translate.h); the
+    // domain case in this key (tess_hw / domain_level above) never does.
+    if (gcn::user_push_on() && !in.tess_hw && !in.domain_level) key ^= 0x7573687673ull;
+    if (in.direct_mirror) key ^= 0x6d6972726f727673ull;
     return dims_modes_key(key, *in.dims, *in.modes);
 }
 // The host tessellator's LS as a vertex stage, by what its
@@ -5713,7 +5792,7 @@ bool recipe_recordable(const DrawState& s) {
     // is recorded with its numbers (recipe_file version 6): left to its draws,
     // every effect's first sight compiled its twin on the command processor -
     // the plugins' hitches as fire, blood and smoke first appeared each start.
-    if (s.host_gbuffer) return false;  // its host pixel shader: not kept
+    if (s.host_gbuffer || s.alpha_pass) return false;  // its host pixel shader: not kept
     if (hlsl_salted(s)) return false;  // its edited shaders' stages: the run's own (DrawState::hlsl_salt)
     if (s.gs) return !t_pipeline_worker || (t_gs_programs[0] && t_gs_programs[1]);  // its ES and copy shader, as tessellation's programs
     if (!recipe_tessellated(s)) return true;
@@ -5774,7 +5853,7 @@ static_assert(sizeof(GfxFixedState) == 184, "a new GfxFixedState field: add it t
 // and the fixed state - where it links from libraries only what the libraries
 // take (depth, stencil, cull and front face are set per draw).
 std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, const GfxFixedState& f, const VertexInputPlan* vertex_input,
-                                   bool linked) {
+                                   bool linked, bool coarse) {
     struct Head {
         std::uint64_t vs, ps, vi;
         std::uint32_t linked, gs, topology, polygon, clamp, lean, layout_only, formats_from_params, clip_discard, raster_discard;
@@ -5782,7 +5861,7 @@ std::uint64_t pipeline_content_key(const GfxPipeline& pl, const DrawState& s, co
     h.vs = pl.vs_key;
     h.ps = pl.ps.module ? pl.ps_key : 0;
     h.vi = vertex_input ? vertex_input->hash : 0;
-    h.linked = linked ? 1u : 0u;
+    h.linked = linked ? 1u : coarse ? 2u : 0u;
     h.gs = pl.gs.module ? 1u : 0u;
     h.topology = static_cast<std::uint32_t>(f.topology);
     h.polygon = static_cast<std::uint32_t>(f.polygon_mode);
@@ -6066,11 +6145,16 @@ bool take_prebuilt(GfxPipeline& pl, std::uint64_t key) {
         pre = it->second;
         if (const auto r = g_pmanifest.by_key.find(key); r != g_pmanifest.by_key.end()) recipe = r->second;
     }
-    if (!pre->pipeline || pre->failed) return false;
+    if (!ready(*pre) || pre->failed) return false;
     if (pre->layout != pl.layout) {  // the same stages lay out alike: a pipeline layout made for another set
         g_pmanifest.layout_differs.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    pl.objects = pre->objects;
+    pl.fx_objects = pre->fx_objects;
+    pl.fx_write_targets = pre->fx_write_targets;
+    pl.fx_writes_scene_alpha = pre->fx_writes_scene_alpha;
+    pl.fx_alpha_eq = pre->fx_alpha_eq;
     pl.pipeline = pre->pipeline;
     pl.library = pre->library;
     pl.generic = pre->generic;
@@ -6149,6 +6233,7 @@ gcn::TranslateOptions vs_translate_options(const VsStageInputs& in, const gcn::P
     vo.bindless = g.bindless;
     vo.cb_ssbo = g.cb_ssbo;
     vo.cb_no_fallback = in.no_fallback;
+    vo.direct_mirror = in.direct_mirror;
     vo.exec_known = g.exec_known;
     if (in.tess_hw || in.domain_level) {
         // A domain shader has no vertex input: its control points come from
@@ -6270,9 +6355,10 @@ VkDescriptorSetLayout tess_native_set_layout(const gcn::TranslateResult& ls, con
 
 // The pipeline layout: the vertex and pixel stages' sets, the shared sets 2
 // and 3 (an empty layout where the device has neither), and set 4.
+VkDescriptorSetLayout g_empty_layout = VK_NULL_HANDLE;
 VkPipelineLayout tess_native_pipeline_layout(VkDescriptorSetLayout vs, VkDescriptorSetLayout ps, VkDescriptorSetLayout tess) {
     std::lock_guard<std::mutex> lk(g_stage_layout_mu);
-    static VkDescriptorSetLayout empty = VK_NULL_HANDLE;  // under g_stage_layout_mu
+    auto& empty = g_empty_layout;  // under g_stage_layout_mu
     if (!empty) {
         VkDescriptorSetLayoutCreateInfo eci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         if (vkCreateDescriptorSetLayout(g.device, &eci, nullptr, &empty) != VK_SUCCESS) return VK_NULL_HANDLE;
@@ -6283,6 +6369,14 @@ VkPipelineLayout tess_native_pipeline_layout(VkDescriptorSetLayout vs, VkDescrip
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plci.setLayoutCount = 5;
     plci.pSetLayouts = sets;
+    // BBHOST_USER_PUSH: as stage_pipeline_layout's - a native hull pipeline's
+    // pixel stage still pushes; its tessellation stages fall back.
+    static const VkPushConstantRange ranges[2] = {{VK_SHADER_STAGE_VERTEX_BIT, gcn::kUserPushOffsetVertex, gcn::kUserPushBytes},
+                                                  {VK_SHADER_STAGE_FRAGMENT_BIT, gcn::kUserPushOffsetPixel, gcn::kUserPushBytes}};
+    if (g.user_push) {
+        plci.pushConstantRangeCount = 2;
+        plci.pPushConstantRanges = ranges;
+    }
     VkPipelineLayout layout = VK_NULL_HANDLE;
     const auto t0 = std::chrono::steady_clock::now();
     const VkResult r = vkCreatePipelineLayout(g.device, &plci, nullptr, &layout);
@@ -6448,6 +6542,8 @@ std::atomic<std::uint64_t> g_pixel_cut_twins{0}, g_pixel_cut_refused{0};  // the
 constexpr std::uint64_t kSnapSalt = 0x5a4a9c11ull;
 constexpr std::uint64_t kGbufferSalt = 0x6b0ffe12ull;  // DrawState::host_gbuffer
 constexpr std::uint64_t kPixelCutSalt = 0x7c11ac03ull;  // DrawState::pixel_cut
+constexpr std::uint64_t kAlphaSalt = 0x21fb05ce87159a30ull;
+constexpr std::uint64_t kGradeSalt = 0xc74d4b96d342879bull;
 
 // The map's G-buffer draws mark the stencil, and the lights test it: a
 // pixel left unmarked is not lit, and the lights shade each mark's surfaces
@@ -6768,6 +6864,7 @@ bool build_gs_vertex_stage(GfxPipeline& pl, std::string& why) {
                  "%zu words",
                  pl.name.c_str(), st.vertices, st.strip ? "one strip" : "quads", st.path_emits, st.spirv.size());
     }
+    if (g.shader_objects) pl.gs_vs_words = std::move(st.spirv);
     return true;
 }
 
@@ -7405,7 +7502,7 @@ bool build_tess_native_stages(GfxPipeline& pl, const DrawState& s, const VertexI
             why = "hull module";
             return false;
         }
-        if (hlsl_on()) pl.tess_hull_spirv = lifted.spirv;
+        if (hlsl_on() || g.shader_objects) pl.tess_hull_spirv = lifted.spirv;
         pl.tess_hs = ref;
         pl.tess_hs.spirv.clear();  // the bindings are what the draws read
         pl.tess_hs.spirv.shrink_to_fit();
@@ -7554,8 +7651,12 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
                                 const std::vector<std::pair<std::uint32_t, bool>>& vs_dims,
                                 const std::vector<std::pair<std::uint32_t, bool>>& ps_dims,
                                 const std::vector<bool>& vs_sampler_modes, const std::vector<bool>& ps_sampler_modes,
-                                bool cb_no_fallback, const VertexInputPlan* vertex_input, bool create = true, bool layout_only = false) {
+                                bool cb_no_fallback, const VertexInputPlan* vertex_input, bool create = true, bool layout_only = false,
+                                unsigned mirror_stages = 0) {
     pl.name = vs_name + "+" + ps_name;
+    if (s.grade_output) pl.name += "+grade";
+    // Point emitters and one-control-point particle patches. Triangle GS draws are cube shadows.
+    pl.particle = (s.gs && s.prim == 1) || ((s.tess_hw || s.domain_level) && !s.tess_hull && s.tess_control_points == 1);
     pl.lean = cb_no_fallback;
     pl.hlsl_salted = false;  // set by each lifted stage keyed with its edited shaders' salt
     const PipelineBuildScope build_scope(pl, create ? "built" : "laid out");
@@ -7575,8 +7676,9 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     // a draw that has to create it (fallback_for_draw).
     const bool stage_lean = cb_no_fallback || layout_only;
     pl.layout_only = layout_only;
-    recipe_note_build(pl, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
-                      cb_no_fallback, layout_only, vertex_input);
+    if (!mirror_stages)
+        recipe_note_build(pl, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
+                          cb_no_fallback, layout_only, vertex_input);
     auto fail = [&](const std::string& why) -> GfxPipeline& {
         host_log("render: pipeline %s: %s", pl.name.c_str(), why.c_str());
         pl.failed = true;
@@ -7598,7 +7700,29 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     // own locations (vs_output_links).
     const bool has_ps = !ps_words.empty();
     std::uint32_t clip_discard = 0;
-    if (has_ps) {
+    if (s.alpha_pass) {
+        auto& host = pl.ps.fresh();
+        if (s.alpha_pass == DrawState::Coc) {
+            host.spirv.assign(std::begin(k_yebis_coc_frag_spv), std::end(k_yebis_coc_frag_spv));
+            host.ps_inputs = {0};
+        } else if (s.alpha_pass == DrawState::Glare) {
+            host.spirv.assign(std::begin(k_yebis_glare_frag_spv), std::end(k_yebis_glare_frag_spv));
+            host.ps_inputs = {0};
+        } else if (s.alpha_pass == DrawState::Down) {
+            host.spirv.assign(std::begin(k_yebis_down_frag_spv), std::end(k_yebis_down_frag_spv));
+            host.ps_inputs = {0};
+        } else {
+            host.spirv.assign(std::begin(k_yebis_dof_frag_spv), std::end(k_yebis_dof_frag_spv));
+            host.ps_inputs = {0, 1};
+        }
+        for (unsigned i = 0; i < (s.alpha_pass >= DrawState::Glare ? 1u : 3u); ++i) {
+            host.images.emplace_back().binding = gcn::kBindingImage0 + i;
+            host.samplers.emplace_back().binding = gcn::kBindingSampler0 + i;
+            host.image_at[i] = host.sampler_at[i] = i;
+        }
+        pl.ps_key = kAlphaSalt + s.alpha_pass;
+        if (!make_module(host.spirv, pl.ps.module)) return fail("YEBIS PS module");
+    } else if (has_ps) {
         t_stage = std::chrono::steady_clock::now();
         // Input k is read at the location of the param register the input map
         // names (ps_input_locations), whatever vertex shader writes it. FLAT_SHADE
@@ -7616,7 +7740,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         clip_discard = ps_clip_discard_count(s.vs_out_cntl, vs_words, ps_input_map);
         const bool early_fragment_tests = !(s.depth_control & 5) && !clip_discard && ps_early_tests_matter(ps_words) != 0;
         const PsStageInputs ps_in{&ps_words, s.ps_rsrc1, s.ps_rsrc2, s.ps_input_ena, ps_flat_mask, early_fragment_tests, stage_lean,
-                                  &ps_dims, &ps_sampler_modes, &ps_input_map, clip_discard};
+                                  &ps_dims, &ps_sampler_modes, &ps_input_map, clip_discard, (mirror_stages & 2) != 0};
         const bool ps_lift = stage_lean && decomp_selects(ps_name);
         std::uint64_t ps_key = lift_key(ps_stage_key(ps_in), ps_lift);
         // Its lift rewritten for rebuilt motion vectors: one per setting (velo_variant).
@@ -7626,7 +7750,10 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         const std::uint64_t ps_salt = ps_lift ? s.hlsl_salt[kSaltPs] : 0;
         ps_key = salted_key(ps_key, ps_salt);
         if (ps_salt) pl.hlsl_salted = true;
-        const bool ps_noted = !t_replaying && !ps_salt;  // the manifest's and the precompile's and the sweep's notes
+        // Stage-only recipes don't include the extra lookup. The pipeline
+        // recipe below records the fused variant and can prebuild it.
+        if (s.grade_output) ps_key ^= kGradeSalt;
+        const bool ps_noted = !t_replaying && !ps_salt && !ps_in.direct_mirror && !s.grade_output;
         pl.ps_key = ps_key;
         const bool ps_cacheable = g_stage_cache_on;
         const std::shared_ptr<const CachedStage> ps_hit = ps_cacheable ? cached_stage(ps_key) : nullptr;
@@ -7643,7 +7770,8 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         } else {
             const gcn::Program ps_prog = gcn::decode(ps_words.data(), ps_words.size());
             if (!ps_prog.errors.empty()) return fail("PS decode: " + ps_prog.errors[0].what);
-            const gcn::TranslateOptions po = ps_translate_options(ps_in);
+            gcn::TranslateOptions po = ps_translate_options(ps_in);
+            po.grade_output = s.grade_output;
             pl.ps.fresh() = translate_cached(ps_prog, po);
             note_ps_early_tests(ps_words, pl.ps.meta().spirv);
             if (ps_noted) note_sweep_hit(ps_key);
@@ -7769,12 +7897,19 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     // A native hull pipeline's vertex input is its LS's: the domain shader in
     // the vertex slot is translated as the ring path's is, without any.
     const VertexInputPlan* const vs_input = s.tess_native || s.gs ? nullptr : vertex_input;
-    const bool vs_formats_from_params = vs_input && g_vertex_format_params && use_pipeline_library() &&
+    const bool vs_formats_from_params = vs_input && g_vertex_format_params && shared_shader_stages() &&
                                         gcn::vertex_formats_from_params_supported(vs_input->elements);
     pl.vs_formats_from_params = vs_formats_from_params;
     pl.clip_discard = clip_discard;
     if (clip_discard) note_clip_discard_pipeline(pl.name, clip_discard);
     pl.tess_hw = s.tess_hw;
+    // BBHOST_USER_PUSH (translate.h): the vertex slot pushes only as a plain
+    // vertex stage - vs_translate_options gives a tessellation draw's domain
+    // stage a role, and a geometry draw's stage the GS's - and the pixel slot
+    // pushes whenever the switch is on. The stages' translations and lifts
+    // decide the same from their options, on a cache hit or a fresh build.
+    pl.vs_user_push = gcn::user_push_on() && !s.tess_hw && !s.domain_level && !s.tess_native && !s.gs;
+    pl.ps_user_push = gcn::user_push_on() && has_ps;
     pl.tess_control_points = s.tess_control_points;
     const std::uint32_t vs_out_cntl =
         s.vs_out_cntl | (clip_discard ? gcn::TranslateOptions::kVsOutCntlClipVarying |
@@ -7783,7 +7918,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     const VsStageInputs vs_in{&vs_words, &fetch_words, s.vs_rsrc1, s.vs_rsrc2, vs_out_cntl, vs_input ? &vs_input->elements : nullptr,
                               vs_formats_from_params, stage_lean, &vs_dims, &vs_sampler_modes, s.domain_level,
                               s.tess_hw,    s.tess_control_points, s.tess_quads, s.tess_cw, s.tess_spacing, s.tess_attrs, s.tess_attr_vec4s,
-                              s.tess_window};
+                              s.tess_window, (mirror_stages & 1) != 0};
     // BBHOST_DECOMP: the no-fallback variant of a selected vertex shader on
     // vertex input runs its lift, under a key of its own - and so does one
     // that calls no fetch shader at all (its inputs are the vertex and
@@ -7823,7 +7958,7 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
     if (gs_lift) vs_key = salted_key(vs_key, s.hlsl_salt[kSaltEs]);
     const bool vs_salted = vs_salt || (ds_native && (s.hlsl_salt[kSaltLs] | s.hlsl_salt[kSaltHs])) || (gs_lift && s.hlsl_salt[kSaltEs]);
     if (vs_salted) pl.hlsl_salted = true;
-    const bool vs_noted = !t_replaying && !vs_salted;
+    const bool vs_noted = !t_replaying && !vs_salted && !vs_in.direct_mirror;
     pl.vs_key = vs_key;
     const bool vs_cacheable = g_stage_cache_on;
     const std::shared_ptr<const CachedStage> vs_hit = vs_cacheable ? cached_stage(vs_key) : nullptr;
@@ -8231,10 +8366,10 @@ GfxPipeline& build_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const std::
         // vertex shader it runs with. (Libraries laid out with their own set only,
         // a null or empty set in the other stage's slot and independent sets,
         // fast-linked into pipelines that lost the device on the RTX 4070 driver.)
-        pl.set_layouts[0] = use_pipeline_library() ? g.gfx_set_layout : stage_set_layout(pl.vs.meta());
+        pl.set_layouts[0] = shared_shader_stages() ? g.gfx_set_layout : stage_set_layout(pl.vs.meta());
         // Under libraries both sets take the shared layout, so a vertex shader's
         // pre-rasterization library does not depend on its pixel shader (step 6b).
-        pl.set_layouts[1] = use_pipeline_library() ? g.gfx_set_layout : stage_set_layout(pl.ps.meta());  // params only without a PS
+        pl.set_layouts[1] = shared_shader_stages() ? g.gfx_set_layout : stage_set_layout(pl.ps.meta());  // params only without a PS
         pl.layout = pl.set_layouts[0] && pl.set_layouts[1] ? stage_pipeline_layout(pl.set_layouts[0], pl.set_layouts[1]) : VK_NULL_HANDLE;
         if (pl.tess_set_layout) {  // a native hull pipeline's, or a particle LS's constant buffers
             pl.layout = pl.set_layouts[0] && pl.set_layouts[1] ? tess_native_pipeline_layout(pl.set_layouts[0], pl.set_layouts[1], pl.tess_set_layout)
@@ -9297,7 +9432,7 @@ void replay_recipe(Precompiler& w, const std::shared_ptr<const PipelineRecipe>& 
     t_tess_ls_fetch = nullptr;
     t_library_owner = nullptr;
     t_replaying = false;
-    ok = ok && key != 0 && pl->pipeline;
+    ok = ok && key != 0 && ready(*pl);
     // The host tessellator's LS passes the recorded draws ran: their compute
     // pipelines too, or a draw builds them on the command processor.
     if (ok) ls_pass_prebuild(r);
@@ -9505,6 +9640,25 @@ const bool g_eft_twins = [] {
 }();
 std::atomic<std::uint64_t> g_eft_twins_built{0};
 
+VkPipeline warm_vertex(const ShaderStage& vs, VkPipelineLayout layout, const VkDescriptorSetLayout* sets, bool keep = true) {
+    if (g.shader_objects && shader_object(VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, vs.meta().spirv, {}))
+        return kLibraryWarmed;
+    if (!use_pipeline_library()) return VK_NULL_HANDLE;
+    return pre_raster_library(vs, {}, VK_POLYGON_MODE_FILL, false, layout, sets, nullptr, nullptr, keep);
+}
+
+VkPipeline warm_fragment(const gcn::TranslateResult& meta, VkShaderModule module, VkDescriptorSetLayout set, VkPipelineLayout layout,
+                         bool keep = true) {
+    if (g.shader_objects) {
+        VkPipelineShaderStageCreateInfo info{};
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave{};
+        fragment_stage_wave(meta, info, wave);
+        if (shader_object(VK_SHADER_STAGE_FRAGMENT_BIT, 0, meta.spirv, info)) return kLibraryWarmed;
+    }
+    if (!use_pipeline_library()) return VK_NULL_HANDLE;
+    return fragment_library(meta, module, set, layout, nullptr, keep);
+}
+
 // An edited shader of a program compiled ahead (host/shader_overrides.h):
 // beside the game's own stage `key`, its lifted variant under the program's
 // salt as it stands now - the key a draw makes with that salt - with its
@@ -9536,7 +9690,7 @@ void precompile_salted(const std::string& name, std::uint64_t key, bool vertex, 
     cache_stage(skey, st.meta(), st.module, true);
     const RunOnlyCache run_only(true);
     t_library_owner = name.c_str();
-    if (use_pipeline_library()) library(st);
+    if (shared_shader_stages()) library(st);
     t_library_owner = nullptr;
 }
 
@@ -9643,13 +9797,13 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     }
     if (!job.sweep) w.translate_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
     const auto t1 = std::chrono::steady_clock::now();
-    const bool libraries = use_pipeline_library();  // without them the stage alone (precompile_enabled)
+    const bool libraries = shared_shader_stages();  // without them the stage alone (precompile_enabled)
     const VkDescriptorSetLayout set = g.gfx_set_layout;  // both sets take the shared layout under libraries (build_gfx_pipeline)
     const VkPipelineLayout layout = set && libraries ? stage_pipeline_layout(g.gfx_set_layout, set) : VK_NULL_HANDLE;
     dump_spirv("precompile-" + job.name, stage.meta().spirv);
     t_library_owner = job.name.c_str();
     const VkPipeline library = !libraries ? kLibraryWarmed
-                               : layout   ? fragment_library(stage.meta(), stage.module, set, layout, nullptr, !job.sweep)
+                               : layout   ? warm_fragment(stage.meta(), stage.module, set, layout, !job.sweep)
                                           : VK_NULL_HANDLE;
     t_library_owner = nullptr;
     if (!job.sweep) w.library_us.fetch_add(pl_us_since(t1), std::memory_order_relaxed);
@@ -9686,7 +9840,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
             if (ok && cacheable) cache_stage(twin_key, twin, twin_module, stage.lifted);
         }
         t_library_owner = job.name.c_str();
-        ok = ok && (!libraries || fragment_library(twin, twin_module, set, layout, nullptr, !job.sweep) != VK_NULL_HANDLE);
+        ok = ok && (!libraries || warm_fragment(twin, twin_module, set, layout, !job.sweep) != VK_NULL_HANDLE);
         t_library_owner = nullptr;
         // Uncached, the module served the library build only.
         if (!have && !cacheable && twin_module) vkDestroyShaderModule(g.device, twin_module, nullptr);
@@ -9697,7 +9851,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
     if (lift && cacheable) {
         const gcn::TranslateOptions options = ps_translate_options(in);
         precompile_salted(job.name, key, false, prog, options, nullptr, [&](const ShaderStage& st) {
-            if (!layout || !fragment_library(st.meta(), st.module, set, layout)) return false;
+            if (!layout || !warm_fragment(st.meta(), st.module, set, layout)) return false;
             if (!twin_key) return true;
             gcn::TranslateResult twin = st.meta();
             VkShaderModule twin_module = VK_NULL_HANDLE;
@@ -9706,7 +9860,7 @@ void precompile_ps(Precompiler& w, const PrecompileJob& job) {
             spirv_drop_early_fragment_tests(twin.spirv);
             if (!make_module(twin.spirv, twin_module)) return false;
             cache_stage(salted_twin, twin, twin_module, true);
-            return fragment_library(twin, twin_module, set, layout) != VK_NULL_HANDLE;
+            return warm_fragment(twin, twin_module, set, layout) != VK_NULL_HANDLE;
         });
     }
     if (job.sweep) {
@@ -9819,16 +9973,15 @@ void precompile_manifest(const ManifestStage& m) {
         ok = stage.meta().ok() && make_module(stage.meta().spirv, stage.module);
         if (ok && g_stage_cache_on) cache_stage(key, stage.meta(), stage.module, stage.lifted);
     }
-    if (ok && !m.tess_hw && !m.domain_level && use_pipeline_library()) {
+    if (ok && !m.tess_hw && !m.domain_level && shared_shader_stages()) {
         const VkDescriptorSetLayout set = g.gfx_set_layout;  // both sets take the shared layout under libraries
         const VkDescriptorSetLayout sets[2] = {set, set};
         const VkPipelineLayout layout = set ? stage_pipeline_layout(set, set) : VK_NULL_HANDLE;
         t_library_owner = m.name.c_str();
         if (m.stage) {
-            ok = layout && fragment_library(stage.meta(), stage.module, set, layout) != VK_NULL_HANDLE;
+            ok = layout && warm_fragment(stage.meta(), stage.module, set, layout) != VK_NULL_HANDLE;
         } else {
-            const ShaderStage no_gs;
-            ok = layout && pre_raster_library(stage, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets) != VK_NULL_HANDLE;
+            ok = layout && warm_vertex(stage, layout, sets) != VK_NULL_HANDLE;
         }
         t_library_owner = nullptr;
     }
@@ -9837,10 +9990,9 @@ void precompile_manifest(const ManifestStage& m) {
         const VkDescriptorSetLayout set = g.gfx_set_layout;
         const VkDescriptorSetLayout sets[2] = {set, set};
         const VkPipelineLayout layout = set ? stage_pipeline_layout(set, set) : VK_NULL_HANDLE;
-        const ShaderStage no_gs;
         if (m.stage) {
             precompile_salted(m.name, key, false, prog, ps_translate_options(m.ps_inputs()), nullptr, [&](const ShaderStage& st) {
-                return layout && fragment_library(st.meta(), st.module, set, layout) != VK_NULL_HANDLE;
+                return layout && warm_fragment(st.meta(), st.module, set, layout) != VK_NULL_HANDLE;
             });
         } else if (m.tess_hw) {  // a domain shader on the host's tessellator: no library of its own
             gcn::TessLift tl;
@@ -9850,7 +10002,7 @@ void precompile_manifest(const ManifestStage& m) {
         } else {
             precompile_salted(m.name, key, true, prog, vs_translate_options(m.vs_inputs(), m.fetch_words.empty() ? nullptr : &fetch_prog), nullptr,
                               [&](const ShaderStage& st) {
-                                  return layout && pre_raster_library(st, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets) != VK_NULL_HANDLE;
+                                  return layout && warm_vertex(st, layout, sets) != VK_NULL_HANDLE;
                               });
         }
     }
@@ -9928,7 +10080,7 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
     // formats as constants (build_gfx_pipeline's vs_formats_from_params), which
     // only the draw's vertex buffers give: nothing to make ahead but the ones
     // with no vertex inputs.
-    if (!use_pipeline_library() && !fetchless) return give_up("formats are the draw's without pipeline libraries");
+    if (!shared_shader_stages() && !fetchless) return give_up("formats are the draw's without pipeline libraries");
     if (inputs > 16 || input_table + inputs * 4 > c.size()) return give_up("an input table past 16 entries or the container");
     Precompiler::VsRecord rec;
     for (std::size_t k = 0; k < inputs; ++k) {
@@ -9998,14 +10150,13 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
         }
         if (!job.sweep) w.vs_translate_us.fetch_add(pl_us_since(tb), std::memory_order_relaxed);
         const auto t1 = std::chrono::steady_clock::now();
-        const bool libraries = use_pipeline_library();  // without them the stage alone (precompile_enabled)
+        const bool libraries = shared_shader_stages();  // without them the stage alone (precompile_enabled)
         const VkDescriptorSetLayout sets[2] = {g.gfx_set_layout, g.gfx_set_layout};  // both sets take the shared layout under libraries
         const VkPipelineLayout layout = libraries ? stage_pipeline_layout(g.gfx_set_layout, g.gfx_set_layout) : VK_NULL_HANDLE;
-        const ShaderStage no_gs;
         t_library_owner = job.name.c_str();
         const VkPipeline library =
             !libraries ? kLibraryWarmed
-            : layout   ? pre_raster_library(stage, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets, nullptr, nullptr, !job.sweep)
+            : layout   ? warm_vertex(stage, layout, sets, !job.sweep)
                        : VK_NULL_HANDLE;
         t_library_owner = nullptr;
         if (job.sweep && stage.module) vkDestroyShaderModule(g.device, stage.module, nullptr);  // it served the library build only
@@ -10017,7 +10168,7 @@ void precompile_vs(Precompiler& w, const PrecompileJob& job) {
         // The program's edited shaders: its variant beside it.
         if (lift && cacheable) {
             precompile_salted(job.name, key, true, prog, vs_translate_options(in, nullptr), nullptr, [&](const ShaderStage& st) {
-                return layout && pre_raster_library(st, no_gs, VK_POLYGON_MODE_FILL, false, layout, sets) != VK_NULL_HANDLE;
+                return layout && warm_vertex(st, layout, sets) != VK_NULL_HANDLE;
             });
         }
         return true;
@@ -10138,6 +10289,7 @@ std::string sweep_stamp() {
     char buf[256];
     std::snprintf(buf, sizeof(buf), "translator %s\ndevice %08x:%08x:%08x:%s\n", translator_fingerprint(), props.vendorID, props.deviceID,
                   props.driverVersion, uuid);
+    if (g.shader_objects) return std::string("shader objects\n") + buf;
     return buf;
 }
 void sweep_thread(int index) {
@@ -10261,7 +10413,7 @@ void shader_sweep_start(const std::string& stamp_path, const std::string& eboot_
     const bool force = session || e[0] == '2';
     // Without pipeline libraries the compile session still makes every stage:
     // translations, lifts and DXC's modules, for the caches.
-    if (!precompile_enabled() || (!use_pipeline_library() && !session) || stamp_path.empty()) {
+    if (!precompile_enabled() || (!shared_shader_stages() && !session) || stamp_path.empty()) {
         if (force) host_log("render: shader sweep: not without pipeline libraries and the shader caches");
         return;
     }
@@ -10740,7 +10892,8 @@ void write(Writer& out, const PipelineRecipe& rc) {
     // LS and the hull as it names the others: flags 1024 and 2048).
     w.u32((s.tess_hw ? 1u : 0u) | (s.tess_attrs ? 2u : 0u) | (s.tess_hull ? 4u : 0u) | (s.tess_quads ? 8u : 0u) | (s.tess_cw ? 16u : 0u) |
           (s.tess_native ? 32u : 0u) | (rc.has_ls ? 64u : 0u) | (rc.has_hs ? 128u : 0u) | (rc.has_ls_fetch ? 256u : 0u) |
-          (!rc.ls_passes.empty() ? 1024u : 0u) | (rc.has_gs ? 4096u : 0u) | (look_twin(s.snap_cells) || s.pixel_cut_on ? 8192u : 0u));
+          (!rc.ls_passes.empty() ? 1024u : 0u) | (rc.has_gs ? 4096u : 0u) | (look_twin(s.snap_cells) || s.pixel_cut_on ? 8192u : 0u) |
+          (s.grade_output ? 16384u : 0u));
     for (std::uint32_t v : {s.tess_control_points, s.tess_attr_vec4s, s.ls_rsrc1, s.ls_rsrc2, s.hs_rsrc1, s.hs_rsrc2, s.tess_window,
                             static_cast<std::uint32_t>(s.tess_spacing), s.domain_level}) {
         w.u32(v);
@@ -11028,6 +11181,7 @@ bool read(Reader& in, PipelineRecipe& rc) {
         s.gs = true;
         rc.has_gs = true;
     }
+    s.grade_output = (tf & 16384) != 0;
     // A plugin's look (version 6, flag 8192).
     if (tf & 8192) {
         pod(r, s.snap_cells);
@@ -11364,7 +11518,8 @@ int hlsl_stages_from_lifts(GfxPipeline& pl, bool make) {
         hull.spirv = pl.tess_hull_spirv;
         if (const std::shared_ptr<const CachedStage> lift = hlsl_lift_stage(hull, make)) {
             pl.tess_tcs = lift->module;
-            pl.tess_hull_spirv.clear();
+            if (g.shader_objects) pl.tess_hull_spirv = lift->meta.spirv;
+            else pl.tess_hull_spirv.clear();
             ++swapped;
         }
     }
@@ -11448,7 +11603,12 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     // A pipeline with set 4 (a native hull pipeline, a particle LS's constant
     // buffers) is built whole: its layout has a set past the shared ones,
     // which the fragment library a pixel shader shares does not.
-    const bool linked = use_pipeline_library() && pl.layout && !pl.tess_set_layout && !pl.gs_native;
+    // A shared library can also serve full-rate draws. Keep the coarse rate local to this pipeline.
+    // Only the two full-resolution deferred lighting passes use direct 2x2 VRS.
+    // Particles shade at 2x2 only through the filtered offscreen field (fx_objects below).
+    const bool lighting = g.lighting_vrs && (pl.name == "8747a367+3fe9e964" || pl.name == "8747a367+d92266b9");
+    const bool coarse = g.set_fragment_rate && pl.ps.module && lighting;
+    const bool linked = !coarse && use_pipeline_library() && pl.layout && !pl.tess_set_layout && !pl.gs_native;
     const char* const owner = t_library_owner;
     t_library_owner = pl.name.c_str();
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo ps_wave{};
@@ -11466,7 +11626,7 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     // The pipeline manifest: a pipeline the start built from a recipe is
     // taken as it is; one built here goes into the manifest for the next.
     const std::uint64_t content_key = g_pmanifest.recording.load(std::memory_order_relaxed) && recipe_recordable(s)
-                                          ? pipeline_content_key(pl, s, f, vertex_input, linked)
+                                          ? pipeline_content_key(pl, s, f, vertex_input, linked, coarse)
                                           : 0;
     t_replay_key = t_replaying ? content_key : 0;
     if (content_key && !t_replaying && take_prebuilt(pl, content_key)) {
@@ -11527,6 +11687,12 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     ri.stencilAttachmentFormat = f.stencil_format;
     VkGraphicsPipelineCreateInfo gpci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gpci.pNext = &ri;
+    VkPipelineFragmentShadingRateStateCreateInfoKHR rate{VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR};
+    if (coarse) {
+        rate.fragmentSize = {2, 2};
+        rate.combinerOps[0] = rate.combinerOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+        ri.pNext = &rate;
+    }
     gpci.stageCount = static_cast<std::uint32_t>(stages.size());
     gpci.pStages = stages.data();
     gpci.pVertexInputState = &vi;
@@ -11545,6 +11711,109 @@ bool create_gfx_pipeline(GfxPipeline& pl, const DrawState& s, const VertexInputP
     // cards whose newer AMD drivers draw streaks across the screen.
     if (gfx_unoptimized_mode() == 2 || (gfx_unoptimized_mode() == 1 && pl.gs_native)) gpci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     const auto t0 = std::chrono::steady_clock::now();
+    if (g.shader_objects) {
+        auto draw = std::make_shared<ObjectDraw>();
+        const auto make = [&](int index, VkShaderStageFlagBits bit, VkShaderStageFlags next, const std::vector<uint32_t>& code) {
+            VkPipelineShaderStageCreateInfo info{};
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave{};
+            if (bit == VK_SHADER_STAGE_FRAGMENT_BIT) {
+                if (linked) fragment_stage_wave(pl.ps.meta(), info, wave);
+                else info = stages.back();
+            }
+            draw->shaders[index] = shader_object(bit, next, code, info, pl.tess_set_layout,
+                                                 pl.tess_set_layout ? g_empty_layout : VK_NULL_HANDLE);
+            return draw->shaders[index] != VK_NULL_HANDLE;
+        };
+        const bool geo = (pl.gs_native && !pl.gs_as_vs) || pl.gs.module;
+        const auto next = geo ? VK_SHADER_STAGE_GEOMETRY_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+        bool ok;
+        if (pl.tess_hw) {
+            const auto control = pl.tess_native ? pl.tess_hull_spirv : s.tess_hull ? tess_hull_spirv(s)
+                : gcn::make_tess_constant_tcs(s.tess_outer, s.tess_inner, s.tess_control_points, pl.tess_attrs ? pl.tess_attr_vec4s : 0);
+            static const auto passthrough = gcn::make_tess_passthrough_vs();
+            ok = make(0, VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                      pl.tess_attrs || pl.tess_native ? pl.tess_ls.meta().spirv : passthrough) &&
+                 make(3, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, control) &&
+                 make(4, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, next, pl.vs.meta().spirv);
+        } else {
+            ok = make(0, VK_SHADER_STAGE_VERTEX_BIT, next, pl.gs_as_vs ? pl.gs_vs_words :
+                      pl.gs_native ? pl.gs_es.meta().spirv : pl.vs.meta().spirv);
+        }
+        if (ok && geo) ok = make(1, VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                 pl.gs_native ? pl.vs.meta().spirv : pl.gs.meta().spirv);
+        if (ok && pl.ps.module) ok = make(2, VK_SHADER_STAGE_FRAGMENT_BIT, 0, pl.ps.meta().spirv);
+        if (ok) {
+            draw->prepare(f, vi, ia.topology, pl.tess_hw ? ts.patchControlPoints : 0);
+            draw->coarse = coarse;
+            pl.fx_objects.reset();
+            pl.fx_write_targets = 0;
+            pl.fx_writes_scene_alpha = false;
+            pl.fx_alpha_eq = 0;
+            // Eligible blended non-depth-writing pipelines get a 2x2 premultiplied-accumulation
+            // ObjectDraw targeting private RGBA16F fields (used by particles and soft-particle
+            // ribbons joining an open fx batch); cutouts (discard), depth/stencil writers, and
+            // unsupported blend modes stay at 1x1 on `pl.objects`.
+            if (g.set_fragment_rate && g.particle_vrs && pl.ps.module && !f.rasterizer_discard && !f.depth_write &&
+                !(s.gx_blend && s.gx_blend->alpha_to_coverage) && !pl.clip_discard && pl.ps.meta().store_buffers.empty() &&
+                !pl.ps.meta().untraced_stores && !f.blends.empty() && f.blends.size() <= 2 &&
+                !spirv_ps_discards_or_writes_depth(pl.ps.meta().spirv)) {
+                const auto stencil_keeps = [](const VkStencilOpState& st) {
+                    return st.failOp == VK_STENCIL_OP_KEEP && st.passOp == VK_STENCIL_OP_KEEP && st.depthFailOp == VK_STENCIL_OP_KEEP;
+                };
+                bool fx_ok = !f.stencil_test || (stencil_keeps(f.front) && stencil_keeps(f.back));
+                std::uint8_t write_targets = 0;
+                auto fx_draw = std::make_shared<ObjectDraw>(*draw);
+                fx_draw->coarse = true;
+                for (std::uint32_t i = 0; fx_ok && i < f.blends.size(); ++i) {
+                    const auto& b = f.blends[i];
+                    if ((b.colorWriteMask & 0x7u) == 0) {
+                        fx_draw->blend[i] = VK_FALSE;
+                        fx_draw->masks[i] = 0;
+                        continue;
+                    }
+                    if (!b.blendEnable || b.colorBlendOp != VK_BLEND_OP_ADD) {
+                        fx_ok = false;
+                        break;
+                    }
+                    const bool src_ok = b.srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA || b.srcColorBlendFactor == VK_BLEND_FACTOR_ONE;
+                    const bool over = src_ok && b.dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                    const bool add = src_ok && b.dstColorBlendFactor == VK_BLEND_FACTOR_ONE;
+                    if (!over && !add) {
+                        fx_ok = false;
+                        break;
+                    }
+                    write_targets |= static_cast<std::uint8_t>(1u << i);
+                    fx_draw->blend[i] = VK_TRUE;
+                    fx_draw->masks[i] = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+                    if (over) {
+                        fx_draw->equations[i] = {b.srcColorBlendFactor, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+                                                 VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
+                    } else {
+                        fx_draw->equations[i] = {b.srcColorBlendFactor, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD,
+                                                 VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD};
+                    }
+                }
+                if (fx_ok && (write_targets & 1u)) {
+                    const auto& b0 = f.blends[0];
+                    const bool alpha_noop = b0.srcAlphaBlendFactor == VK_BLEND_FACTOR_ZERO &&
+                                            b0.dstAlphaBlendFactor == VK_BLEND_FACTOR_ONE && b0.alphaBlendOp == VK_BLEND_OP_ADD;
+                    pl.fx_writes_scene_alpha = (b0.colorWriteMask & VK_COLOR_COMPONENT_A_BIT) != 0 && !alpha_noop;
+                    pl.fx_alpha_eq = static_cast<std::uint32_t>(b0.srcAlphaBlendFactor) |
+                                     (static_cast<std::uint32_t>(b0.dstAlphaBlendFactor) << 8) |
+                                     (static_cast<std::uint32_t>(b0.alphaBlendOp) << 16);
+                    pl.fx_write_targets = write_targets;
+                    pl.fx_objects = std::move(fx_draw);
+                }
+            }
+            pl.objects = std::move(draw);
+            pl.raster_discard = f.rasterizer_discard;
+            if (content_key && !t_replaying) recipe_note_created(pl, content_key);
+            t_library_owner = owner;
+            if (!t_pipeline_worker) g_pl_create_us.fetch_add(pl_us_since(t0), std::memory_order_relaxed);
+            g.gfx_pipelines.fetch_add(1);
+            return true;
+        }
+    }
     // A whole pipeline, without libraries: the driver compiles every stage.
     const auto create_whole = [&] {
         const auto w0 = std::chrono::steady_clock::now();
@@ -11703,7 +11972,7 @@ GfxPipeline& gfx_pipeline(const DrawState& s, std::uint64_t key, const std::vect
                           const std::vector<std::pair<std::uint32_t, bool>>& ps_dims,
                           const std::vector<bool>& vs_sampler_modes, const std::vector<bool>& ps_sampler_modes,
                           bool cb_no_fallback = false, const VertexInputPlan* vertex_input = nullptr, bool create = true,
-                          bool layout_only = false) {
+                          bool layout_only = false, unsigned mirror_stages = 0) {
     if (GfxPipeline* pl = gfx_lookup(key)) return *pl;
     if (run_part_stop(kRunStopPipeline)) {
         // Built in order (BBHOST_RUN_COMMIT): a run part's draw stops at a
@@ -11722,9 +11991,31 @@ GfxPipeline& gfx_pipeline(const DrawState& s, std::uint64_t key, const std::vect
         entry = &g_gfx[key];
     }
     GfxPipeline& built = build_gfx_pipeline(*entry, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes,
-                                            ps_sampler_modes, cb_no_fallback, vertex_input, create, layout_only);
+                                            ps_sampler_modes, cb_no_fallback, vertex_input, create, layout_only, mirror_stages);
     std::atomic_ref<bool>(entry->made).store(true, std::memory_order_release);  // the pool's readers may take it now
     return built;
+}
+
+// Only fixed reads from user registers have a byte extent independent of
+// memory the guest may rewrite after recording. Other stages keep their
+// original translation, including any specialized buffer bindings.
+bool mirror_stage_reads(const ShaderStage& stage, const gcn::StageParams& params, bool lean) {
+    const auto& meta = stage.meta();
+    if (stage.lifted || meta.walks.empty() || meta.read_buffers.empty() || meta.untraced_reads || meta.untraced_stores ||
+        !meta.store_buffers.empty() || (!lean && !meta.buffers.empty())) return false;
+    for (const auto& [reason, count] : meta.walks)
+        if (!reason.starts_with("s_load ") && !reason.starts_with("s_buffer_load ")) return false;
+    for (const auto& r : meta.read_buffers) {
+        const int k = r.path.user_sgpr;
+        if (!r.path.immediate || k < 0 || k >= 15 || r.dynamic_pointer || !r.max_dw) return false;
+        const auto* u = params.user_sgpr + k;
+        const std::uint64_t va = u[0] | (std::uint64_t{r.pointer ? u[1] : u[1] & 0xffu} << 32);
+        const std::uint64_t bytes = 4ull * r.max_dw;
+        Located loc;
+        if (!va || (va & 3) || !sparse_mirror::covers(va, bytes) || !shadow_mirror_locked(va, bytes, loc) ||
+            loc.buffer != sparse_mirror::buffer() || loc.offset != va || loc.avail < bytes) return false;
+    }
+    return true;
 }
 
 // Two translations of a stage bind the same resources at the same bindings, so
@@ -12555,39 +12846,81 @@ void pay_pass_barrier_locked() {
         if (DrawCmds* c = DrawCmds::open(); !c || !c->pass_barrier()) rec().pass_barrier();
         g_barriers_paid.fetch_add(1, std::memory_order_relaxed);
     }
-    g_hazards.owed = false;
+    g_hazards.owed = g_hazards.stores = false;
     if (!g_hazards.written.empty()) g_hazards.written.clear();  // clear() of an empty set still walks its buckets
     if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
+}
+
+void set_depth_read_only_cb(RtImage& r) { rt_set_layout_locked(r, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL); }
+
+void flush_particle_vrs_locked(bool end_barrier) {
+    DrawCmds* const caller = DrawCmds::open();
+    const bool caller_deferred = caller && caller->deferred();
+    if (caller_deferred) caller->publish();
+    rec().end_rendering(false);
+    if (g_pass.profiled) {
+        profile_end_locked();
+        g_pass.profiled = false;
+    }
+    std::uint64_t written[2] = {}, sampled_depth = 0;
+    const std::uint32_t nw = particle_vrs::resolve_locked(end_barrier, written, sampled_depth, set_depth_read_only_cb);
+    ::run_forget_recorded_locked();
+    if (end_barrier) {
+        g_hazards.owed = g_hazards.stores = false;
+        if (!g_hazards.written.empty()) g_hazards.written.clear();
+        if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
+    } else {
+        for (std::uint32_t i = 0; i < nw; ++i) g_hazards.written.insert(written[i]);
+        if (sampled_depth) g_hazards.sampled.insert(sampled_depth);
+        if (nw || sampled_depth) g_hazards.owed = true;
+    }
+    copy_versions_pass_end_locked();
+    if (caller_deferred) caller->start(true);
 }
 
 // A pass ended for the next draw's pass: its barrier owed (lazy pass barriers).
 void end_pass_for_draw_locked() {
     if (!g_pass.active) return;
-    if (!g_lazy_barriers) {
+    if (g_pass.stores) g_hazards.stores = g_hazards.owed = true;
+    if (g_pass.fx) {
+        g_pass.active = false;
+        g_pass.fx = false;
+        flush_particle_vrs_locked(!g.lazy_barriers);
+        return;
+    }
+    if (!g.lazy_barriers) {
         render_end_pass_locked();
         return;
     }
     g_pass.active = false;
     if (DrawCmds* c = DrawCmds::open(); !c || !c->end_rendering(false)) rec().end_rendering(false);
+    if (g_pass.profiled) {
+        profile_end_locked();
+        g_pass.profiled = false;
+    }
     for (int t = 0; t < g_pass.ntargets; ++t) g_hazards.written.insert(g_pass.targets[t]);
     g_hazards.owed = true;
     copy_versions_pass_end_locked();
 }
 
+constexpr std::uint64_t kFxPassSalt = 0x5652534658323201ull;
+
 // `hazard`: the draw samples a target written since the last barrier (lazy
 // pass barriers), so the barrier is paid before it, inside a pass or not.
-void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
+// Returns true if the active pass is rendering into the filtered particle VRS fields.
+bool begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false, bool want_fx = false, bool reverse_z = true) {
+    const std::uint64_t eff_key = want_fx ? (key ^ kFxPassSalt) : key;
     // (Stage 4b.2 without maintenance7: a pass begun for a segment's secondary command buffers holds no draw of
     // the command processor's - it ends here and begins again, its attachments loaded.)
     const bool secondary_only = (g_pass.flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) && !(g_pass.flags & VK_RENDERING_CONTENTS_INLINE_BIT_KHR);
-    if (g_pass.active && g_pass.key == key && !hazard && !secondary_only) return;
-    if (g_pass.active && g_pass.key == key && !hazard && secondary_only) g_pass_restarts[1].fetch_add(1, std::memory_order_relaxed);
+    if (g_pass.active && g_pass.key == eff_key && !hazard && !secondary_only) return g_pass.fx;
+    if (g_pass.active && g_pass.key == eff_key && !hazard && secondary_only) g_pass_restarts[1].fetch_add(1, std::memory_order_relaxed);
     transfer_flush_locked();
-    if (hazard && g_pass.active && g_pass.key == key) g_barriers_mid_pass.fetch_add(1, std::memory_order_relaxed);
+    if (hazard && g_pass.active && g_pass.key == eff_key) g_barriers_mid_pass.fetch_add(1, std::memory_order_relaxed);
     end_pass_for_draw_locked();
     home_copies_flush_locked();  // stage 4b.3a(i): the copy-backs into twin homes since the last pass, before this one
     if (g_hazards.owed) {
-        bool need = hazard;
+        bool need = hazard || g_hazards.stores;
         for (int t = 0; t < 8 && !need; ++t) {
             if (s.color[t]) need = g_hazards.written.count(s.color[t]->base) || g_hazards.sampled.count(s.color[t]->base);
         }
@@ -12691,13 +13024,38 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
             host_log("render: a layered pass of %u layers (%zu colour targets%s, %ux%u)", s.pass_layers, colors.size(), s.depth ? " and depth" : "",
                      extent.width, extent.height);
     }
+    bool fx_active = false;
+    if (want_fx && s.depth && !colors.empty() && colors.size() <= 2 && s.color[0] && (colors.size() == 1 || s.color[1])) {
+        particle_vrs::BeginInfo bi{};
+        bi.width = extent.width;
+        bi.height = extent.height;
+        bi.target_count = static_cast<std::uint32_t>(colors.size());
+        for (std::uint32_t i = 0; i < bi.target_count; ++i) {
+            bi.target[i] = s.color[i];
+            bi.target_view[i] = colors[i].imageView;
+        }
+        bi.depth = s.depth;
+        bi.depth_sample_view = depth_sample_view_locked(*s.depth);
+        bi.reverse_z = reverse_z;
+        VkImageView field_views[2]{};
+        if (particle_vrs::begin_locked(bi, field_views)) {
+            for (std::uint32_t i = 0; i < bi.target_count; ++i) {
+                colors[i].imageView = field_views[i];
+                colors[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                colors[i].clearValue = {};
+                colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            }
+            fx_active = true;
+        }
+    }
     ri.colorAttachmentCount = static_cast<std::uint32_t>(colors.size());
     ri.pColorAttachments = colors.data();
     if (s.depth) {
         ri.pDepthAttachment = &depth;
         if (s.depth->format != VK_FORMAT_D32_SFLOAT && s.depth->format != VK_FORMAT_D16_UNORM) ri.pStencilAttachment = &stencil;
     }
-    ri.flags = segments_mixed() && (g_seg_flags_all || t_segment_follows) ? kPassMixed : 0;  // stage 4b.2: the segments' secondaries too
+    ri.flags = !fx_active && segments_mixed() && (g_seg_flags_all || t_segment_follows) ? kPassMixed : 0;  // stage 4b.2: the segments' secondaries too
     g_pass.flags = ri.flags;
     g_pass.ncolor = std::min<std::uint32_t>(ri.colorAttachmentCount, 8);
     for (std::uint32_t k = 0; k < g_pass.ncolor; ++k) g_pass.colors[k] = colors[k];
@@ -12710,20 +13068,23 @@ void begin_pass(const DrawState& s, std::uint64_t key, bool hazard = false) {
         // which passes are the render size's, and how many targets they write.
         static std::unordered_set<std::string> names;
         char tail[48];
-        std::snprintf(tail, sizeof(tail), "@%ux%u:%zu%s", extent.width, extent.height, colors.size(), s.depth ? "d" : "");
+        std::snprintf(tail, sizeof(tail), "@%ux%u:%zu%s%s", extent.width, extent.height, colors.size(), s.depth ? "d" : "", fx_active ? ":fx" : "");
         profile_begin_locked(&*names.insert(*g_pass_profile_name + tail).first);
         g_pass.profiled = true;
     }
     if (DrawCmds* c = DrawCmds::open(); !c || !c->begin_rendering(ri)) vkCmdBeginRendering(g_cmd(), &ri);
     g_pass.active = true;
-    g_pass.key = key;
+    g_pass.fx = fx_active;
+    g_pass.key = fx_active ? eff_key : key;
     g_pass.extent = extent;
     g_pass.ntargets = 0;
     g_pass.written = 0;
+    g_pass.stores = false;
     for (int t = 0; t < 8; ++t) {
         if (s.color[t]) g_pass.targets[g_pass.ntargets++] = s.color[t]->base;
     }
     if (s.depth) g_pass.targets[g_pass.ntargets++] = s.depth->base;
+    return fx_active;
 }
 
 std::uint64_t pass_key(const DrawState& s) {
@@ -13549,13 +13910,18 @@ DrawCmds* draw_packet_early_locked() {
 void render_end_pass_locked() {
     if (g_pass.active) {
         g_pass.active = false;
+        if (g_pass.fx) {
+            g_pass.fx = false;
+            flush_particle_vrs_locked(true);
+            return;
+        }
         // Into the open draw's packet when it can take it (recorder.cpp).
         if (DrawCmds* c = DrawCmds::open(); !c || !c->end_rendering()) rec().end_rendering(true);
         if (g_pass.profiled) {
             profile_end_locked();
             g_pass.profiled = false;
         }
-        g_hazards.owed = false;  // this barrier covers every pass before it too
+        g_hazards.owed = g_hazards.stores = false;  // this barrier covers every pass before it too
         if (!g_hazards.written.empty()) g_hazards.written.clear();
         if (!g_hazards.sampled.empty()) g_hazards.sampled.clear();
         copy_versions_pass_end_locked();  // the copy-backs this pass's draws read from their copies, into place
@@ -13602,6 +13968,7 @@ bool rt_remake_locked(RtImage& r, bool existing_room) {
     RtImage n = r;
     n.image = VK_NULL_HANDLE;
     n.view = VK_NULL_HANDLE;
+    n.depth_sample_view = VK_NULL_HANDLE;
     n.layer_views.clear();
     n.memory = ImageMemory{};
     n.initialised = false;
@@ -15259,6 +15626,7 @@ bool record_target_copy_raw_locked(RtImage& src, RtImage& dst, std::uint32_t wid
     if (src.view_clear) view_clear_apply_locked(src, kVcwCopy);
     if (dst.view_clear) view_clear_apply_locked(dst, kVcwCopy);
     const bool from_depth = src.depth;
+    dst.depth_snapshot = from_depth;
     rt_written(dst);
     begin_recording_locked();
     render_end_pass_locked();
@@ -15892,7 +16260,7 @@ int copy_elide_refusal(const RtImage& src, const RtImage& dst, std::uint32_t wid
     if (!src.initialised || !src.image) return kErUndrawn;
     if (src.image == dst.image) return kErSame;
     if (hle_video_is_display_buffer(dst.base)) return kErDisplay;
-    if (g_lazy_barriers) return kErBarriers;
+    if (g.lazy_barriers) return kErBarriers;
     if (!textures_images_mode()) return kErNoIds;
     return -1;
 }
@@ -16309,12 +16677,13 @@ void resolve_key_stage(const gcn::TranslateResult* paths, const std::uint32_t* s
     }
 }
 
-bool key_stage_matches(const gcn::TranslateResult& meta, const gcn::TranslateResult& paths) {
-    if (meta.images.size() != paths.images.size() || meta.samplers.size() != paths.samplers.size()) return false;
-    for (std::size_t k = 0; k < meta.images.size(); ++k) {
+bool key_stage_matches(const gcn::TranslateResult& meta, const gcn::TranslateResult& paths, bool grade) {
+    if (meta.images.size() != paths.images.size() + grade || meta.samplers.size() != paths.samplers.size() + grade) return false;
+    if (grade && (meta.images.back().dim != spv::Dim3D || meta.images.back().storage || meta.samplers.back().compare)) return false;
+    for (std::size_t k = 0; k < paths.images.size(); ++k) {
         if (meta.images[k].r128 != paths.images[k].r128 || meta.images[k].path.str() != paths.images[k].path.str()) return false;
     }
-    for (std::size_t k = 0; k < meta.samplers.size(); ++k) {
+    for (std::size_t k = 0; k < paths.samplers.size(); ++k) {
         if (meta.samplers[k].path.str() != paths.samplers[k].path.str()) return false;
     }
     return true;
@@ -16655,7 +17024,7 @@ void render_pipeline_time_us(std::uint64_t out[5]) {
 bool render_pass_open_locked() { return g_pass.active; }
 
 std::string render_barriers_report() {
-    if (!g_lazy_barriers) return "";
+    if (!g.lazy_barriers) return "";
     char b[200];
     std::snprintf(b, sizeof(b), "pass barriers (lazy): %llu paid, %llu left out, %llu of the paid in the middle of a pass",
                   static_cast<unsigned long long>(g_barriers_paid.load()), static_cast<unsigned long long>(g_barriers_skipped.load()),
@@ -17043,6 +17412,7 @@ void host_gpu_pipeline_work(std::uint64_t out[14]) {
 struct RecordedState {
     std::uint64_t serial = ~0ull;  // Gpu::record_serial of the recording this describes
     VkPipeline pipeline = VK_NULL_HANDLE;
+    const ObjectDraw* objects = nullptr;
     bool viewport_set = false, scissor_set = false, bounds_set = false, stencil_set = false, blend_set = false;
     VkViewport viewport{};
     VkRect2D scissor{};
@@ -19505,7 +19875,7 @@ void pack_vertex_input(VertexInputPlan& p, bool ask_usable = true) {
 // one component a channel (broken geometry wherever a shipped list or an
 // earlier session's manifest replayed on such a run).
 void replan_recorded_vertex_input(VertexInputPlan& p, bool tess_native) {
-    const bool draws_pack = g_vertex_pack && !tess_native && g_vertex_format_params && use_pipeline_library() &&
+    const bool draws_pack = g_vertex_pack && !tess_native && g_vertex_format_params && shared_shader_stages() &&
                             gcn::vertex_formats_from_params_supported(p.elements);
     if (!draws_pack && g_vertex_key_packing) {
         unpack_vertex_attributes(p.elements, p.attributes);  // host/vertex_plan.h
@@ -23708,19 +24078,6 @@ bool scene_3d_target(const DrawState& s) {
     return false;
 }
 
-// The colour grading's table: each frame the game copies the area's grading
-// texture its draw parameters pick (map/mXX/mXX_cgrading.tpf's 16x256 RGBA8
-// CGrading ones, a 16x16x16 table each) - or blends two - into one 16x16x16
-// R32G32B32A32_FLOAT 3D texture (LutCopy2DTo3DCs / LutBlend2DTo3DCs, which load
-// them with no sampler), made once in the post-effect setup (0x25d38f8), and
-// the grading pass (ScreenSpaceQuadShader + ColorGrading.ppo, 0b0acf50+ed4c7668)
-// samples it. Known by its T#: 3D, 16x16x16, 32_32_32_32 float - nothing else
-// the game draws has that shape.
-bool grading_table(const std::uint32_t* t) {
-    return (t[3] >> 28) == 10 && (t[2] & 0x3fff) == 15 && ((t[2] >> 14) & 0x3fff) == 15 && (t[4] & 0x1fff) == 15 &&
-           ((t[1] >> 20) & 0x3f) == 14 && ((t[1] >> 26) & 0xf) == 7;
-}
-
 // A plugin's look's samplers (host/scene_look.h), the pixel stage's (the
 // vertex stage's drive its animation, and stay smooth):
 //   - the 3D's textures nearest (scene_look_nearest): a camera draw's
@@ -23743,11 +24100,33 @@ bool grading_table(const std::uint32_t* t) {
 // sampler to be made in order.
 // Anisotropic filtering, the setting's level (host/settings.h: 0 the
 // game's own): each pixel-stage sampler of a camera draw (look_camera_draw -
-// the world, its characters, the sky, the effects; not the shadows, the post
+// the world, its characters, the sky; not the shadows, the post
 // chain or the HUD) at least that sharp (sampler_anisotropic, which leaves
 // depth comparisons, nearest and unmipmapped samplers alone). False in a run
 // part's draw that stopped for a sampler to be made in order.
-bool anisotropy_samplers(const DrawState& s, StageImages& si) {
+bool anisotropy_samplers(const DrawState& s, const GfxPipeline& pl, StageImages& si) {
+    static const bool effect_af = [] {
+        const char* e = std::getenv("BBHOST_EFFECT_AF");
+        return e && e[0] == '1';
+    }();
+    // Blended effects write the scene with glow beside it. Only force linear on sprite atlases.
+    const bool effect = s.depth && s.color[0] && s.color[0]->base == g_upscale.scene && s.color[1] && (s.blend[0] & (1u << 30));
+    if (!effect_af && (pl.particle || effect)) {
+        std::uint32_t sprites = 0;
+        for (std::size_t i = 0; i < si.images.size() && i < 32; ++i) {
+            const auto& im = si.images[i];
+            const auto fmt = (im.w[1] >> 20) & 63;
+            if (im.resolved && fmt >= 35 && fmt <= 41) sprites |= 1u << i;
+        }
+        for (std::size_t k = 0; k < si.samplers.size(); ++k) {
+            if (!si.samplers[k]) continue;
+            const auto images = k < pl.ps_sampler_images.size() ? pl.ps_sampler_images[k] : 0;
+            const VkSampler a = sampler_effect(si.samplers[k], images && !(images & ~sprites));
+            if (!a) return false;
+            si.samplers[k] = a;
+        }
+        return true;
+    }
     const int level = host_settings_ref().anisotropy;
     if (level < 2 || !look_camera_draw(s)) return true;
     for (VkSampler& smp : si.samplers) {
@@ -23965,7 +24344,220 @@ static void onepass_faces(const float* f, float out[6][16]) {
     }
 }
 
+// The point copy feeding FXAA must run. Glow reuses FXAA's input as its
+// first destination, then each copy reads the previous one's target.
+bool skip_glow_copy(const std::uint32_t* w, const RtImage& dst, bool fxaa) {
+    static std::uint64_t scratch = 0, last_target = 0, last_flip = 0;
+    const auto flip = hle_video_flip_count();
+    if (flip != last_flip) scratch = last_target = 0;
+    last_flip = flip;
+    const auto src = w ? tsharp_base(w) : 0;
+    if (fxaa) {
+        scratch = src;
+        last_target = 0;
+        return false;
+    }
+    // Without FXAA (e.g. DLSS), the first copy still reads the float glow target.
+    const auto word = w ? w[1] : 0;
+    const auto format = (word >> 20) & 63;
+    const bool hdr = format == 6 || format == 7 || ((format == 12 || format == 14) && ((word >> 26) & 15) == 7);
+    const bool skip = hdr || (scratch && dst.base == scratch) || (last_target && src == last_target);
+    scratch = 0;
+    last_target = skip ? dst.base : 0;
+    return skip;
+}
+
 void publish_run_targets_locked(const RunTargets& m);  // stage 4b.1b (below)
+
+// The grade quad reads a snapshot of the full BGRA8 frame and writes it
+// back to the same target. Borrow only its table and sampler, from the
+// upcoming token's immutable records, never from the preceding frame.
+static bool grading_inputs(const GpuDraw& d, const DrawState& s, GnmGrading& pair, KeyStage& stage) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BBHOST_GRADING_FUSION");
+        return !(e && *e == '0');
+    }();
+    if (!enabled || !d.gx_token_kind || std::strcmp(d.gx_token_kind, "yebis") || s.prim != 6 ||
+        !s.color[0] || s.color[0]->format != VK_FORMAT_B8G8R8A8_UNORM || s.color_mask[0] != 15 || s.blend[0] || s.depth ||
+        hlsl_salted(s) || scene_look_grading_nearest() || !hle_gnm_peek_grading(pair)) return false;
+    GpuDrawInputs in;
+    GxDrawObjects obj;
+    if (!hle_gx_native_copy(pair.draw, d.sh, in, obj) || !obj.records || !obj.geometry || obj.count != 4 || obj.instances != 1 ||
+        in.prim != 6 || in.blend[0] || (in.depth_control & 7) || (in.target_mask & in.cb_shader_mask) != 15 ||
+        (std::uint64_t(in.color[0][0]) << 8) != s.color[0]->base || std::memcmp(in.vport, s.vport, 4 * sizeof(float))) return false;
+    const auto program = [](const std::uint32_t* pgm, std::uint32_t id) {
+        return program_for(id, (std::uint64_t(pgm[1] & 0xff) << 40) | (std::uint64_t(pgm[0]) << 8));
+    };
+    CachedProgram* vs = program(in.vs_pgm, obj.vs_prog_id);
+    CachedProgram* ps = program(in.ps_pgm, obj.ps_prog_id);
+    if (!vs || vs->name != "0b0acf50" || !ps || ps->name != "ed4c7668") return false;
+    if (const auto gen = override_gen(); gen && (program_salt(*vs, gen) || program_salt(*ps, gen))) return false;
+    const auto& paths = paths_for(ps->hash, ps->words, gcn::Stage::Pixel, in.ps_pgm[2], in.ps_pgm[3]);
+    const auto& records = obj.records->stage[kGxRecordPixel];
+    std::uint32_t frame[8];
+    KeyStage::Words lut, sampler;
+    if (paths.images.size() != 2 || paths.samplers.size() != 2 ||
+        !resolve_gx_record(paths.images[0].path, records, 8, frame) ||
+        !resolve_gx_record(paths.images[1].path, records, 8, lut.w) || !grading_table(lut.w) ||
+        !resolve_gx_record(paths.samplers[1].path, records, 4, sampler.w) || (sampler.w[0] & (1u << 15))) return false;
+    const int w = (frame[2] & 0x3fff) + 1, h = ((frame[2] >> 14) & 0x3fff) + 1;
+    const auto sc = draw_scissor(in, true);
+    if (((frame[1] >> 20) & 0x3ff) != 10 || (frame[3] & 0xf00fffff) != 0x90000f2e ||
+        s.vport[0] * 2 != w || s.vport[1] * 2 != w || s.vport[2] * -2 != h || s.vport[3] * 2 != h ||
+        sc.x0 || sc.y0 || sc.x1 < w || sc.y1 < h || s.scissor.offset.x || s.scissor.offset.y ||
+        s.scissor.extent.width < unsigned(w) || s.scissor.extent.height < unsigned(h) ||
+        !hle_gx_grading_copy(pair, s.color[0]->base, tsharp_base(frame), 4ull * w * h, tsharp_base(lut.w))) return false;
+    bool ok, arrayed;
+    std::uint32_t dim;
+    if (!texture_view(lut.w, false, ok, dim, arrayed, false, false) || !ok || dim != spv::Dim3D || arrayed ||
+        !sampler_for(sampler.w, false)) return false;
+    lut.resolved = sampler.resolved = true;
+    stage.images.push_back(lut);
+    stage.samplers.push_back(sampler);
+    return true;
+}
+
+static void upscale_scene_locked(RtImage* scene, RtImage* depth) {
+    auto& u = g_upscale;
+    const bool ran = upscale_pass_run_locked(*scene, *depth, u.jittered ? u.jx : 0.0f, u.jittered ? u.jy : 0.0f,
+                                             u.glow ? find_render_target(u.glow) : nullptr);
+    u.done_write = scene->last_write;
+    if (ran) u.ran_flip = hle_video_flip_count() + 1;
+    ++u.frame;
+    // The jitter's phases follow the ratio of the output to the
+    // render size (render scale), 1:1 otherwise.
+    RenderScale rs;
+    const bool scaled = render_scale_on(&rs) && scene->width == rs.render_w && scene->height == rs.render_h;
+    const int method = upscaler_method();
+    if (scaled)
+        upscaler_jitter_sized(method, rs.render_w, rs.output_w, u.frame, &u.jx, &u.jy);
+    else
+        upscaler_jitter(method, 0, scene->width, scene->height, u.frame, &u.jx, &u.jy);
+    const float amount = upscale_jitter_amount_locked(method);
+    u.jx *= amount;
+    u.jy *= amount;
+    u.jittered = false;
+}
+
+struct YebisAlpha {
+    std::uint64_t token;
+    float params[8];
+};
+
+// A YEBIS draw a host pixel shader can take: one half-float target, its
+// `count` images 2D and read at the inputs of the same number.
+static bool yebis_host_stage(const DrawState& s, const KeyStage& stage, unsigned count,
+                             VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("BBHOST_YEBIS_FUSION");
+        const char* windows = std::getenv("BBHOST_YEBIS_WINDOWS");
+        return !(e && *e == '0') && !std::getenv("BBHOST_CAPTURE_DRAW") && !(windows && !std::strcmp(windows, "gpu"));
+    }();
+    if (!enabled || g.bindless || !gcn::export_rtz_on() || hlsl_salted(s) || !s.color[0] || s.color[1] || s.depth ||
+        s.color_mask[0] != 15 || s.blend[0] || s.color[0]->format != format ||
+        stage.images.size() != count || stage.samplers.size() != count) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!stage.images[i].resolved || !stage.samplers[i].resolved || stage.modes[i] ||
+            stage.dims[i].first != spv::Dim2D || stage.dims[i].second || (s.ps_input_cntl[i] & 0x43f) != i) return false;
+    }
+    return true;
+}
+
+// 4eb5a42f's bright pass (yebis_glare.frag), with the constants of this draw's
+// own window: dwords 0x268 (scale) and 0x26c (tint), 0x273 (threshold) and
+// 0x344 (curve) of its constant buffer. The tint takes the curve's gain.
+static bool yebis_glare(const DrawState& s, const KeyStage& stage, YebisAlpha& alpha) {
+    if (!yebis_host_stage(s, stage, 1)) return false;
+    const auto base = [](const std::uint32_t* p) { return p[0] | (std::uint64_t(p[1] & 0xff) << 32); };
+    const yebis_bind::Work current{};
+    std::uint32_t desc[4];
+    float scale[8], curve[4];
+    alpha = {};
+    float* k = alpha.params;
+    if (!yebis_bind::peek(current, base(s.ps_user + 2), desc, sizeof(desc)) ||
+        !yebis_bind::peek(current, base(desc) + 4 * 0x268, scale, sizeof(scale)) ||
+        !yebis_bind::peek(current, base(desc) + 4 * 0x273, k + 3, 4) ||
+        !yebis_bind::peek(current, base(desc) + 4 * 0x344, curve, sizeof(curve))) return false;
+    for (int i = 0; i < 3; ++i) {
+        k[i] = scale[i];
+        k[4 + i] = scale[4 + i] * curve[3];
+    }
+    k[7] = curve[0];
+    return true;
+}
+
+// 4b766f62's 2:1 reduction into a glare level (B10G11R11; the scene's own
+// reduction to 1280x720 is half float and stays the game's) as
+// yebis_down.frag, with its scale: dwords 0x268 of its constant buffer.
+static bool yebis_down(const DrawState& s, const KeyStage& stage, YebisAlpha& alpha) {
+    if (!yebis_host_stage(s, stage, 1, VK_FORMAT_B10G11R11_UFLOAT_PACK32)) return false;
+    const auto base = [](const std::uint32_t* p) { return p[0] | (std::uint64_t(p[1] & 0xff) << 32); };
+    std::uint32_t desc[4];
+    alpha = {};
+    return yebis_bind::peek({}, base(s.ps_user + 2), desc, sizeof(desc)) &&
+           yebis_bind::peek({}, base(desc) + 4 * 0x268, alpha.params, 4 * sizeof(float));
+}
+
+// Both alpha passes cover the same viewport as their RGB producer. Read
+// constants from the token's pending windows, before the ring is reused.
+static bool yebis_alpha(const DrawState& s, KeyStage& stage, bool coc, bool far_blur, YebisAlpha& alpha) {
+    const unsigned count = coc ? 1 : 2;
+    if (!yebis_host_stage(s, stage, count)) return false;
+    alpha = {};
+    alpha.token = hle_gnm_next_yebis();
+    GpuDrawInputs in;
+    yebis_bind::Work work{};
+    if (!alpha.token || !hle_gx_peek_yebis(alpha.token, in, work) || in.prim != 6 || in.blend[0] || (in.depth_control & 7) ||
+        (in.target_mask & in.cb_shader_mask) != 8 || (std::uint64_t(in.color[0][0]) << 8) != s.color[0]->base ||
+        std::memcmp(in.vport, s.vport, 4 * sizeof(float))) return false;
+    const auto sc = draw_scissor(in, true);
+    const int w = s.color[0]->width, h = s.color[0]->height;
+    if (s.vport[0] * 2 != w || s.vport[1] * 2 != w || s.vport[2] * -2 != h || s.vport[3] * 2 != h ||
+        sc.x0 || sc.y0 || sc.x1 < w || sc.y1 < h || s.scissor.offset.x || s.scissor.offset.y ||
+        s.scissor.extent.width < unsigned(w) || s.scissor.extent.height < unsigned(h)) return false;
+    const auto matches = [](const std::uint32_t* pgm, const char* name) {
+        auto* p = program_for(0, (std::uint64_t(pgm[1] & 0xff) << 40) | (std::uint64_t(pgm[0]) << 8));
+        return p && p->name == name && (!override_gen() || !program_salt(*p, override_gen()));
+    };
+    if (!matches(in.vs_pgm, coc ? "7d668276" : "4c37ae6d") || !matches(in.ps_pgm, coc ? "fbe7c4b6" : "bf368417")) return false;
+
+    const auto base = [](const std::uint32_t* p) { return p[0] | (std::uint64_t(p[1] & 0xff) << 32); };
+    std::uint32_t table[28];
+    if (!yebis_bind::peek(work, base(in.ps_user + 2), table, coc ? sizeof(table) : 64)) return false;
+    const auto cb = base(table + (coc ? 24 : 12));
+    auto* k = alpha.params;
+    if (coc) {
+        if (!yebis_bind::peek(work, cb, k, 8) || !yebis_bind::peek(work, cb + 4 * 0xc8, k + 2, 4) ||
+            !yebis_bind::peek(work, cb + 4 * 0x44, k + 3, 8)) return false;
+    } else {
+        // The composite's own constants are already in this draw's window.
+        std::uint32_t desc[4];
+        const yebis_bind::Work current{};
+        if (!yebis_bind::peek(current, base(s.ps_user + 2) + 48, desc, sizeof(desc)) ||
+            !yebis_bind::peek(current, base(desc) + 4 * 0x4c, k, 8) ||
+            !yebis_bind::peek(work, cb + 4 * 0x268, k + 2, 4) || !yebis_bind::peek(work, cb + 4 * 0x2e8, k + 3, 4) ||
+            !yebis_bind::peek(work, base(in.vs_user + 8) + 4 * 0x88, k + 4, 8)) return false;
+        k[6] = far_blur ? 1.f : 0.f;
+    }
+    for (unsigned i = count; i < 3; ++i) {
+        const auto* tex = i == count ? in.ps_user + 4 : table + 8;
+        const auto* smp = i == count ? in.ps_user + 12 : table + 20;
+        bool ok, arrayed;
+        std::uint32_t dim;
+        if ((tex[3] >> 28) != 9 || tsharp_kind(tex) || !tsharp_base(tex) || tsharp_base(tex) == s.color[0]->base ||
+            (smp[0] & (1u << 15)) || !texture_view(tex, false, ok, dim, arrayed) || !ok || dim != spv::Dim2D ||
+            arrayed || !sampler_for(smp, false)) return false;
+    }
+    for (unsigned i = count; i < 3; ++i) {
+        auto& tex = stage.images.emplace_back();
+        auto& smp = stage.samplers.emplace_back();
+        std::memcpy(tex.w, i == count ? in.ps_user + 4 : table + 8, 32);
+        std::memcpy(smp.w, i == count ? in.ps_user + 12 : table + 20, 16);
+        tex.resolved = smp.resolved = true;
+    }
+    return true;
+}
+
 static bool draw_impl(const GpuDraw& d) {
     g_draw_dummies = 0;  // the draw record takes the count of this draw's
     t_draw_pipeline = nullptr;
@@ -24015,7 +24607,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (digest) {
         t_run_digest = RunDigest{};
         t_ring_cb[0] = t_ring_cb[1] = RingCbNote{};
-        t_run_digest.part_first = part && rs.pipeline == VK_NULL_HANDLE;  // for the log: its part bound nothing yet
+        t_run_digest.part_first = part && !rs.objects && rs.pipeline == VK_NULL_HANDLE;  // for the log: its part bound nothing yet
         t_run_digest.flip = hle_video_flip_count();
     }
     // BBHOST_RUN_BATCH: how many times the GPU mutex has been taken, this take
@@ -24514,7 +25106,7 @@ static bool draw_impl(const GpuDraw& d) {
     if (part && run->stop >= 0) return false;  // its programs or vertex input stopped it (BBHOST_RUN_COMMIT)
     // Elements a vertex shader reading its formats from its params can take
     // packed (build_gfx_pipeline decides vs_formats_from_params the same way).
-    if (use_vertex_input && g_vertex_pack && !(t_tess && t_tess->native) && !s.gs && g_vertex_format_params && use_pipeline_library() &&
+    if (use_vertex_input && g_vertex_pack && !(t_tess && t_tess->native) && !s.gs && g_vertex_format_params && shared_shader_stages() &&
         gcn::vertex_formats_from_params_supported(vertex_input.elements))
         pack_vertex_input(vertex_input);
     if (use_vertex_input && velo_cloth_vs(vs_name)) {
@@ -24657,6 +25249,15 @@ static bool draw_impl(const GpuDraw& d) {
     t_resolve_site = kSiteKey;
     resolve_key_stage(&vs_paths, s.vs_user, gx_stage[0], key_stages[0]);
     resolve_key_stage(ps_paths, s.ps_user, gx_stage[1], key_stages[1]);
+    static const bool final_glow = [] {
+        const char* e = std::getenv("BBHOST_FINAL_GLOW");
+        return e && e[0] == '1';
+    }();
+    const bool glow_quad = !final_glow && s.prim == 6 && s.color[0] && d.index_count == 4;
+    if (glow_quad && vs_name == "0b0acf50" && (ps_name == "a61e325d" || ps_name == "8c08444c")) {
+        if (run_part_stop(kRunStopOrder)) return false;
+        return true;
+    }
     const std::vector<std::pair<std::uint32_t, bool>>& vs_dims = key_stages[0].dims;
     const std::vector<std::pair<std::uint32_t, bool>>& ps_dims = key_stages[1].dims;
     const std::vector<bool>& vs_sampler_modes = key_stages[0].modes;
@@ -24682,6 +25283,28 @@ static bool draw_impl(const GpuDraw& d) {
     if (const std::uint32_t v = velo_variant(ps_name)) key = fnv1a(&v, sizeof(v), key);
     // Edited shaders: a pipeline per set of the programs' sources.
     if (hlsl_salted(s)) key = fnv1a(s.hlsl_salt, sizeof(s.hlsl_salt), key ^ kHlslOverrideSalt);
+    YebisAlpha alpha;
+    s.alpha_pass = DrawState::None;
+    if ((d.index_count == 3 || d.index_count == 6) && !part && !(run && run->list) && d.instance_count == 1) {
+        const bool coc = d.index_count == 6 && s.prim == 4 && vs_name == "0b0acf50" && ps_name == "ccbf44a6";
+        const bool dof = d.index_count == 3 && s.prim == 6 && vs_name == "d3ca03f3" && (ps_name == "9e1cb278" || ps_name == "111fce32");
+        const bool glare = d.index_count == 3 && s.prim == 6 && vs_name == "7d668276" && ps_name == "4eb5a42f";
+        if ((coc || dof) && yebis_alpha(s, key_stages[1], coc, ps_name == "9e1cb278", alpha)) {
+            s.alpha_pass = coc ? DrawState::Coc : DrawState::Dof;
+            key ^= kAlphaSalt + s.alpha_pass;
+        } else if (glare && yebis_glare(s, key_stages[1], alpha)) {
+            s.alpha_pass = DrawState::Glare;
+            key ^= kAlphaSalt + s.alpha_pass;
+        } else if (d.index_count == 3 && s.prim == 6 && vs_name == "4c37ae6d" && ps_name == "4b766f62" &&
+                   yebis_down(s, key_stages[1], alpha)) {
+            s.alpha_pass = DrawState::Down;
+            key ^= kAlphaSalt + s.alpha_pass;
+        }
+    }
+    GnmGrading grading;
+    s.grade_output = d.index_count == 3 && !part && vs_name == "1ea5a07e" && (ps_name == "ccb08339" || ps_name == "5e67d866") &&
+                     grading_inputs(d, s, grading, key_stages[1]);
+    if (s.grade_output) key ^= kGradeSalt;
     // A plugin's vertex snap (host/scene_look.h, the Bloodborne PS1's): a camera
     // draw takes a pipeline whose last stage before the rasterizer snaps to
     // the grid (build_gfx_pipeline), one per grid - the 3D's size and the
@@ -24837,13 +25460,35 @@ static bool draw_impl(const GpuDraw& d) {
         }
         if (built && built->building) return gs_refuse("its pipeline is being built");
     }
-    const bool layout_only = !tess_native && !gs_native && lean_first && g_layout_from_lean && !gfx_lookup(key);
+    const bool layout_only = !s.alpha_pass && !tess_native && !gs_native && lean_first && g_layout_from_lean && !gfx_lookup(key);
     if (layout_only) g_fallbacks_deferred.fetch_add(1, std::memory_order_relaxed);
-    GfxPipeline& pl = gfx_pipeline(s, key, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
-                                   tess_native || gs_native, vertex_plan, tess_native || gs_native || !lean_first, layout_only);
+    const auto pipeline = [&]() -> GfxPipeline& {
+        return gfx_pipeline(s, key, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes, ps_sampler_modes,
+                            tess_native || gs_native, vertex_plan, tess_native || gs_native || !lean_first, layout_only);
+    };
+    GfxPipeline* selected = &pipeline();
+    if (s.alpha_pass && selected->failed) {
+        key ^= kAlphaSalt + s.alpha_pass;
+        s.alpha_pass = DrawState::None;
+        key_stages[1].images.resize(ps_dims.size());
+        key_stages[1].samplers.resize(ps_sampler_modes.size());
+        selected = &pipeline();
+    }
+    if (s.grade_output && (selected->failed || !ps_paths ||
+                           (!std::atomic_ref<bool>(selected->paths_checked).load(std::memory_order_acquire) &&
+                            !key_stage_matches(selected->ps.meta(), *ps_paths, true)))) {
+        s.grade_output = false;
+        key ^= kGradeSalt;
+        key_stages[1].images.pop_back();
+        key_stages[1].samplers.pop_back();
+        selected = &pipeline();
+    }
+    // Fused bindings include another token's textures, outside the first GX record.
+    if (s.alpha_pass == DrawState::Coc || s.alpha_pass == DrawState::Dof) gx_stage[1] = nullptr;
+    GfxPipeline& pl = *selected;
     pipeline_timer.next(kPhaseBind);
-    if (tess_native && (pl.failed || !pl.tess_native || !pl.pipeline)) return tess_native_refuse("its native pipeline was not built");
-    if (gs_native && (pl.failed || !pl.gs_native || !pl.pipeline)) return gs_refuse("its pipeline was not built");
+    if (tess_native && (pl.failed || !pl.tess_native || !ready(pl))) return tess_native_refuse("its native pipeline was not built");
+    if (gs_native && (pl.failed || !pl.gs_native || !ready(pl))) return gs_refuse("its pipeline was not built");
     // An LS pass the command processor had to build for this draw (no recipe
     // held it) joins the recipe of the pipeline drawing it: a take or a build
     // adds only the first draw's pass, and one pipeline meets several (the
@@ -24910,8 +25555,22 @@ static bool draw_impl(const GpuDraw& d) {
         if (!std::atomic_ref<bool>(pl.paths_checked).load(std::memory_order_acquire)) {
             if (run_part_stop(kRunStopPipeline)) return false;
             pl.paths_match[0] = key_stage_matches(pl.vs.meta(), vs_paths);
-            pl.paths_match[1] = ps_paths ? key_stage_matches(pl.ps.meta(), *ps_paths) : pl.ps.meta().images.empty() && pl.ps.meta().samplers.empty();
+            pl.paths_match[1] = s.alpha_pass || s.grade_output || (ps_paths ? key_stage_matches(pl.ps.meta(), *ps_paths)
+                                                            : pl.ps.meta().images.empty() && pl.ps.meta().samplers.empty());
             std::atomic_ref<bool>(pl.paths_checked).store(true, std::memory_order_release);
+        }
+        // Follow the pixel shader's actual binding before prefetch would read a skipped copy's target.
+        if (glow_quad && (pl.name == "0b0acf50+f7229091" || pl.name == "dc609f83+da1faca9")) {
+            if (run_part_stop(kRunStopOrder)) return false;
+            const auto& images = pl.ps.meta().images;
+            const auto& key_images = key_stages[1].images;
+            std::uint32_t words[8]{};
+            const std::uint32_t* w = nullptr;
+            if (pl.paths_match[1] && !key_images.empty() && key_images.front().resolved)
+                w = key_images.front().w;
+            else if (!images.empty() && resolve_binding(images.front().path, s.ps_user, gx_stage[1], 8, words))
+                w = words;
+            if (skip_glow_copy(w, *s.color[0], pl.name == "dc609f83+da1faca9")) return true;
         }
         for (int st = 0; st < 2; ++st) bump(pl.paths_match[st] ? g_prefetch_key_words : g_prefetch_resolved);
         t_resolve_site = kSitePrefetch;
@@ -24954,7 +25613,7 @@ static bool draw_impl(const GpuDraw& d) {
         t_resolve_site = kSiteBuffers;
     }
     // Phase 2 B1: an exact point copy left undrawn, a pending copy in its place (in order only).
-    if (!part && g_elide_draws && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
+    if (!part && g_elide_draws && !s.alpha_pass && copy_elide_point_copy_locked(s, d, pl, use_vertex_input ? &vertex_input : nullptr, stage_images)) return true;
     draw_stamp.to(kRenderCostPrefetch);
     // Render scale (engine/render_scale.cpp): the scene is the render size and
     // YEBIS's copy of it - the post chain's first pass, at the output size -
@@ -24965,7 +25624,13 @@ static bool draw_impl(const GpuDraw& d) {
     if (g_upscale.scene && pl.name == "0b0acf50+ccbf44a6" && upscaler_method()) {
         for (StageImages::Image& im : stage_images[1].images) {
             if (!im.resolved || image_base(im) != g_upscale.scene) continue;
-            if (const RtImage* scene = find_render_target(g_upscale.scene)) {
+            if (RtImage* scene = find_render_target(g_upscale.scene)) {
+                // A fused CoC needs this frame's DLSS depth before descriptor selection.
+                if (s.alpha_pass == DrawState::Coc && upscaler_method() == 1 && scene->last_write != g_upscale.done_write &&
+                    (scene->format == VK_FORMAT_R16G16B16A16_SFLOAT || scene->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                     scene->format == VK_FORMAT_R32G32B32A32_SFLOAT)) {
+                    if (auto* depth = find_render_target(g_upscale.depth); depth && depth->depth) upscale_scene_locked(scene, depth);
+                }
                 if (const VkImageView picture = upscale_pass_output_view_locked(scene->width, scene->height)) {
                     im.view = picture;
                     im.slot = 0;
@@ -24974,31 +25639,242 @@ static bool draw_impl(const GpuDraw& d) {
             break;
         }
     }
-    // The upscaler's mip bias: the camera's draws - the G-buffer, the
-    // transparency, each with the G-buffer's depth and not a rect list, as the
-    // jitter takes them (UpscaleFrame) - sample their textures as at the
-    // output size. Shadows (another depth) and the post chain (rect lists)
-    // keep their own.
-    if (g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && g_upscale.ran_flip &&
+    // YEBIS writes the circle of confusion into the resolved scene's alpha.
+    // Only b17 is scene depth. The lens table at b18 is also R32F.
+    if ((s.alpha_pass == DrawState::Coc || pl.name == "7d668276+fbe7c4b6") && s.color[0] && g_upscale.ran_flip && upscaler_method() == 1 &&
+        hle_video_flip_count() + 1 - g_upscale.ran_flip <= 1) {
+        const auto& bindings = pl.ps.meta().images;
+        auto& images = stage_images[1].images;
+        for (std::size_t i = 0; i < bindings.size() && i < images.size(); ++i) {
+            if (bindings[i].binding != 17 || !images[i].resolved) continue;
+            if (const VkImageView depth = upscale_dof_depth_locked(s.color[0]->width, s.color[0]->height)) {
+                images[i].view = depth;
+                images[i].slot = 0;
+            }
+            break;
+        }
+    }
+    // The upscaler's mip bias: the camera's 3D draws (G-buffer, transparency;
+    // excluding deferred lighting / IBL cubemaps via scene_3d_target) sample
+    // albedo textures as at the output size, while pure linear material maps
+    // (normal / roughness / specular, nfmt != 9) and active glow/emissive writes
+    // (e.g. stained-glass windows writing G-buffer RT6) stay at 0 bias to avoid
+    // specular and HDR emissive Nyquist shimmering under upscaling.
+    if (g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && scene_3d_target(s) && g_upscale.ran_flip &&
         hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8) {
         if (const float bias = upscale_pass_mip_bias_locked(); bias != 0.0f) {
-            for (StageImages& st : stage_images) {
-                for (VkSampler& smp : st.samplers) {
-                    const VkSampler biased = sampler_with_lod_bias(smp, bias);
-                    if (!biased) return false;  // a run part's draw: made in order
-                    smp = biased;
+            bool writes_glow = false;
+            if (bias < 0.0f && g_upscale.glow) {
+                for (int t = 1; t < 8; ++t) {
+                    if (s.color[t] && s.color_mask[t] && s.color[t]->base == g_upscale.glow) {
+                        writes_glow = true;
+                        break;
+                    }
+                }
+            }
+            if (!writes_glow) {
+                std::uint32_t srgb_imgs = 0;
+                for (std::size_t i = 0; i < stage_images[1].images.size() && i < 32; ++i) {
+                    const auto& im = stage_images[1].images[i];
+                    if (im.resolved && ((im.w[1] >> 26) & 15u) == 9u) srgb_imgs |= 1u << i;
+                }
+                for (int st = 0; st < 2; ++st) {
+                    auto& smps = stage_images[st].samplers;
+                    for (std::size_t k = 0; k < smps.size(); ++k) {
+                        if (st == 1 && bias < 0.0f && k < pl.ps_sampler_images.size()) {
+                            const std::uint32_t imgs = pl.ps_sampler_images[k];
+                            if (imgs && !(imgs & srgb_imgs)) continue;
+                        }
+                        const VkSampler biased = sampler_with_lod_bias(smps[k], bias);
+                        if (!biased) return false;  // a run part's draw: made in order
+                        smps[k] = biased;
+                    }
                 }
             }
         }
     }
     // Anisotropic filtering (Graphics > Anisotropic filtering): the camera's
     // draws' textures, before a plugin's look (nearest wins over it).
-    if (!anisotropy_samplers(s, stage_images[1])) return false;  // a run part's draw: made in order
+    if (!anisotropy_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
+    // Filtered 2x2 particle VRS: build a half-res 2x2 farthest-depth copy of the
+    // scene depth snapshot (so shared linear samplers cannot average foreground
+    // character/foliage depths into background fog blocks) and apply -1.0 mip
+    // bias on sprite samplers. Soft-particle ribbons/trails (non-pl.particle draws
+    // binding depth_snapshot) also join an already-open fx batch to avoid splitting it.
+    const bool fx_pass_eligible = g.shader_objects && g.set_fragment_rate && g.particle_vrs && !t_run_draw && s.depth && s.color[0] &&
+                                  g_upscale.scene && s.color[0]->base == g_upscale.scene && !s.rect && s.pass_layers == 1 && !s.color[2] &&
+                                  !s.color[3] && !s.color[4] && !s.color[5] && !s.color[6] && !s.color[7] && s.color_layer[0] == 0 &&
+                                  (!s.color[1] || s.color_layer[1] == 0) && s.depth_layer == 0 &&
+                                  !(s.color[0]->view_clear && s.color[0]->view_clear_load) &&
+                                  !(s.color[1] && s.color[1]->view_clear && s.color[1]->view_clear_load) &&
+                                  !(s.depth->view_clear && s.depth->view_clear_load);
+    const bool fx_can_join = fx_pass_eligible && !pl.particle && g_pass.active && g_pass.fx && g_pass.key == (pass_key(s) ^ kFxPassSalt);
+    bool fx_target_ok = fx_pass_eligible && (pl.particle || fx_can_join);
+    static bool g_last_fx_reverse_z = false;
+    bool fx_reverse_z = g_last_fx_reverse_z;
+    // The temporal SSAO variant reconstructs into a second target. Only its
+    // final output is sampled by CompositeShadowMask and the light draws.
+    if (ssao_denoise::enabled()) {
+        struct AmbientOcclusion {
+            std::uint64_t depth = 0, snapshot = 0, normal = 0, source = 0, output = 0, stamp = 0;
+            VkImageView view = VK_NULL_HANDLE;
+        };
+        static AmbientOcclusion ao;
+        auto& images = stage_images[1].images;
+        const auto input = [&](size_t i) -> std::uint64_t {
+            return i < images.size() && images[i].resolved ? image_base(images[i]) : 0;
+        };
+        const bool deferred = part || (run && run->list);
+        const auto produce = [&](const RtImage& target, bool gtao) -> VkImageView {
+            const auto* depth = find_render_target(ao.depth);
+            const auto* snap = find_render_target(ao.snapshot);
+            const auto* normal = find_render_target(ao.normal);
+            if (!depth || !snap || !normal) return VK_NULL_HANDLE;
+            const bool jit = g_upscale.jittered && upscale_jitter_on() && upscaler_method();
+            return ssao_denoise::denoise_locked(target, *depth, *snap, *normal, g_last_fx_reverse_z,
+                jit ? upscale_jitter_sign() * g_upscale.jx : 0.0f, jit ? upscale_jitter_sign() * g_upscale.jy : 0.0f,
+                hle_video_flip_count(), gtao, +[] {
+                    begin_recording_locked();
+                    render_end_pass_locked();
+                });
+        };
+        if (pl.name == "0b0acf50+01ae5388") {
+            if (deferred) return run_part_stop(kRunStopOrder), false;
+            ao = {};
+            if (s.color[0] && input(0)) {
+                if (const auto* snap = find_render_target(input(0)); snap && snap->depth_snapshot) {
+                    ao.depth = s.color[0]->base;
+                    ao.snapshot = snap->base;
+                }
+            }
+        } else if (s.color[0] && (pl.name == "0b0acf50+cbbca5dc" || pl.name == "0b0acf50+83da8467")) {
+            if (deferred) return run_part_stop(kRunStopOrder), false;
+            ao.view = VK_NULL_HANDLE;
+            ao.source = ao.output = 0;
+            if (ao.depth && input(0) == ao.depth && input(1)) {
+                const bool temporal = pl.name == "0b0acf50+83da8467";
+                ao.normal = input(1);
+                auto& target = *s.color[0];
+                if (ssao_denoise::gtao_enabled())
+                    ao.view = produce(target, true);
+                if (ao.view) {
+                    rt_written(target);
+                    ao.source = target.base;
+                    ao.output = temporal ? 0 : target.base;
+                    ao.stamp = target.last_write;
+                    return true;
+                }
+                // Only the single-pass variant needs the host SSAO denoiser.
+                if (!temporal) ao.output = target.base;
+            }
+        } else if (pl.name == "0b0acf50+c45c51cb" && s.color[0] && ao.view && ao.source && input(0) == ao.source &&
+                   input(1) == ao.snapshot && !ao.output) {
+            if (deferred) return run_part_stop(kRunStopOrder), false;
+            rt_written(*s.color[0]);
+            ao.output = s.color[0]->base;
+            ao.stamp = s.color[0]->last_write;
+            return true;
+        } else if (ao.output || ao.source) {
+            for (auto& im : images) {
+                if (!im.resolved || image_base(im) != (ao.output ? ao.output : ao.source)) continue;
+                if (deferred) return run_part_stop(kRunStopOrder), false;
+                const auto* target = find_render_target(ao.output ? ao.output : ao.source);
+                if (!target || (ao.view && target->last_write != ao.stamp)) break;
+                if (!ao.view) {
+                    ao.view = produce(*target, false);
+                    ao.stamp = target->last_write;
+                }
+                if (ao.view) {
+                    ssao_denoise::note_read();
+                    im.view = ao.view;
+                    im.slot = 0;
+                }
+            }
+        }
+    }
+    if (fx_target_ok) {
+        GfxFixedState fd;
+        fixed_raster_depth(s, fd);
+        if (fd.depth_test && (fd.depth_compare == VK_COMPARE_OP_GREATER || fd.depth_compare == VK_COMPARE_OP_GREATER_OR_EQUAL))
+            g_last_fx_reverse_z = true;
+        else if (fd.depth_test && (fd.depth_compare == VK_COMPARE_OP_LESS || fd.depth_compare == VK_COMPARE_OP_LESS_OR_EQUAL))
+            g_last_fx_reverse_z = false;
+        fx_reverse_z = g_last_fx_reverse_z;
+        const GfxPipeline* const fx_probe = lean_of(pl) ? lean_of(pl) : &pl;
+        if (fx_probe->fx_objects) {
+            std::uint32_t sprites = 0, depth_snaps = 0;
+            bool samples_scene_copy = false;
+            std::size_t depth_snap_idx[4]{};
+            RtImage* depth_snap_rt[4]{};
+            std::uint32_t n_depth_snaps = 0;
+            for (std::size_t i = 0; i < stage_images[1].images.size() && i < 32; ++i) {
+                const auto& im = stage_images[1].images[i];
+                if (!im.resolved) continue;
+                const auto fmt = (im.w[1] >> 20) & 63;
+                if (fmt >= 35 && fmt <= 41) {
+                    sprites |= 1u << i;
+                } else if (RtImage* rt = find_render_target(image_base(im))) {
+                    if (rt->depth_snapshot) {
+                        depth_snaps |= 1u << i;
+                        if (rt->width == s.color[0]->width && rt->height == s.color[0]->height && n_depth_snaps < 4) {
+                            depth_snap_idx[n_depth_snaps] = i;
+                            depth_snap_rt[n_depth_snaps] = rt;
+                            ++n_depth_snaps;
+                        }
+                    } else if (!rt->depth && rt->width == s.color[0]->width && rt->height == s.color[0]->height) {
+                        // Refraction / distortion sampling a scene color copy: keep at 1x1 so the scene behind stays sharp.
+                        samples_scene_copy = true;
+                    }
+                }
+            }
+            if (samples_scene_copy || (fx_can_join && !n_depth_snaps)) {
+                fx_target_ok = false;
+            } else {
+                if (n_depth_snaps) {
+                    if (part || (run && run->list)) {
+                        run_part_stop(kRunStopOrder);
+                        return false;
+                    }
+                    for (std::uint32_t k = 0; k < n_depth_snaps; ++k) {
+                        if (const VkImageView cv = particle_vrs::coarse_depth_view_locked(
+                                *depth_snap_rt[k], fx_reverse_z, +[] {
+                                    begin_recording_locked();
+                                    render_end_pass_locked();
+                                })) {
+                            stage_images[1].images[depth_snap_idx[k]].view = cv;
+                            stage_images[1].images[depth_snap_idx[k]].slot = 0;
+                        }
+                    }
+                }
+                for (std::size_t k = 0; k < stage_images[1].samplers.size(); ++k) {
+                    VkSampler& smp = stage_images[1].samplers[k];
+                    if (!smp) continue;
+                    const auto imgs = k < pl.ps_sampler_images.size() ? pl.ps_sampler_images[k] : 0u;
+                    if ((imgs & sprites) && !(imgs & ~(sprites | depth_snaps))) {
+                        const VkSampler biased = sampler_with_lod_bias(smp, -1.0f);
+                        if (!biased) return false;
+                        smp = biased;
+                    }
+                }
+            }
+        } else if (fx_can_join) {
+            fx_target_ok = false;
+        }
+    }
     // A plugin's look's samplers (look_samplers): the 3D's textures nearest,
     // the colour grading's tables as its rule says, the 3D brought up nearest.
     if (!look_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
     // With no upscaler, the 3D drawn smaller brought up linearly (stretch_samplers).
     if (!stretch_samplers(s, pl, stage_images[1])) return false;  // a run part's draw: made in order
+    // Scaleform's point-sampled bitmaps scale with the 1920x1080 stage.
+    if (d.gx && d.gx->scaleform_ui) {
+        for (VkSampler& smp : stage_images[1].samplers) {
+            if (!smp) continue;
+            const VkSampler linear = sampler_linear(smp);
+            if (!linear) return false;  // retry in order when the sampler needs creating
+            smp = linear;
+        }
+    }
     // BBHOST_CAPTURE_DRAW (draw_capture.h): run everything recorded so far
     // before this draw's sets exist, so memory and images hold its inputs.
     const GfxPipeline* const capture_lean = lean_of(pl);
@@ -25686,7 +26562,7 @@ static bool draw_impl(const GpuDraw& d) {
     bool user_partial[2] = {false, false};
     if (g_skip_tables && g.cb_lean && gx_records) {
         const GfxPipeline* lean = lean_of(pl);
-        if (lean && !lean->failed && handle_of(*lean)) {
+        if (lean && !lean->failed && ready(*lean)) {
             table_masks[0] = lean->table_reads[0];
             table_masks[1] = lean->table_reads[1];
             if (g_skip_user_data) {
@@ -26253,6 +27129,10 @@ static bool draw_impl(const GpuDraw& d) {
                 }
             }
         }
+        if (st == 1 && s.alpha_pass) {
+            static_assert(offsetof(gcn::StageParams, vertex_formats) == 288);
+            std::memcpy(params.vertex_formats, alpha.params, sizeof(alpha.params));
+        }
         // Bindless, the stage's views and samplers are slots in
         // the global set, named in its params block before it is placed.
         static thread_local std::vector<VkImageView> views;
@@ -26596,7 +27476,7 @@ static bool draw_impl(const GpuDraw& d) {
             // A worker builds the variant only while a created fallback can draw
             // meanwhile; otherwise (BBHOST_LEAN_FIRST) it is built here, and the
             // fallback is never created unless a draw lacks a binding.
-            if (g_async_pipelines && pl.pipeline && !g_dump_spirv && !g_token_user_data_check) {
+            if (g_async_pipelines && ready(pl) && !g_dump_spirv && !g_token_user_data_check) {
                 queue_lean_variant(pl, lean_key, s, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims, vs_sampler_modes,
                                    ps_sampler_modes, vertex_plan);
             } else {
@@ -26706,7 +27586,7 @@ static bool draw_impl(const GpuDraw& d) {
             if (!meta.buffers.empty()) bound = bound && stage_params[st].cb_valid == (1u << meta.buffers.size()) - 1;
         }
         GfxPipeline* const lean = lean_of(pl);
-        if (bound && any_buffers && g.cb_lean && lean && !lean->failed && handle_of(*lean) && lean->layout == pl.layout) {
+        if (bound && any_buffers && g.cb_lean && lean && !lean->failed && ready(*lean) && lean->layout == pl.layout) {
             bind_pl = lean;
             g_skip_rebuilds_lean.fetch_add(1, std::memory_order_relaxed);
         }
@@ -26851,6 +27731,8 @@ static bool draw_impl(const GpuDraw& d) {
         cd.translate.set("rect_geometry_shader", s.rect);
         cd.translate.set("ps_lifted", bind_pl->ps.lifted);
         cd.translate.set("vs_lifted", bind_pl->vs.lifted);
+        cd.translate.set("vs_user_push", bind_pl->vs_user_push);  // BBHOST_USER_PUSH: its user SGPRs come from push constants
+        cd.translate.set("ps_user_push", bind_pl->ps_user_push);
         cd.translate.set("vertex_formats_from_params", bind_pl->vs_formats_from_params);
         cd.translate.set("link_by_register", true);  // gcnlift: identity output links, pixel-shader inputs at SPI_PS_INPUT_CNTL's registers
         cd.translate.set("ps_input_defaults", g_ps_input_defaults);  // gcnlift: OFFSET bit 5 reads DEFAULT_VAL (gcn::ps_input_map_entry)
@@ -26879,7 +27761,19 @@ static bool draw_impl(const GpuDraw& d) {
     // Lazy pass barriers: what this draw samples against the targets written
     // since the last barrier, and noted for the passes after it.
     bool sample_hazard = false;
-    if (g_lazy_barriers) {
+    if (g.lazy_barriers) {
+        // The open pass's targets join g_hazards.written only when it ends: a
+        // draw in another pass that samples one (a chain where each draw reads
+        // the last one's target) ends it here and owes the barrier before it.
+        // (Its own pass's target is a feedback loop, which no barrier serves.)
+        const std::uint64_t pk = !(run && run->list) && g_pass.active ? pass_key(s) : 0;
+        const bool open_pass_ends = pk && g_pass.key != pk && g_pass.key != (pk ^ kFxPassSalt);
+        const auto open_target = [&](std::uint64_t base) {
+            for (int t = 0; t < g_pass.ntargets; ++t) {
+                if (g_pass.targets[t] == base) return true;
+            }
+            return false;
+        };
         for (int st = 0; st < 2; ++st) {
             for (const StageImages::Image& im : stage_images[st].images) {
                 if (!im.resolved) continue;
@@ -26888,10 +27782,32 @@ static bool draw_impl(const GpuDraw& d) {
                     run->list->note_sampled(base);
                     continue;
                 }
-                if (g_hazards.owed && g_hazards.written.count(base)) sample_hazard = true;
+                if ((g_hazards.owed && g_hazards.written.count(base)) || (open_pass_ends && open_target(base))) sample_hazard = true;
                 // A run part's draw notes it for its join (BBHOST_RUN_COMMIT).
                 if (part) run_note_sampled(*run, base);
                 else g_hazards.sampled.insert(base);
+            }
+        }
+        // Shader stores are not tracked by address: a storing draw pays what is
+        // owed before it (what it stores to may be read or written there), and
+        // its pass pays the barrier after it (Pass::stores).
+        std::atomic_ref<std::int8_t> pl_stores(pl.stores);  // (stage 4b.1b's list-mode draws run on its workers)
+        if (pl_stores.load(std::memory_order_relaxed) < 0) {
+            const auto stores = [](const gcn::TranslateResult& m) {
+                return std::any_of(m.buffers.begin(), m.buffers.end(), [](const auto& b) { return b.written; }) ||
+                       std::any_of(m.images.begin(), m.images.end(), [](const auto& i) { return i.storage; });
+            };
+            pl_stores.store(stores(pl.vs.meta()) || stores(pl.ps.meta()) || stores(pl.gs.meta()) || stores(pl.gs_es.meta()) ||
+                                stores(pl.tess_ls.meta()) || stores(pl.tess_hs),
+                            std::memory_order_relaxed);
+        }
+        if (pl_stores.load(std::memory_order_relaxed) > 0) {
+            if (run && run->list) {
+                run->list->stores = true;
+            } else if (part) {
+                if (run_part_stop(kRunStopOrder)) return false;  // (its join would not carry the stores to the pass)
+            } else if (g_hazards.owed || open_pass_ends) {
+                sample_hazard = true;
             }
         }
         if (sample_hazard && run_part_stop(kRunStopOrder)) return false;
@@ -27076,6 +27992,52 @@ static bool draw_impl(const GpuDraw& d) {
     // frames (plugin API 27, host/render_hooks.h) the same call with no
     // upscaler - but never the velocity map's work.
     const bool upscale_motion = upscale_motion_on();
+    // Diagnostic: while the F8 HDR trace runs, every frame's glare chain draws -
+    // the image each draws into and, per bound image, whether its view is of
+    // the render target at its base (the image the draw before wrote).
+    if (dlss_trace::hdr_active && !part &&
+        (pl.name == "4c37ae6d+4b766f62" || pl.name == "086c6a72+483f5dc1" || pl.name == "d7407513+474f0123" ||
+         pl.name == "16f68017+3c2b7974" || pl.name == "7d668276+4eb5a42f" || pl.name == "7d668276+554225f5" ||
+         pl.name == "7d668276+955b20c9" || pl.name == "1ea5a07e+5e67d866")) {
+        std::string line;
+        char buf[160];
+        for (const auto& im : stage_images[1].images) {
+            const std::uint64_t b = im.resolved ? image_base(im) : 0;
+            ViewRecord rec;
+            const bool known = im.view && describe_view_locked(im.view, rec);
+            const RtImage* rt = b ? find_render_target(b) : nullptr;
+            std::snprintf(buf, sizeof(buf), " | 0x%llx view %p img %p %s", static_cast<unsigned long long>(b), (void*)im.view,
+                          known ? (void*)rec.image : nullptr,
+                          !rt ? "no-rt" : !known ? "view-unknown" : rec.image == rt->image ? "rt" : "OTHER-IMAGE");
+            line += buf;
+        }
+        const RtImage* out = s.color[0];
+        host_log("glare-binds: flip %llu serial %llu %s into 0x%llx img %p%s", static_cast<unsigned long long>(hle_video_flip_count()),
+                 static_cast<unsigned long long>(g.record_serial), pl.name.c_str(),
+                 static_cast<unsigned long long>(out ? out->base : 0), out ? (void*)out->image : nullptr, line.c_str());
+    }
+    if (dlss_trace::hdr_active) {
+        for (unsigned i = 2; i < std::size(dlss_trace::hdr_stages); ++i) {
+            const auto& stage = dlss_trace::hdr_stages[i];
+            if (pl.name != stage.consumer) continue;
+            if (part) {
+                run_part_stop(kRunStopOrder);
+                return false;
+            }
+            const auto& images = stage_images[1].images;
+            if (images.size() > stage.slot && images[stage.slot].resolved) {
+                if (auto* rt = find_render_target(image_base(images[stage.slot]))) gpu::hdr_yebis_locked(*rt, i);
+            }
+        }
+    }
+    if (dlss_trace::focus && pl.name == "1ea5a07e+5e67d866" && stage_images[1].images.size() > 2) {
+        if (part) {
+            run_part_stop(kRunStopOrder);
+            return false;
+        }
+        const auto& im = stage_images[1].images[2];
+        if (im.resolved) dlss_trace::glare = image_base(im);
+    }
     if (upscale_motion || render_hooks_on()) {
         // The velocity map, before the frame's first pass of it draws (its
         // clear, when no camera pass covers it) and before the motion blur's
@@ -27164,20 +28126,7 @@ static bool draw_impl(const GpuDraw& d) {
                     run_part_stop(kRunStopOrder);
                     return false;
                 }
-                const bool ran = upscale_pass_run_locked(*scene, *depth, u.jittered ? u.jx : 0.0f, u.jittered ? u.jy : 0.0f,
-                                                         u.glow ? find_render_target(u.glow) : nullptr);
-                u.done_write = scene->last_write;
-                if (ran) u.ran_flip = hle_video_flip_count() + 1;
-                ++u.frame;
-                // The jitter's phases follow the ratio of the output to the
-                // render size (render scale), 1:1 otherwise.
-                RenderScale rs;
-                const bool scaled = render_scale_on(&rs) && scene->width == rs.render_w && scene->height == rs.render_h;
-                if (scaled)
-                    upscaler_jitter_sized(upscaler_method(), rs.render_w, rs.output_w, u.frame, &u.jx, &u.jy);
-                else
-                    upscaler_jitter(upscaler_method(), 0, scene->width, scene->height, u.frame, &u.jx, &u.jy);
-                u.jittered = false;
+                upscale_scene_locked(scene, depth);
             }
         }
     }
@@ -27304,10 +28253,11 @@ static bool draw_impl(const GpuDraw& d) {
             }
         }
     }
+    bool use_fx = false;
     if (run && run->list) {
         // Stage 4b.1b's list mode: the pass it draws in, which the splice finds
         // open (its run's first draw, in order, began it).
-        if (feedback_census_on() || copy_census::on()) {
+        if (feedback_census_on() || copy_census::on() || (fx_target_ok && ready(*bind_pl) && bind_pl->fx_objects)) {
             run_part_stop(kRunStopOrder);
             return false;
         }
@@ -27329,13 +28279,17 @@ static bool draw_impl(const GpuDraw& d) {
     } else if (part) {
         // The run's pass is open - its first draw began it - and a draw into
         // its targets with no hazard begins none (BBHOST_RUN_COMMIT).
-        if (!g_pass.active || g_pass.key != pass_key(s) || feedback_census_on() || copy_census::on()) {
+        if (!g_pass.active || g_pass.fx || g_pass.key != pass_key(s) || feedback_census_on() || copy_census::on() ||
+            (fx_target_ok && ready(*bind_pl) && bind_pl->fx_objects)) {
             run_part_stop(kRunStopOrder);
             return false;
         }
     } else {
+        const bool want_fx = fx_target_ok && !capture && ready(*bind_pl) && bind_pl->fx_objects != nullptr;
         g_pass_profile_name = &bind_pl->profile_name;
-        begin_pass(s, pass_key(s), sample_hazard);
+        use_fx = begin_pass(s, pass_key(s), sample_hazard, want_fx, fx_reverse_z);
+        g_pass.stores |= std::atomic_ref<std::int8_t>(pl.stores).load(std::memory_order_relaxed) > 0;
+        if (!use_fx && fx_target_ok && pl.particle && ready(*bind_pl)) particle_vrs::note_fallback_locked();
         if (feedback_census_on()) note_feedback_loops(s, stage_images, 2, bind_pl->name);
         if (copy_census::on()) census_draw_locked(s, stage_images, pl.name, *bind_pl, d, use_vertex_input ? &vertex_input : nullptr);
     }
@@ -27401,7 +28355,7 @@ static bool draw_impl(const GpuDraw& d) {
     // BBHOST_LAYOUT_FROM_LEAN: a draw that reads constant buffers through the
     // page table needs the fallback's own translation. Without constant
     // buffers the two variants translate alike, and its stages serve.
-    if (!handle_of(*bind_pl)) {
+    if (!ready(*bind_pl)) {
         if (run_part_stop(kRunStopPipeline)) return false;  // made in order (BBHOST_RUN_COMMIT; stage 4b's pool)
         // The pipeline is made, and stage 4b's pool may be reading it: its stages translated again in place and its
         // handle created under the readers' lock (host/cache_rw.h), so no pool draw meets either half done.
@@ -27432,6 +28386,34 @@ static bool draw_impl(const GpuDraw& d) {
             return false;
         }
     }
+    // Build a separate pipeline only for stages with residual scalar reads.
+    // Dynamic offsets let this draw switch bases without mutating a cached
+    // descriptor or a params slot still in use by another draw.
+    if (!run && !capture && use_set_cache && !t_tess && !s.gs && !s.tess_hw && !s.domain_level && !bind_pl->layout_only &&
+        !bind_pl->hlsl_salted && t_draw_windows.empty() && g.queued + 2 < kMaxQueued * kStageSlots && sparse_mirror::active() &&
+        (!bind_pl->vs.meta().walks.empty() || !bind_pl->ps.meta().walks.empty())) {
+        const unsigned mask = (mirror_stage_reads(bind_pl->vs, stage_params[0], bind_pl->lean) ? 1u : 0u) |
+                              (mirror_stage_reads(bind_pl->ps, stage_params[1], bind_pl->lean) ? 2u : 0u);
+        if (mask) {
+            const auto mk = fnv1a("direct-mirror", 13, key ^ mask ^ (bind_pl->lean ? 4u : 0u));
+            GfxPipeline& direct = gfx_pipeline(s, mk, vs_words, fetch_words, ps_words, vs_name, ps_name, vs_dims, ps_dims,
+                                                vs_sampler_modes, ps_sampler_modes, bind_pl->lean, vertex_plan, true, false, mask);
+            const auto fits = [&](const ShaderStage& original, const ShaderStage& replacement, unsigned bit) {
+                const auto& m = replacement.meta();
+                return !(mask & bit) || (m.direct_mirror && m.mirror_loads && !m.mirror_stores && !m.mirror_atomics &&
+                                        same_bindings(original.meta(), m));
+            };
+            if (!direct.failed && ready(direct) && direct.layout == bind_pl->layout && (!use_fx || direct.fx_objects) &&
+                fits(bind_pl->vs, direct.vs, 1) && fits(bind_pl->ps, direct.ps, 2)) {
+                bind_pl = &direct;
+                for (int st = 0; st < 2; ++st) {
+                    if (!(mask & (1u << st))) continue;
+                    stage_params[st].l1_table = sparse_mirror::base();
+                    alloc_params_slot_locked(stage_params[st], ubi[st]);
+                }
+            }
+        }
+    }
     if (relink_pending_of(*bind_pl)) {
         if (run_part_stop(kRunStopPipeline)) return false;
         queue_library_relink(*bind_pl, stage_params);
@@ -27455,15 +28437,19 @@ static bool draw_impl(const GpuDraw& d) {
             bump(g_spec_w3_misses);
         }
     }
-    if (rs.pipeline != bind_vk) {
-        cmds.bind_pipeline(bind_vk, bind_pl->raster_discard);
+    const ObjectDraw* objects = use_fx ? bind_pl->fx_objects.get() : bind_pl->objects.get();
+    if (rs.pipeline != bind_vk || rs.objects != objects) {
+        if (bool(rs.objects) != bool(objects)) rs.viewport_set = rs.scissor_set = rs.library_set = false;
+        if (objects) cmds.bind_objects(objects);
+        else cmds.bind_pipeline(bind_vk, bind_pl->raster_discard);
+        rs.objects = objects;
         rs.pipeline = bind_vk;
         // A pipeline with this state static (the host tessellator's are built
         // whole) leaves the dynamic values invalid: the next library draw sets
         // them all again, not only what changed.
-        if (!bind_pl->library) rs.library_set = false;
+        if (!objects && !bind_pl->library) rs.library_set = false;
     }
-    if (bind_pl->library) {  // BBHOST_PIPELINE_LIBRARY: rasterizer, depth and stencil state per draw
+    if (objects || bind_pl->library) {  // BBHOST_PIPELINE_LIBRARY: rasterizer, depth and stencil state per draw
         GfxFixedState d;
         fixed_raster_depth(s, d);
         DrawLibraryState now;
@@ -27552,6 +28538,14 @@ static bool draw_impl(const GpuDraw& d) {
         }
         cmds.push_buffers(draw_layout, bindings, ranges, n);
     }
+    // BBHOST_USER_PUSH: each pushing stage's user SGPRs, from the params
+    // blocks just built (their user_sgpr member is what a falling-back
+    // stage - and every tessellation or geometry stage - reads). After the
+    // sets and the pushed constant buffers, before the draw.
+    if (bind_pl->vs_user_push)
+        cmds.push_user(draw_layout, VK_SHADER_STAGE_VERTEX_BIT, gcn::kUserPushOffsetVertex, stage_params[0].user_sgpr);
+    if (bind_pl->ps_user_push)
+        cmds.push_user(draw_layout, VK_SHADER_STAGE_FRAGMENT_BIT, gcn::kUserPushOffsetPixel, stage_params[1].user_sgpr);
     draw_stamp.to(kRenderCostBindCmds);
     // Viewport: screen = offset + ndc * scale (y scale is negative on GCN for a y-down framebuffer).
     // The pass the draw records in: the one open - or, a list-mode draw
@@ -27607,9 +28601,17 @@ static bool draw_impl(const GpuDraw& d) {
     if (camera_draw && g_upscale.depth && s.depth && s.depth->base == g_upscale.depth && !s.rect && scene_3d_target(s) && upscale_jitter_on() &&
         g_upscale.ran_flip &&
         hle_video_flip_count() + 1 - g_upscale.ran_flip <= 8 && upscaler_method()) {
+        const float old_x = vp.x, old_y = vp.y;
         vp.x += upscale_jitter_sign() * g_upscale.jx;
         vp.y += upscale_jitter_sign() * g_upscale.jy;
         g_upscale.jittered = true;
+        if (dlss_trace::dir) {
+            dlss_trace::shifted.fetch_add(1, std::memory_order_relaxed);
+            if (std::abs(vp.x - old_x - g_upscale.jx) > 0.001f || std::abs(vp.y - old_y - g_upscale.jy) > 0.001f)
+                dlss_trace::mismatch.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (dlss_trace::dir && s.depth && s.depth->base == g_upscale.depth && !s.rect && scene_3d_target(s)) {
+        dlss_trace::unshifted.fetch_add(1, std::memory_order_relaxed);
     }
     // The G-buffer's viewport, the jitter in it: the characters' capture
     // draws their motion through it (upscale_pass.cpp).
@@ -27635,7 +28637,7 @@ static bool draw_impl(const GpuDraw& d) {
         }
     }
     if (!rs.viewport_set || std::memcmp(&rs.viewport, &vp, sizeof(vp)) != 0) {
-        cmds.viewport(vp);
+        cmds.viewport(vp, objects != nullptr);
         rs.viewport = vp;
         rs.viewport_set = true;
     }
@@ -27652,8 +28654,9 @@ static bool draw_impl(const GpuDraw& d) {
     if (!sc.extent.width || !sc.extent.height) {
         return true;  // fully scissored out
     }
+    if (use_fx) particle_vrs::note_draw_locked(sc, bind_pl->fx_write_targets, bind_pl->fx_writes_scene_alpha, bind_pl->fx_alpha_eq);
     if (!rs.scissor_set || std::memcmp(&rs.scissor, &sc, sizeof(sc)) != 0) {
-        cmds.scissor(sc);
+        cmds.scissor(sc, objects != nullptr);
         rs.scissor = sc;
         rs.scissor_set = true;
     }
@@ -27696,6 +28699,7 @@ static bool draw_impl(const GpuDraw& d) {
             host_log("render: draw %s base_vertex=%d (VGT_INDX_OFFSET) count=%u", pl.name.c_str(), vtx_off, d.index_count);
     }
     std::uint8_t index_why = kLocNotAsked;  // why the mirrors left the indices where they are (BBHOST_VB_RACE)
+    std::uint32_t index_first = 0;          // element offset from the bound window (index_window); direct indexed only
     if (d.index_va) {
         if (g_import_audit && d.indirect_va) audit_range(d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2), kUseIndex);
         const std::uint64_t index_bytes = static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2);
@@ -27752,6 +28756,17 @@ static bool draw_impl(const GpuDraw& d) {
                 }
             }
         }
+        // An unsized index bind at or across a 4 GiB boundary can expose
+        // zero or too few bytes on drivers that truncate the binding size.
+        if (loc.buffer && loc.buffer == sparse_mirror::buffer()) {
+            constexpr std::uint64_t window = 1ull << 32;
+            const auto into = loc.offset % window;
+            if (index_bytes > window - 4 || (!g.bind_index2 && (into < 4 || index_bytes > window - into))) {
+                if (run_part_stop(kRunStopIndex)) return false;
+                loc = locate(d.index_va, index_bytes);
+                index_why = kLocNotAsked;
+            }
+        }
         if (part && run->stop >= 0) return false;  // its import made in order (BBHOST_RUN_COMMIT)
         if (!loc.buffer && !by_handle && version != kCopyVersionInside) {
             if (run_part_stop(kRunStopIndex)) return false;
@@ -27772,14 +28787,23 @@ static bool draw_impl(const GpuDraw& d) {
         if (glitch_watching_draw()) glitch_watch_read_locked(d.index_va, static_cast<std::uint64_t>(d.index_count) * (d.index_type == 1 ? 4 : 2), 1);
         const VkIndexType itype = d.index_type == 1 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
         if (digest) {
+            // (The digest keeps the located offset: a window is a function of it, bytes and type.)
             t_run_digest.index_buffer = loc.buffer;
             t_run_digest.index_offset = loc.offset;
             t_run_digest.index_type = static_cast<std::uint32_t>(itype);
         }
-        if (rs.index_buffer != loc.buffer || rs.index_offset != loc.offset || rs.index_type != itype) {
-            cmds.index_buffer(loc.buffer, loc.offset, itype);
+        // A direct indexed draw binds a persistent window and draws from an element offset in it
+        // (recorder.cpp index_window), so consecutive draws in one window bind once - in the recording
+        // (rs here), in a packet replayed in place, and chained (recorder.cpp replay_packet). Indirect
+        // draws keep the located offset (their firstIndex is in the GPU-read arguments, not ours), and a
+        // GS-as-VS draw rebinds its own indices below. rs tracks the window bound, not the located offset.
+        const IndexWindow win =
+            !d.indirect_va && !pl.gs_as_vs ? index_window(loc, index_bytes, d.index_type == 1 ? 4 : 2) : IndexWindow{loc.offset, 0};
+        index_first = win.first_index;
+        if (rs.index_buffer != loc.buffer || rs.index_offset != win.offset || rs.index_type != itype) {
+            cmds.index_buffer(loc.buffer, win.offset, itype);
             rs.index_buffer = loc.buffer;
-            rs.index_offset = loc.offset;
+            rs.index_offset = win.offset;
             rs.index_type = itype;
         }
     }
@@ -27895,6 +28919,7 @@ static bool draw_impl(const GpuDraw& d) {
         call.count = d.index_count;
         call.instances = d.instance_count;
         call.vertex_offset = vtx_off;
+        call.first_index = index_first;
         if (t_elide_mutant_draw == 3 && call.count == 6) call.count = 3;  // BBHOST_COPY_ELIDE_MUTANT=3: a proven draw's first triangle
         glitch_draw_locked(call);
         occlusion_draw_locked(call);
@@ -28303,6 +29328,8 @@ static bool draw_impl(const GpuDraw& d) {
                      static_cast<unsigned long long>(s.depth ? s.depth->base : 0), d.index_va ? " indexed" : "");
         }
     }
+    if (s.alpha_pass == DrawState::Coc || s.alpha_pass == DrawState::Dof) hle_gnm_consume_yebis(alpha.token);
+    if (s.grade_output) hle_gnm_consume_grading(grading);
     return true;
 }
 
@@ -28610,7 +29637,7 @@ int host_gpu_run_commit(const GpuDraw* draws, const std::uint64_t* ids, std::uin
         return refuse(kRefuseConfig);
     }
     if (twins_on() && !twins_settled_locked()) return refuse(kRefuseOrder);
-    if (!run_targets_shared() || !g_pass.active) {
+    if (!run_targets_shared() || !g_pass.active || g_pass.fx) {
         refuse(kRefuseTargets);
         return t_run_targets.valid ? 0 : -1;  // no answer at all: the next draw may start a run of its own
     }
@@ -29468,7 +30495,8 @@ bool host_gpu_splice(std::uint64_t id) {
     if (!g_pass.active || g_pass.key != c.notes.pass_key) return fall(kSwPass);
     // What it samples: no hazard (written since the last barrier), no owed clear.
     const ListNotes& n = c.notes;
-    if (g_lazy_barriers && g_hazards.owed) {
+    if (g.lazy_barriers && g_hazards.owed) {
+        if (n.stores) return fall(kSwHazard);  // a storing draw pays what is owed (draw_impl)
         for (std::uint32_t k = 0; k < n.nsampled; ++k) {
             if (g_hazards.written.count(n.sampled[k])) return fall(kSwHazard);
         }
@@ -29545,6 +30573,7 @@ bool host_gpu_splice(std::uint64_t id) {
     }
     // What a run's join adds where the draws share it.
     for (std::uint32_t k = 0; k < n.nsampled; ++k) g_hazards.sampled.insert(n.sampled[k]);
+    g_pass.stores |= n.stores;
     if (GfxPipeline* const p = static_cast<GfxPipeline*>(c.drew)) {
         ++p->draws;
         if (c.drew_gx) ++p->gx_draws;
@@ -29899,6 +30928,7 @@ struct Segment {
     std::uint64_t pass_key = 0;
     // The members' notes, merged.
     std::vector<std::uint64_t> sampled;
+    bool stores = false;
     struct View {
         std::uint32_t id;
         std::uint8_t flags;
@@ -30250,6 +31280,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
     seen.clear();
     sg.count = n;
     sg.sampled.clear();
+    sg.stores = false;
     sg.views.clear();
     sg.sets.clear();
     sg.homes.clear();
@@ -30268,6 +31299,7 @@ void build_segment(const gxvk_lists::detail::ListRec& r, const std::uint64_t* wo
         const ListNotes& ln = c.notes;
         sg.ids[k] = r.id[m0 + k];
         sg.flip = std::min(sg.flip, c.flip);
+        sg.stores |= ln.stores;
         std::uint32_t v = 0;
         for (std::uint32_t i = 0; i < ln.nsampled; ++i) {
             if (!seen.find_or_put(ln.sampled[i] ^ (1ull << 63), v)) sg.sampled.push_back(ln.sampled[i]);
@@ -30551,7 +31583,8 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     if (m.out.reached != sg.reached || std::memcmp(m.out.looked, sg.looked, sizeof(sg.looked)) != 0) return fall(kSfOtherTargets);
     if (!g_pass.active || g_pass.key != sg.pass_key) return fall(kSfPass);
     // What its members sample: no hazard, no owed clear; their views as in order; their sets, homes, arenas.
-    if (g_lazy_barriers && g_hazards.owed) {
+    if (g.lazy_barriers && g_hazards.owed) {
+        if (sg.stores) return fall(kSfHazard);  // a storing draw pays what is owed (draw_impl)
         for (const std::uint64_t b : sg.sampled) {
             if (g_hazards.written.count(b)) return fall(kSfHazard);
         }
@@ -30632,6 +31665,7 @@ bool host_gpu_splice_segment(std::uint64_t id, std::uint64_t word) {
     }
     // What the members' joins add where the draws share it.
     for (const std::uint64_t b : sg.sampled) g_hazards.sampled.insert(b);
+    g_pass.stores |= sg.stores;
     for (const Segment::Pipe& p : sg.pipes) {
         p.p->draws += p.draws;
         p.p->gx_draws += p.gx;
@@ -30891,7 +31925,7 @@ std::string capture_dir_shown(const std::string& dir) {
 // there is one (the packages' run-bbhost writes its logs there), else
 // build/; BBHOST_CAPTURE_DIR names another place. Made at the key press, so
 // a folder that cannot be made is in the log then.
-std::string new_capture_dir() {
+std::string new_capture_dir(const char* pattern = "f12-%Y%m%d-%H%M%S") {
     std::error_code ec;
     std::string base;
     if (const char* e = std::getenv("BBHOST_CAPTURE_DIR"); e && e[0]) {
@@ -30907,7 +31941,7 @@ std::string new_capture_dir() {
     localtime_r(&now, &tm);
 #endif
     char name[40];
-    std::strftime(name, sizeof(name), "f12-%Y%m%d-%H%M%S", &tm);
+    std::strftime(name, sizeof(name), pattern, &tm);
     std::string dir = base + "/" + name;
     for (int k = 2; std::filesystem::exists(dir, ec) && k < 100; ++k) dir = base + "/" + name + "-" + std::to_string(k);
     std::filesystem::create_directories(dir, ec);
@@ -30916,6 +31950,8 @@ std::string new_capture_dir() {
 }
 
 }  // namespace
+
+std::string dlss_trace::hdr_directory() { return new_capture_dir("hdr-%Y%m%d-%H%M%S"); }
 
 void host_gpu_request_dump() {
     std::lock_guard<std::mutex> lk(g_capture_mu);
@@ -32329,7 +33365,7 @@ void pipeline_manifest_load(const std::string& path, const std::string& list_pat
     ours.device = props.deviceID;
     ours.driver = props.driverVersion;
     std::memcpy(ours.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
-    ours.libraries = use_pipeline_library();
+    ours.libraries = shared_shader_stages();
     std::uint32_t run = 0, unread = 0;
     recipe_file::Origin theirs = ours;
     std::vector<std::shared_ptr<PipelineRecipe>> recipes;
@@ -32490,7 +33526,7 @@ void pipeline_manifest_save(const std::string& path) {
     ours.device = props.deviceID;
     ours.driver = props.driverVersion;
     std::memcpy(ours.uuid, props.pipelineCacheUUID, VK_UUID_SIZE);
-    ours.libraries = use_pipeline_library();
+    ours.libraries = shared_shader_stages();
     manifest_file::Writer out;
     out.u32(recipe_file::kMagic);
     out.u32(recipe_file::kVersion);
@@ -32545,6 +33581,8 @@ void stage_manifest_save_async(const std::string& path) {
 }  // namespace gpu
 
 std::string host_gpu_ps_wave_report() { return gpu::ps_wave_census(true); }
+
+void host_gpu_discard_draw_windows() { t_given_windows.clear(); }
 
 bool host_gpu_draw_window(std::uint64_t dst, const void* data, std::uint32_t bytes) {
     static const bool gpu_writes = [] {

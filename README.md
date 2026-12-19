@@ -117,13 +117,15 @@ See [docs/rendering.md](docs/rendering.md) for the graphics in detail and
 
 1. Get the game files: a dump of Bloodborne with the 1.09 update copied over
    it (or kept beside it as `CUSA00900-UPDATE`, the way shadPS4 keeps it), and
-   the 1.09 `eboot.bin` decrypted to an ELF (SHA-256
-   `941f887a562aae054fac35af8cc8f27cf075f3d4cc2e029fb5ae2a663aaa5ae7`).
+   the 1.09 `eboot.bin` (decrypted ELF or the SELF itself; the reference
+   build's SHA-256 is `941f887a562aae054fac35af8cc8f27cf075f3d4cc2e029fb5ae2a663aaa5ae7`,
+   and the other regions' 1.09 dumps run too).
 2. Download a release for Windows or Linux, or build bbhost yourself. The
    processor needs AVX, SSE4.2 and POPCNT: an Intel Core of the 2nd
    generation (Sandy Bridge) or newer, or an AMD FX or newer.
-3. Start `bbhost`. The setup window asks for the two paths, checks them and
-   saves them; press Play.
+3. Start `bbhost -launcher` once. The setup window asks for the two paths,
+   checks them and saves them; press Play. A plain `bbhost` start goes
+   straight to the game from then on.
 
 [docs/running.md](docs/running.md) covers the configuration, the controls,
 saves, logs and troubleshooting.

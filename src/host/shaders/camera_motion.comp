@@ -2,14 +2,9 @@
 // The temporal upscaler's motion from the camera (host/upscale_pass.cpp):
 // for each render pixel, where the surface in it was a frame ago minus where
 // it is, in render pixels, x right and y down - from the G-buffer's depth and
-// the two frames' cameras (Numity1504's handoff, step 4). Pixel centres, so
-// no jitter enters it. A pixel with no distance (the sky, an infinite far
-// plane) moves with the camera's turn alone. A point behind the last camera,
-// or no last camera, is no motion.
-//
-// The game's view has x right, y up and z forward. The camera is given as its
-// view-to-world rows (rotation | eye) for this frame and world-to-view rows
-// (the rotation transposed | its eye taken out) for the last.
+// the two frames' cameras. Remove the viewport shift before reprojection.
+// The host supplies the current-to-previous view transform. Sky pixels
+// use only its rotation. A point behind the previous camera has no motion.
 //
 // What moves of itself - the player, enemies, their weapons - comes from the
 // game's own velocity map (the motion blur's, upscale_pass.cpp): a full-screen
@@ -47,9 +42,9 @@ layout(set = 0, binding = 5) uniform texture2D cap_map;
 
 layout(push_constant) uniform Params {
     vec4 now_proj;  // tan(fov_x / 2), tan(fov_y / 2), A, r2w: view distance = r2w / (raw - A)
-    vec4 now_r0, now_r1, now_r2;     // view to world
-    vec4 prev_proj;  // the last camera's tangents (x <= 0: none), then the render size
-    vec4 prev_r0, prev_r1, prev_r2;  // world to the last camera's view
+    vec4 viewport_shift;  // xy in render pixels, z checks for repeated camera motion in DLSS
+    layout(offset = 64) vec4 prev_proj;  // the last camera's tangents (x <= 0: none), then the render size
+    vec4 prev_r0, prev_r1, prev_r2;  // current view to previous view  // world to the last camera's view
     // The velocity map: the camera's pass's scale (x 2.5, its uv delta's),
     // the meshes' (their NDC delta's x 0.5, y as uv: down)
     vec4 velo_k;
@@ -57,6 +52,7 @@ layout(push_constant) uniform Params {
     // (rebuilt: velo_k is the decode, scale then offset)
 };
 
+#define MOTION_COMPOSED
 #define MOTION_SAMPLER any_sampler
 #include "motion_at.glsl"
 

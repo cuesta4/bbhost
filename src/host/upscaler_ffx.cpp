@@ -38,7 +38,7 @@ void jitter(std::uint32_t frame, std::uint32_t phases, float* x, float* y) {
 
 }  // namespace upscaler_ffx
 
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(_WIN32)
 
 const ub_api* upscaler_ffx_api() { return nullptr; }
 
@@ -49,7 +49,12 @@ const ub_api* upscaler_ffx_api() { return nullptr; }
 #include "ffx_upscale.h"
 #include "vk/ffx_api_vk.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <filesystem>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <cstdarg>
 #include <cstddef>
@@ -152,31 +157,37 @@ ub_result UB_CALL open_context(const ub_open_desc* desc, ub_context** out) {
     }
     const std::string folder = desc->vendor_folder && *desc->vendor_folder ? desc->vendor_folder : ".";
     const std::string path = folder + "/" + kFfxLibrary;
-    // From the executable's own folder, RTLD_LOCAL: nothing of the library's reaches anything else.
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryExW(std::filesystem::path(path).c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    const auto symbol = [lib](const char* name) { return reinterpret_cast<void*>(GetProcAddress(lib, name)); };
+    const auto close = [lib] { FreeLibrary(lib); };
+#else
     void* lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    const auto symbol = [lib](const char* name) { return dlsym(lib, name); };
+    const auto close = [lib] { dlclose(lib); };
+#endif
     if (!lib) {
-        const char* e = dlerror();
-        g_open_error = std::string(kFfxLibrary) + " did not load: " + (e ? e : "?");
+        g_open_error = path + " did not load";
         return UB_ERR_UNAVAILABLE;
     }
     auto* c = new Ctx();
     c->log = desc->log;
     c->log_user = desc->log_user;
     c->lib = lib;
-    c->create = reinterpret_cast<PfnFfxCreateContext>(dlsym(lib, "ffxCreateContext"));
-    c->destroy = reinterpret_cast<PfnFfxDestroyContext>(dlsym(lib, "ffxDestroyContext"));
-    c->query = reinterpret_cast<PfnFfxQuery>(dlsym(lib, "ffxQuery"));
-    c->dispatch = reinterpret_cast<PfnFfxDispatch>(dlsym(lib, "ffxDispatch"));
+    c->create = reinterpret_cast<PfnFfxCreateContext>(symbol("ffxCreateContext"));
+    c->destroy = reinterpret_cast<PfnFfxDestroyContext>(symbol("ffxDestroyContext"));
+    c->query = reinterpret_cast<PfnFfxQuery>(symbol("ffxQuery"));
+    c->dispatch = reinterpret_cast<PfnFfxDispatch>(symbol("ffxDispatch"));
     if (!c->create || !c->destroy || !c->query || !c->dispatch) {
         g_open_error = path + " lacks the FidelityFX API's functions";
-        dlclose(lib);
+        close();
         delete c;
         return UB_ERR_UNAVAILABLE;
     }
     c->versions = offered_versions(*c);
     if (c->versions.empty()) {
         g_open_error = path + " offers no upscaler";
-        dlclose(lib);
+        close();
         delete c;
         return UB_ERR_UNAVAILABLE;
     }
@@ -294,7 +305,7 @@ ub_result UB_CALL get_caps(ub_context* cx, ub_caps* out) {
     copy_text(out->bridge_version, sizeof(out->bridge_version), "bbhost-ffx");
     copy_text(out->fsr_versions, sizeof(out->fsr_versions), c->versions);
     copy_text(out->fsr_running, sizeof(out->fsr_running), c->running);
-    copy_text(out->dlss_reason, sizeof(out->dlss_reason), "DLSS is the NGX bridge's");
+    copy_text(out->dlss_reason, sizeof(out->dlss_reason), "DLSS uses NGX directly");
     copy_text(out->fsr_reason, sizeof(out->fsr_reason), !c->device ? "no device attached" : c->dead ? c->error : c->reason);
     return UB_OK;
 }

@@ -5,6 +5,7 @@
 #include "engine/menu_assets.h"
 #include "engine/menu_pointer.h"
 #include "engine/option_rows.h"
+#include "engine/pc_menu.h"
 #include "guest_abi.h"
 #include "hle/fs.h"
 #include "hle/hle.h"
@@ -89,7 +90,7 @@ constexpr std::uint32_t kRowId = 126000, kQuestionId = 920002, kSystemRowId = 11
 const char kMovie[] = "/dvdroot_ps4/menu/optionsetting.gfx";
 const char kPageName[] = "PlugPage";
 const char kCornerName[] = "PlugCorner";
-constexpr int kSlots = 8;          // the sections' rows
+constexpr int kSlots = 7;          // keep the last slot clear of the key guide
 constexpr int kMaxRows = 96;       // a page's rows the dialog takes
 constexpr std::size_t kText = 160;  // a row's label, help or value, in UTF-16 units with the markup
 
@@ -354,7 +355,7 @@ struct Wrapper {
 // its own shown again, and the Widgets over it.
 constexpr std::size_t kSectionValue = 0xdf0;
 constexpr std::size_t kSetVisible = 0x08;  // a value wrapper's slot 1 (sub_1ecb760)
-void show_widget(std::uint8_t* dialog, int slot, Widget kind) {
+void show_widget(std::uint8_t* dialog, int slot, Widget kind, bool visible = true) {
     char item[16];
     std::snprintf(item, sizeof(item), "Item_%d_0", slot);
     Wrapper row;
@@ -365,7 +366,8 @@ void show_widget(std::uint8_t* dialog, int slot, Widget kind) {
         hle_call_guest<std::int64_t>(option_rows::fn(kChild), part.b, row.b, path, 0);
         if (!(part.type() & 0x8f)) return;
         const std::uint64_t set_visible = rd64(rd64(reinterpret_cast<std::uint64_t>(part.b)) + kSetVisible);
-        hle_call_guest<std::int64_t>(reinterpret_cast<void*>(static_cast<std::uintptr_t>(set_visible)), part.b, 1);
+        hle_call_guest<std::int64_t>(reinterpret_cast<void*>(static_cast<std::uintptr_t>(set_visible)), part.b, visible ? 1 : 0);
+        if (!visible) break;
     }
 }
 
@@ -576,11 +578,16 @@ GUEST_ABI std::int64_t section_opener(void* root, void* params) {
     return dialog;
 }
 
-// The System list's Plugins row: the plugins' menus, listed as a page.
+bool current_page(Page& p) {
+    return pc_menu::active() ? pc_menu::page(p) : plugin_panel_native_page(p);
+}
+
+template<int Category>
 GUEST_ABI void* system_row_open(void* out, void* ctx) {
-    plugin_panel_native_list();
+    if constexpr (Category < 0) plugin_panel_native_list();
+    else pc_menu::start(static_cast<pc_menu::Category>(Category));
     Page p;
-    if (!plugin_panel_native_page(p)) return out;
+    if (!current_page(p)) return out;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_next = p;
@@ -674,7 +681,7 @@ const char* refused(std::uint64_t f) {
 // rows rebuilt).
 bool refresh() {
     Page p;
-    if (!plugin_panel_native_page(p)) return false;
+    if (!current_page(p)) return false;
     bool same = p.rows.size() == g_b.page.rows.size() && p.corner == g_b.page.corner && p.title == g_b.page.title;
     for (std::size_t i = 0; same && i < p.rows.size(); ++i)
         same = p.rows[i].widget == g_b.page.rows[i].widget && p.rows[i].positions == g_b.page.rows[i].positions;
@@ -708,12 +715,16 @@ bool refresh() {
 std::atomic<bool> g_rebuild{false};
 void rebuild() { g_rebuild.store(true); }
 
-void rebuild_now() {
+void rebuild_now(bool keep_cursor = false) {
     Page p;
-    if (!plugin_panel_native_page(p)) return;
+    if (!current_page(p)) return;
+    if (keep_cursor && pc_menu::active())
+        p.cursor = std::clamp(option_rows::cursor_of(option_rows::rows_list(g_b.dialog)), 0, static_cast<int>(p.rows.size()) - 1);
+    const int previous = g_b.records;
     g_b.page = std::move(p);
     option_rows::clear_rows(g_b.dialog);
     build_rows(g_b.dialog);
+    for (int s = g_b.records; s < previous; ++s) show_widget(g_b.dialog, s, Widget::Text, false);
     for (int s = 0; s < g_b.records; ++s)
         show_widget(g_b.dialog, s, g_b.scrolls ? Widget::Text : g_b.page.rows[static_cast<std::size_t>(row_of(s))].widget);
     option_rows::layout(g_b.dialog);
@@ -730,7 +741,7 @@ GUEST_ABI std::int64_t question_yes(std::int64_t, std::int64_t) {
 
 void press(int row) {
     std::string question;
-    const int r = plugin_panel_native_press(row, &question);
+    const int r = pc_menu::active() ? pc_menu::press(row, &question) : plugin_panel_native_press(row, &question);
     if (r == 3 && !question.empty()) {
         // The question on the section's own stack, its text written into the
         // bundle's message first (room for kPluginQuestionRoom).
@@ -764,7 +775,14 @@ void step(int slot, int dir) {
     if (row < 0 || row >= static_cast<int>(g_b.page.rows.size())) return;
     const Row& rw = g_b.page.rows[static_cast<std::size_t>(row)];
     if (rw.grey || !rw.steps) return;
-    if (plugin_panel_native_step(row, dir)) {
+    if (pc_menu::active() && !row) {
+        if (pc_menu::turn(dir)) {
+            post_sound(kMenuSoundMove);
+            rebuild();
+        }
+        return;
+    }
+    if (pc_menu::active() ? pc_menu::step(row, dir) : plugin_panel_native_step(row, dir)) {
         post_sound(kMenuSoundMove);
         g_hold_refresh.store(1);
         g_values_changed.store(true);
@@ -786,14 +804,23 @@ void scroll(int by) {
     post_sound(kMenuSoundMove);
 }
 
+bool set_value(int row, int value) {
+    return pc_menu::active() ? pc_menu::set(row, value) : plugin_panel_native_set(row, value);
+}
+
+std::atomic<bool> pc_question{false};
 void rows_update() {
+    if (pc_menu::active() && (pc_question || pc_menu::capturing() || g_rebuild.load() || g_rows_changed.load())) {
+        g_b.prev = g_raw.load();
+        return;
+    }
     const auto now = std::chrono::steady_clock::now();
     std::uint8_t* list = option_rows::rows_list(g_b.dialog);
     const int slot = option_rows::cursor_of(list);
     // A question we asked: YES runs the row; NO (or Circle) pops it.
     if (g_b.popup) {
         if (g_yes.exchange(false)) {
-            if (plugin_panel_native_confirm(g_b.popup_row)) rebuild();
+            if (pc_menu::active() ? pc_menu::confirm(g_b.popup_row) : plugin_panel_native_confirm(g_b.popup_row)) rebuild();
             else {
                 g_hold_refresh.store(1);
                 g_values_changed.store(true);
@@ -815,7 +842,7 @@ void rows_update() {
             const int at = slider_at(s);
             if (at < 0 || at == g_b.position[s]) continue;
             g_b.position[s] = at;
-            if (plugin_panel_native_set(row_of(s), at)) {
+            if (set_value(row_of(s), at)) {
                 g_hold_refresh.store(1);
                 g_values_changed.store(true);
             }
@@ -823,7 +850,7 @@ void rows_update() {
         }
         if (g_b.value[s] == g_b.last[s]) continue;
         g_b.last[s] = g_b.value[s];
-        if (plugin_panel_native_set(row_of(s), g_b.value[s])) {
+        if (set_value(row_of(s), g_b.value[s])) {
             g_hold_refresh.store(1);
             g_values_changed.store(true);
         }
@@ -873,18 +900,20 @@ void rows_update() {
         if ((g_b.scrolls || row.widget == Widget::Text) && row.presses && !row.grey) {
             post_sound(kMenuSoundDecide);
             press(row_of(slot));
+            if (pc_menu::active()) return;
         }
     }
     // L1 / R1: the menu's pages.
     if (edge & (kL1 | kR1)) {
-        if (plugin_panel_native_turn((edge & kR1) ? 1 : -1)) {
+        const int dir_page = (edge & kR1) ? 1 : -1;
+        if (pc_menu::active() ? pc_menu::turn(dir_page) : plugin_panel_native_turn(dir_page)) {
             post_sound(kMenuSoundMove);
             rebuild();
         }
     }
     // Circle on a page opened on top (the game does not see it): back.
     if ((edge & menu_back_button()) && g_on_subpage.load()) {
-        if (plugin_panel_native_back()) {
+        if (pc_menu::active() ? pc_menu::back() : plugin_panel_native_back()) {
             post_sound(kMenuSoundCancel);
             rebuild();
         }
@@ -922,6 +951,7 @@ static bool open_page() {
 }
 
 bool open() {
+    if (pc_menu::active()) return false;
     // Shown by its plugin: the flow's takes are counted afresh.
     if (g_state.load() != 2) {
         g_take_ms[0].store(0);
@@ -931,6 +961,7 @@ bool open() {
 }
 
 void close() {
+    if (pc_menu::active()) return;
     g_want_open.store(false);
     if (g_state.load() != 0) g_want_close.store(true);
 }
@@ -955,7 +986,8 @@ bool corner_up() { return up() && g_corner.load(); }
 
 void frame() {
     if (!available()) return;
-    plugin_panel_native_frame();
+    if (pc_menu::active()) pc_menu::frame();
+    else plugin_panel_native_frame();
     if (const int s = g_sound.exchange(-1); s >= 0) menu_sound_post(s, s == kMenuSoundDecide || s == kMenuSoundCancel ? 1 : 0);
     static bool told = false;
     if (!told) {
@@ -990,7 +1022,8 @@ void frame() {
         g_b.dialog = nullptr;
         release_under();
         host_log("plugin-dialog: the page did not open");
-        plugin_panel_native_failed("the game did not open its dialog");
+        if (pc_menu::active()) pc_menu::finish();
+        else plugin_panel_native_failed("the game did not open its dialog");
         return;
     }
     if (state == 2 || state == 1) {
@@ -1000,6 +1033,7 @@ void frame() {
             g_b.dialog = nullptr;
             g_b.popup = 0;
             g_popup_up.store(false);
+            pc_question.store(false);
             g_on_subpage.store(false);
             g_mask_down.store(false);
             g_mask_up.store(false);
@@ -1016,9 +1050,11 @@ void frame() {
                 return;
             }
             host_log("plugin-dialog: down (%s)", asked ? "asked" : "closed");
-            plugin_panel_native_gone(!asked);
+            if (pc_menu::active()) pc_menu::finish();
+            else plugin_panel_native_gone(!asked);
             return;
         }
+        if (pc_question) return;
         if (state == 2 && !g_want_close.load() && (g_rebuild.exchange(false) || g_rows_changed.exchange(false))) {
             rebuild_now();
         } else if (state == 2 && !g_want_close.load() && !g_b.popup) {
@@ -1031,7 +1067,7 @@ void frame() {
                 g_hold_refresh.fetch_sub(1);
             } else if (g_values_changed.exchange(false) || now - last > std::chrono::milliseconds(150)) {
                 last = now;
-                if (!refresh()) rebuild_now();
+                if (!refresh()) rebuild_now(true);
             }
         }
         if (g_want_close.load() && state == 2 && !g_close_sent) {
@@ -1117,7 +1153,7 @@ void list_update(void* comp, bool focused) {
         g_b.dialog = nullptr;
         return;
     }
-    g_on_subpage.store(plugin_panel_native_on_subpage());
+    g_on_subpage.store(pc_menu::active() ? pc_menu::subpage() : plugin_panel_native_on_subpage());
     if (focused) rows_update();
 }
 
@@ -1127,9 +1163,32 @@ bool click_decides(void* list, int index) {
     return row.presses && !row.steps && !row.grey;
 }
 
+std::uint8_t* pc_dialog() {
+    return pc_menu::active() && up() && !g_b.popup && alive() ? g_b.dialog : nullptr;
+}
+
+void pc_modal(bool open) {
+    pc_question = open;
+    g_popup_up.store(open);
+}
+
+bool pc_rows(void* builder) {
+    if (!available()) return false;
+    static const struct { std::uint32_t id; void* open; } rows[] = {
+        {110016, hle_wrap_fn(reinterpret_cast<void*>(&system_row_open<pc_menu::Display>))},
+        {110007, hle_wrap_fn(reinterpret_cast<void*>(&system_row_open<pc_menu::Graphics>))},
+        {110008, hle_wrap_fn(reinterpret_cast<void*>(&system_row_open<pc_menu::Controls>))},
+        {110013, hle_wrap_fn(reinterpret_cast<void*>(&system_row_open<pc_menu::Enhancements>))},
+        {110006, hle_wrap_fn(reinterpret_cast<void*>(&system_row_open<pc_menu::Settings>))},
+        {110017, hle_wrap_fn(reinterpret_cast<void*>(&system_row_open<pc_menu::Patches>))},
+    };
+    for (const auto& row : rows) option_rows::add_command_row(builder, row.id, row.open);
+    return true;
+}
+
 void system_row(void* builder) {
     if (!available() || !plugin_panel_native_menus_any()) return;
-    static void* open = hle_wrap_fn(reinterpret_cast<void*>(&system_row_open));
+    static void* open = hle_wrap_fn(reinterpret_cast<void*>(&system_row_open<-1>));
     option_rows::add_command_row(builder, kSystemRowId, open);
     static int told = 0;
     if (told++ < 2) host_log("plugin-dialog: System gains Plugins");

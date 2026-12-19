@@ -1,0 +1,39 @@
+#version 450
+// YEBIS computes its circle of confusion from device depth after DLSS.
+// Sample the jittered depth at the resolved pixel and reproject its history.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Constants {
+    vec2 output_size, render_size;
+    vec2 jitter;
+    float has_history, motion_scale;
+};
+layout(binding = 0) uniform texture2D depth;
+layout(binding = 1) uniform texture2D motion;
+layout(binding = 2) uniform texture2D history;
+layout(binding = 3) uniform sampler linear_clamp;
+layout(binding = 4, r32f) uniform writeonly image2D result;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(output_size)))) return;
+    vec2 uv = (vec2(p) + 0.5) / output_size;
+    vec2 src = uv + jitter / render_size;
+    float z = textureLod(sampler2D(depth, linear_clamp), src, 0.0).r;
+    if (has_history > 0.0) {
+        ivec2 q = clamp(ivec2(src * render_size), ivec2(0), ivec2(render_size) - 1);
+        vec2 mv = texelFetch(sampler2D(motion, linear_clamp), q, 0).xy * motion_scale;
+        vec2 prev = uv + mv / render_size;
+        if (all(greaterThanEqual(prev, vec2(0))) && all(lessThan(prev, vec2(1)))) {
+            float old = textureLod(sampler2D(history, linear_clamp), prev, 0.0).r;
+            // Reject disocclusions without clipping away subpixel branches at rest.
+            float moving = smoothstep(0.01, 0.5, length(mv));
+            if (moving > 0.0) {
+                vec4 block = textureGather(sampler2D(depth, linear_clamp), src);
+                vec2 lo = min(block.xy, block.zw), hi = max(block.xy, block.zw);
+                old = mix(old, clamp(old, min(lo.x, lo.y), max(hi.x, hi.y)), moving);
+            }
+            z = mix(z, old, mix(0.94, 0.5, moving));
+        }
+    }
+    imageStore(result, p, vec4(z));
+}

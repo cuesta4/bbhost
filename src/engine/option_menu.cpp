@@ -232,11 +232,9 @@ constexpr std::uint32_t kSystemEnhanceRowId = 110013;
 constexpr std::uint32_t kSystemUpscaleRowId = 110014;
 // PC Upscaling, 125000: frame generation, sharpness, TAA strength (125005),
 // reflection quality (its two entries 125030 Quarter, 125031 Half), character
-// motion (125006; 125041 Precise, 125042 Off), then the two pick
-// lists - Upscaling (125032..125035, TAA 125040) and its quality
-// (125036..125039).
+// motion, then the upscaler, quality and DLSS model lists.
 constexpr std::uint32_t kUpFrameGen = 125000, kUpSharpness = 125001, kUpReflection = 125002, kUpScaler = 125003,
-                        kUpQuality = 125004, kUpTaaStrength = 125005, kUpCharMotion = 125006;
+                        kUpQuality = 125004, kUpTaaStrength = 125005, kUpCharMotion = 125006, kUpDlssPreset = 125007;
 // PC Enhancements, 124000: six toggles, each for the next start (124000
 // was The Old Hunters, part of bbhost since: engine/patch_manifest.cpp).
 constexpr std::uint32_t kEnhMirror = 124001, kEnhRebirth = 124002, kEnhFivePlayers = 124003, kEnhSkillIssue = 124004;
@@ -521,13 +519,8 @@ struct Toggle {
     // is what host_opt_get reads as on.
     bool invert = false;
 };
-// PC Settings. The two pointer rows it had moved to PC Controls, beside the
-// rest of the mouse. On Windows five toggles and the Texture Quality and frame
-// rate pick lists fill the section's seven slots, elsewhere four and the lists
-// its six (engine/menu_assets.h kPcSettingSlots).
+// PC Settings: toggles first, then the four pick lists.
 Toggle g_toggles[] = {
-    {"vsync", 116000, 1, 0xff},
-    {"window_mode", 116001, 0, 0xff},
 #if defined(_WIN32)
     // Stay Borderless: Borderless never made exclusive by the driver
     // (host/window.cpp). It does nothing elsewhere, so it has a row on Windows
@@ -539,6 +532,16 @@ Toggle g_toggles[] = {
     {"fps_counter", 116007, 0, 0xff},
 };
 constexpr int kToggleCount = static_cast<int>(sizeof(g_toggles) / sizeof(g_toggles[0]));
+constexpr Choice kWindowModes[] = {{0, 116051}, {1, 116052}, {2, 116053},
+#if defined(_WIN32)
+                                   {3, 116054},
+#endif
+};
+static_assert(std::size(kWindowModes) == std::size(kHostWindowModes));
+std::int32_t g_window_mode = 0, g_window_mode_last = 0;
+constexpr Choice kVsyncModes[] = {{0, 116046}, {1, 116047}, {2, 116048}, {3, 116049}, {4, 116050}};
+static_assert(std::size(kVsyncModes) == std::size(kHostVsyncLabels));
+std::int32_t g_vsync = 1, g_vsync_last = 1;
 // Texture Quality: the setting's entry (host/options.cpp texture_quality), its
 // list between the toggles and the frame rate's.
 const Choice kTextureQualities[] = {{0, 116045}, {1, 116042}, {2, 116043}, {3, 116044}};
@@ -780,14 +783,16 @@ std::uint8_t g_up_char_motion = 0, g_up_char_motion_last = 0xff;
 // Off, TAA, FSR 3, FSR 4, DLSS: the option's own order (host/options.cpp), TAA's message after the list's.
 const Choice kUpscalers[] = {{0, 125032}, {1, 125040}, {2, 125033}, {3, 125034}, {4, 125035}};
 const Choice kUpscaleQualities[] = {{0, 125036}, {1, 125037}, {2, 125038}, {3, 125039}};  // Performance .. Native AA
+const Choice kDlssPresets[] = {{0, 125043}, {1, 125044}, {2, 125045}, {3, 125046}, {4, 125047}};
+std::int32_t g_up_preset = 0, g_up_preset_last = -1;
 std::int32_t g_up_scaler = 0, g_up_scaler_last = -1;
 std::int32_t g_up_quality = 2, g_up_quality_last = -1;
 // The rows pc_upscale_handler builds: as many as the section's slots
 // (engine/menu_assets.h kPcUpscaleSlots), which the generator makes.
 #if defined(_WIN32)
-constexpr int kUpscaleRows = 7;
+constexpr int kUpscaleRows = 8;
 #else
-constexpr int kUpscaleRows = 6;  // no Frame generation
+constexpr int kUpscaleRows = 7;  // no Frame generation
 #endif
 // Six rows in five slots (Windows, until the section had six) drew Upscaling
 // Quality in the Defaults label's place, with no value and no list to open,
@@ -852,6 +857,17 @@ void seed_upscale() {
     g_up_char_motion = g_up_char_motion_last = static_cast<std::uint8_t>(host_opt_index("char_motion") == 1 ? 1 : 0);
     g_up_scaler = g_up_scaler_last = std::max(0, host_opt_index("upscaler"));
     g_up_quality = g_up_quality_last = std::max(0, host_opt_index("upscale_quality"));
+    g_up_preset = g_up_preset_last = std::max(0, host_opt_index("dlss_preset"));
+}
+
+void pick(const char* key, std::int32_t& value, std::int32_t& last) {
+    if (value != last) {
+        last = value;
+        host_opt_set_index(key, value);
+        host_log("pc-options: %s entry %d from the System menu", key, value);
+    } else if (const int current = std::max(0, host_opt_index(key)); current != last) {
+        value = last = current;
+    }
 }
 
 // PC Upscaling's rows that are not toggles or sliders: a change here goes to
@@ -862,15 +878,6 @@ void push_upscale() {
 #endif
     push(g_up_sharpness);
     push(g_up_taa_strength);
-    const auto pick = [](const char* key, std::int32_t& value, std::int32_t& last) {
-        if (value != last) {
-            last = value;
-            host_opt_set_index(key, value);
-            host_log("pc-options: %s entry %d from the System menu", key, value);
-        } else if (std::max(0, host_opt_index(key)) != last) {
-            value = last = std::max(0, host_opt_index(key));
-        }
-    };
     std::int32_t reflection = g_up_reflection, reflection_last = g_up_reflection_last;
     pick("ssr_quality", reflection, reflection_last);
     g_up_reflection = static_cast<std::uint8_t>(reflection);
@@ -881,6 +888,7 @@ void push_upscale() {
     g_up_char_motion_last = static_cast<std::uint8_t>(char_motion_last);
     pick("upscaler", g_up_scaler, g_up_scaler_last);
     pick("upscale_quality", g_up_quality, g_up_quality_last);
+    pick("dlss_preset", g_up_preset, g_up_preset_last);
 }
 
 void seed_controls() {
@@ -911,12 +919,9 @@ constexpr int kSectionSlots = 6, kKeysSlots = 8;
 constexpr int kGraphicsSlots = 7;
 // PC Settings has one more too on Windows (Stay Borderless's, after
 // Texture Quality's list took the sixth): engine/menu_assets.h's
-// kPcSettingSlots, which the generator makes; and PC Upscaling (Character
-// Motion's, its seventh on Windows): kPcUpscaleSlots.
+// kPcSettingSlots, which the generator makes. PC Upscaling uses kPcUpscaleSlots.
 
-// The port's rows: its toggles plus the Texture Quality and frame-cap pick
-// lists, and in the graphics section its toggles plus the resolution list.
-constexpr int kRowCount = kToggleCount + 2;
+constexpr int kRowCount = kToggleCount + 4;
 static_assert(kRowCount <= kPcSettingSlots && kGraphicsRows <= kGraphicsSlots && kControlsRows <= kSectionSlots &&
                   kCameraRows <= kSectionSlots && kDeckRows <= kSectionSlots && kEnhanceRows <= kSectionSlots &&
                   kEffectsRows <= kSectionSlots && kUpscaleRows <= kPcUpscaleSlots && 1 + kBindPerPage <= kKeysSlots,
@@ -972,6 +977,8 @@ GUEST_ABI void pc_section_handler(void* dialog, void* params) {
     g_frame_cap = host_opt_frame_cap();
     g_last_frame_cap = g_frame_cap;
     g_texture_quality = g_texture_quality_last = std::max(0, host_opt_index("texture_quality"));
+    g_vsync = g_vsync_last = host_opt_index("vsync");
+    g_window_mode = g_window_mode_last = host_opt_index("window_mode");
     // The toggles first and the pick list **last**. The engine's pick list is
     // translucent and opens directly under the row that owns it, so with the
     // list on row 0 its four entries sat over the five rows below and their
@@ -981,8 +988,9 @@ GUEST_ABI void pc_section_handler(void* dialog, void* params) {
     for (auto& t : g_toggles) {
         add_toggle_row(dialog, &t.value, t.id, default_of(t));
     }
-    // Texture Quality's three entries open over the frame rate's row alone,
-    // as Language's do over its one row.
+    add_list_row(dialog, &g_window_mode, 116001, kWindowModes, static_cast<int>(std::size(kWindowModes)),
+                 host_opt_default_index("window_mode"));
+    add_list_row(dialog, &g_vsync, 116000, kVsyncModes, static_cast<int>(std::size(kVsyncModes)), host_opt_default_index("vsync"));
     add_list_row(dialog, &g_texture_quality, kRowTextureQuality, kTextureQualities,
                  static_cast<int>(sizeof(kTextureQualities) / sizeof(kTextureQualities[0])),
                  std::max(0, host_opt_default_index("texture_quality")));
@@ -1043,9 +1051,7 @@ GUEST_ABI void pc_effects_handler(void* dialog, void* params) {
 }
 
 // PC Upscaling: a toggle (Windows: Frame generation), two sliders and two
-// pairs, then Upscaling and its quality as the two pick lists last (the
-// quality's list opens over the Defaults caption, Upscaling's over the
-// quality's row - as PC Settings' two).
+// pairs, then the three pick lists that can cover the Defaults caption.
 GUEST_ABI void pc_upscale_handler(void* dialog, void* params) {
     host_log("pc-options: PCUpscale opened, dialog=%p params=%p", dialog, params);
     alignas(16) std::uint8_t scratch[0x100]{};
@@ -1069,6 +1075,8 @@ GUEST_ABI void pc_upscale_handler(void* dialog, void* params) {
     add_list_row(dialog, &g_up_quality, kUpQuality, kUpscaleQualities,
                  static_cast<int>(sizeof(kUpscaleQualities) / sizeof(kUpscaleQualities[0])),
                  std::max(0, host_opt_default_index("upscale_quality")));
+    add_list_row(dialog, &g_up_preset, kUpDlssPreset, kDlssPresets, static_cast<int>(std::size(kDlssPresets)),
+                 std::max(0, host_opt_default_index("dlss_preset")));
     log_rows("PCUpscale", dialog, kUpscaleRows, kPcUpscaleSlots);
 }
 
@@ -1441,6 +1449,8 @@ struct DefaultsView {
     std::uint8_t* dialog = nullptr;
     std::uint8_t* pick = nullptr;  // the section's pick-list widget, or none
     std::uint8_t* pick2 = nullptr;  // a second one above it (PC Settings' Texture Quality), or none
+    std::uint8_t* pick3 = nullptr;
+    std::uint8_t* pick4 = nullptr;
     bool hidden = false;
     char16_t first = 0;  // the caption's first character while it is emptied
 };
@@ -1477,7 +1487,8 @@ void keep_defaults_row(std::uint8_t* dialog, int pick_row) {
 void defaults_view_update(std::uint8_t* comp, bool focused) {
     DefaultsView& v = g_defaults_view;
     if (!v.dialog || !v.pick || !focused) return;
-    if ((comp == v.pick + kPickItems || (v.pick2 && comp == v.pick2 + kPickItems)) && !v.hidden) {
+    if (!v.hidden && (comp == v.pick + kPickItems || (v.pick2 && comp == v.pick2 + kPickItems) ||
+                      (v.pick3 && comp == v.pick3 + kPickItems) || (v.pick4 && comp == v.pick4 + kPickItems))) {
         v.hidden = true;
         v.first = g_defaults_caption[0];
         g_defaults_caption[0] = 0;
@@ -1694,7 +1705,7 @@ void confirm_update() {
     resolution_row_redraw();
     deck_row_redraw();
     if (g_confirm_open) {
-        const bool alive = gfx_alive();
+        const bool alive = plugin_dialog::pc_dialog() || gfx_alive();
         if (g_confirm_yes.exchange(false)) {
             g_confirm_open = false;
             g_confirm_answer.store(g_confirm_timed_out.load() ? 2 : 1);
@@ -1703,22 +1714,28 @@ void confirm_update() {
             g_confirm_answer.store(2);
         }
         if (!g_confirm_open) {
+            plugin_dialog::pc_modal(false);
             release_ref(g_confirm_popup);
             g_confirm_popup = 0;
         }
         return;
     }
     const std::uint32_t msg = g_confirm_ask.load();
-    if (!msg || !gfx_alive()) return;
+    if (!msg) return;
+    auto* pc = plugin_dialog::pc_dialog();
+    if (!pc && !gfx_alive()) return;
     // Not over the pick list the change was made in: it closes after its
     // choice is taken, and the question waits for it.
     std::uint64_t depth = 0;
-    std::memcpy(&depth, g_gfx_dialog + 0x40, sizeof(depth));
-    if (depth > g_gfx_base_depth) return;
+    if (!pc) {
+        std::memcpy(&depth, g_gfx_dialog + 0x40, sizeof(depth));
+        if (depth > g_gfx_base_depth) return;
+    }
     g_confirm_ask.store(0);
     g_confirm_yes.store(false);
     g_confirm_timed_out.store(false);
-    if (confirm_push(g_gfx_dialog, msg)) {
+    if (confirm_push(pc ? pc : g_gfx_dialog, msg)) {
+        if (pc) plugin_dialog::pc_modal(true);
         g_confirm_open = true;
         host_log("pc-options: asking over PC Graphics (message %u)", msg);
     } else {
@@ -1731,9 +1748,12 @@ void confirm_update() {
 // game's is redirected to get here.
 GUEST_ABI std::int64_t pc_open_section(void* root, void* params) {
     static void* handler = hle_wrap_fn(reinterpret_cast<void*>(&pc_section_handler));
-    const std::int64_t dialog = open_named(root, params, kOurSectionName, handler, kToggleCount + 1);  // the frame cap
-    // Texture Quality's list opens over the Defaults caption too.
-    if (g_defaults_view.dialog && g_defaults_view.pick) g_defaults_view.pick2 = dialog_widget(g_defaults_view.dialog, kToggleCount);
+    const std::int64_t dialog = open_named(root, params, kOurSectionName, handler, kRowCount - 1);  // the frame cap
+    if (g_defaults_view.dialog && g_defaults_view.pick) {
+        g_defaults_view.pick2 = dialog_widget(g_defaults_view.dialog, kRowCount - 2);
+        g_defaults_view.pick3 = dialog_widget(g_defaults_view.dialog, kRowCount - 3);
+        g_defaults_view.pick4 = dialog_widget(g_defaults_view.dialog, kRowCount - 4);
+    }
     return dialog;
 }
 GUEST_ABI std::int64_t pc_open_graphics(void* root, void* params) {
@@ -1746,9 +1766,11 @@ GUEST_ABI std::int64_t pc_open_effects(void* root, void* params) {
 }
 GUEST_ABI std::int64_t pc_open_upscale(void* root, void* params) {
     static void* handler = hle_wrap_fn(reinterpret_cast<void*>(&pc_upscale_handler));
-    const std::int64_t dialog = open_named(root, params, kOurUpscaleName, handler, kUpscaleRows - 1);  // the quality
-    // Upscaling's list opens over the Defaults caption too.
-    if (g_defaults_view.dialog && g_defaults_view.pick) g_defaults_view.pick2 = dialog_widget(g_defaults_view.dialog, kUpscaleRows - 2);
+    const std::int64_t dialog = open_named(root, params, kOurUpscaleName, handler, kUpscaleRows - 1);
+    if (g_defaults_view.dialog && g_defaults_view.pick) {
+        g_defaults_view.pick2 = dialog_widget(g_defaults_view.dialog, kUpscaleRows - 2);
+        g_defaults_view.pick3 = dialog_widget(g_defaults_view.dialog, kUpscaleRows - 3);
+    }
     return dialog;
 }
 GUEST_ABI std::int64_t pc_open_controls(void* root, void* params) {
@@ -1906,13 +1928,13 @@ GUEST_ABI void* pc_system_finalize(void* out, void* builder, void* arg3) {
         GuestFunction f(kRowFunctorVTable, opener);
         hle_call_guest<std::int64_t>(guest_fn(kAddCommandRow), builder, c.buf, f.buf, &flag);
     }
-    // PC Enhancements, PC Settings, PC Graphics, PC Upscaling, PC Effects, PC Controls, PC Camera, Key Bindings. The list has five
-    // lines and **scrolls**, with the scroll bar the port's movie gives it, so
-    // rows past the fifth need no slot of their own.
-    for (const auto& r : rows) {
-        Captions c(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(r[0])));
-        GuestFunction f(kRowFunctorVTable, r[1]);
-        hle_call_guest<std::int64_t>(guest_fn(kAddCommandRow), builder, c.buf, f.buf, &flag);
+    // Older custom movies without PlugPage still have the original fixed sections.
+    if (!plugin_dialog::pc_rows(builder)) {
+        for (const auto& r : rows) {
+            Captions c(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(r[0])));
+            GuestFunction f(kRowFunctorVTable, r[1]);
+            hle_call_guest<std::int64_t>(guest_fn(kAddCommandRow), builder, c.buf, f.buf, &flag);
+        }
     }
     // Plugins: the plugins' named menus in the game's own dialog
     // (engine/plugin_dialog.h), while any plugin has one.
@@ -2076,6 +2098,8 @@ void option_menu_poll() {
         g_frame_cap = host_opt_frame_cap();
         g_last_frame_cap = g_frame_cap;
         g_texture_quality = g_texture_quality_last = std::max(0, host_opt_index("texture_quality"));
+        g_vsync = g_vsync_last = host_opt_index("vsync");
+        g_window_mode = g_window_mode_last = host_opt_index("window_mode");
         return;
     }
     // A row's byte is written by the game's list update as the player moves
@@ -2105,14 +2129,9 @@ void option_menu_poll() {
         g_resolution = g_last_resolution = host_opt_resolution_index();
         g_resolution_redraw.store(true);
     }
-    if (g_texture_quality != g_texture_quality_last) {
-        g_texture_quality_last = g_texture_quality;
-        host_opt_set_index("texture_quality", g_texture_quality);
-        host_log("pc-options: texture quality entry %d from the System menu", g_texture_quality);
-    } else if (host_opt_index("texture_quality") != g_texture_quality_last) {
-        // Changed in F10: PC Settings shows it when it opens again (its handler seeds it).
-        g_texture_quality = g_texture_quality_last = std::max(0, host_opt_index("texture_quality"));
-    }
+    pick("vsync", g_vsync, g_vsync_last);
+    pick("window_mode", g_window_mode, g_window_mode_last);
+    pick("texture_quality", g_texture_quality, g_texture_quality_last);
     for (auto& t : g_graphics) push(t);
     for (auto& t : g_effects) push(t);
     push_upscale();
@@ -2242,12 +2261,11 @@ void option_menu_install(ElfImage* image) {
     if (!engine_call_site_hook(image, guest(kTitleFinalizeCall), guest(kTitleFinalize), reinterpret_cast<void*>(&title_finalize_hook)))
         host_log("pc-options: the title menu's Quit Game did not go in");
     g_installed = true;
-    host_log("pc-options: System gains %sPC Enhancements, PC Settings, PC Graphics, PC Upscaling, PC Effects, PC Controls, PC Camera and Key Bindings",
-             host_steam_deck() ? "Steam Deck (a Steam Deck), " : "");
+    host_log("pc-options: System gains the PC options");
     plugin_dialog_install();  // the plugins' menu pages, in the same movie
 }
 
-bool option_menu_confirm_possible() { return g_installed && gfx_alive(); }
+bool option_menu_confirm_possible() { return g_installed && (plugin_dialog::pc_dialog() || gfx_alive()); }
 
 void option_menu_confirm_ask(std::uint32_t message) {
     g_confirm_answer.store(0);

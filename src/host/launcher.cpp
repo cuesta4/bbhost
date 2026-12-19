@@ -4,6 +4,7 @@
 #include "bbhost_version.h"
 #include "core/config.h"
 #include "core/config_move.h"
+#include "core/elf.h"
 #include "core/sha256.h"
 #include "engine/addr.h"
 #include "engine/patch_manifest.h"
@@ -150,14 +151,13 @@ struct EbootCheck {
     bool ok = false;
 };
 
-EbootCheck check_eboot(const std::string& path) {
+EbootCheck check_eboot(const std::string& path, const std::string& app0) {
     EbootCheck c;
     c.path = path;
     if (!is_file(path)) return c;
-    std::ifstream in(path, std::ios::binary);
-    std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    c.sha = sha256_hex(data.data(), data.size());
-    c.ok = c.sha == kEboot109Sha256;
+    c.sha = orbis_elf_sha256(path.c_str());
+    const App0Version v = config_app0_version(app0);
+    c.ok = eboot_known_109(c.sha, v.title_id, v.app_ver);
     return c;
 }
 
@@ -451,7 +451,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
     };
     char patch_find[64] = {};
 
-    EbootCheck eboot = check_eboot(f[kEboot].str());
+    EbootCheck eboot = check_eboot(f[kEboot].str(), f[kApp0].str());
     // The game folder's version, read again when the folder changes.
     std::string app0_seen;
     App0Version app0_ver;
@@ -770,7 +770,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             std::lock_guard<std::mutex> lk(g_pick_mu);
             if (g_pick_for >= 0) {
                 if (!g_picked.empty()) f[g_pick_for].set(generic(g_picked));
-                if (g_pick_for == kEboot) eboot = check_eboot(f[kEboot].str());
+                if (g_pick_for == kEboot) eboot = check_eboot(f[kEboot].str(), f[kApp0].str());
                 g_pick_for = -1;
             }
         }
@@ -859,6 +859,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         if (app0_ok && app0_seen != app0) {
             app0_seen = app0;
             app0_ver = config_app0_version(app0);
+            eboot = check_eboot(f[kEboot].str(), app0);
         }
         // The compile's progress and the caches' state, which the Shaders page
         // shows and the Game page's recommendation reads: the state again
@@ -1403,16 +1404,16 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 if (!bad.empty()) problem(bad);
             }
             {
-                if (path_row("Eboot", kEboot, false, "The 1.09 update's eboot.bin, decrypted", eboot.ok ? 1 : 0,
+                if (path_row("Eboot", kEboot, false, "The 1.09 update's eboot.bin (ELF or SELF)", eboot.ok ? 1 : 0,
                              eboot.ok ? "The 1.09 eboot."
-                             : f[kEboot].str().empty() ? "Not set: the 1.09 update's eboot.bin, decrypted."
+                             : f[kEboot].str().empty() ? "Not set: the 1.09 update's eboot.bin (ELF or SELF)."
                                                        : "Not the 1.09 eboot.") ||
                     (eboot.path != f[kEboot].str() && !ImGui::IsAnyItemActive())) {
-                    eboot = check_eboot(f[kEboot].str());
+                    eboot = check_eboot(f[kEboot].str(), f[kApp0].str());
                 }
                 if (!f[kEboot].str().empty() && !eboot.ok)
                     problem(!is_file(f[kEboot].str()) ? std::string("That file does not exist.")
-                                                      : "Not the 1.09 eboot (SHA-256 " + eboot.sha.substr(0, 16) + "...).");
+                                                      : "Not a known 1.09 eboot (SHA-256 " + eboot.sha.substr(0, 16) + "...).");
             }
             ui::card_end();
             ImGui::Dummy(ImVec2(0, gap - st.ItemSpacing.y));
@@ -1453,15 +1454,15 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             ui::card_begin("##display", ImVec2(std::round((w - gap) * 0.56f), cards_h), "DISPLAY");
             {
                 ui::row_label("Window", row_lw);
-                static const char* const kModes[] = {"Windowed", "Borderless", "Fullscreen"};
-                ui::segmented("##mode", &window_mode, kModes, 3, ImGui::GetContentRegionAvail().x);
+                ui::segmented("##mode", &window_mode, kHostWindowModes, static_cast<int>(std::size(kHostWindowModes)),
+                              ImGui::GetContentRegionAvail().x);
                 ui::tooltip_for_item("Window mode",
 #if defined(_WIN32)
                                      "Windowed is a window you can move and resize. Borderless fills the screen at the "
                                      "desktop's resolution and switches away at once; the graphics driver may still "
                                      "make it exclusive fullscreen (Stay borderless keeps it a window). Fullscreen "
                                      "takes the display over at the mode nearest the Resolution, which can change the "
-                                     "screen's resolution. AMD cards: use Borderless or Fullscreen - in a window the "
+                                     "screen's resolution. Exclusive requests Vulkan display ownership. AMD cards: use Borderless or Fullscreen - in a window the "
                                      "game has to draw hidden objects too and runs slower."
 #else
                                      "Borderless fills the screen at the desktop's resolution and switches away "
@@ -1481,14 +1482,12 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                                    "unless you need it - it may make the game draw hidden objects too, which lowers "
                                    "the frame rate.");
 #endif
-                // V-Sync: F10's row under Window mode - the same setting,
-                // changed and saved at once (Off, On, Variable).
                 ui::row_label("V-Sync", row_lw);
                 {
-                    static const char* const kVsync[] = {"Off", "On", "Variable"};
                     int vsync = host_opt_index("vsync");
-                    if (vsync < 0 || vsync > 2) vsync = 1;
-                    if (ui::segmented("##vsync", &vsync, kVsync, 3, ImGui::GetContentRegionAvail().x)) host_opt_set_index("vsync", vsync);
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    if (ui::combo("##vsync", &vsync, kHostVsyncLabels, static_cast<int>(std::size(kHostVsyncLabels))))
+                        host_opt_set_index("vsync", vsync);
                     if (const char* note = host_opt_note("vsync")) ui::tooltip_for_item("V-Sync", note);
                 }
                 ui::row_label("Frame rate", row_lw);
@@ -1999,7 +1998,8 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
         } else if (page == kPagePatches) {
             // Whether a row's switch can be changed here.
             auto switchable = [&](const PatchRow& r) {
-                const bool other_eboot = eboot.ok && !r.p.eboot.empty() && r.p.eboot != eboot.sha;
+                const bool other_eboot = eboot.ok && !r.p.eboot.empty() && r.p.eboot != eboot.sha &&
+                                         r.p.eboot != kEboot109Sha256;
                 const bool unknown_option = !r.p.option.empty() && !patch_manifest_option_known(r.p.option);
                 return r.p.error.empty() && !other_eboot && !unknown_option && (!r.p.option.empty() || bare_key(r.p.name));
             };
@@ -2061,7 +2061,8 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
                 const bool hot = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(a - ImVec2(6 * scale, 0), b);
                 if (hot) dl->AddRectFilled(a - ImVec2(6 * scale, 0), b, ImGui::GetColorU32(IM_COL32(255, 255, 255, 16)), 7 * scale);
                 if (k == std::min<std::size_t>(2, shown.size() - 1)) patch_row_at = (a + b) * 0.5f;
-                const bool other_eboot = eboot.ok && !r.p.eboot.empty() && r.p.eboot != eboot.sha;
+                const bool other_eboot = eboot.ok && !r.p.eboot.empty() && r.p.eboot != eboot.sha &&
+                                         r.p.eboot != kEboot109Sha256;
                 const bool unknown_option = !r.p.option.empty() && !patch_manifest_option_known(r.p.option);
                 const bool fixed = !switchable(r);
                 bool* on = patch_switch(r);
@@ -2299,7 +2300,7 @@ LauncherResult launcher_run(const HostConfig& cfg, const std::string& reason, bo
             ui::card_end();
             ImGui::Dummy(ImVec2(0, gap - st.ItemSpacing.y));
             ui::card_begin("##startup", ImVec2(w, 0), "START-UP");
-            ui::toggle_row("Show this window at every start", "Or start bbhost with --setup to open it once.", &show_every_start);
+            ui::toggle_row("Show this window at every start", "bbhost starts the game directly; -launcher opens this window.", &show_every_start);
             ImGui::Dummy(ImVec2(0, 2 * scale));
             ui::toggle_row("Menu animations", "The drifting background, its motes, the Play button's shine.", &animations,
                            "The window's motion: the background's slow drift and the motes rising over it, the moon's glow, the Play "
